@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.bun-cache/
+
+# Environment / secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Netlify local state
+.netlify/
+
+# Build output
+.space-build/
+.space-build-cvm/
+client/dist/
+client/dist-cvm/
+
+# Runtime data (the app's own database, stored blobs, audit captures)
+app.db
+app.db-*
+blobs/
+audits/
+.harness/
+
+# OS / editor noise
+.DS_Store
+*.log
