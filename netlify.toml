@@ -1,5 +1,20 @@
 # ChipKickMedia — Netlify export configuration.
 #
+# Build: Netlify runs the repo's Bun package manager, installs the
+# dependencies from package.json (the Muse-only @hatch/space-sdk
+# is an OPTIONAL dependency whose file: path exists only on the
+# Muse machine, so the install simply skips it on Netlify), then
+# runs the build command below. That command bundles the static
+# front-end with client/build-netlify.mjs — the same client as the
+# Muse app, with its two Muse SDK imports redirected to the
+# Netlify shims in netlify/shims/ — into the publish directory.
+# The front-end reads its data from the Netlify functions:
+# data.js serves the Blobs caches, request-invoice.js sends
+# invoice requests. No Muse server, no SQLite on Netlify.
+[build]
+  command = "bun run build:netlify"
+  publish = "client/dist-netlify"
+
 # Split refresh schedules (Adelaide time, ACDT = UTC+10:30):
 # - fixtures:  Tue & Fri 6am Adelaide only — netlify/functions/fixtures.js
 #   carries schedule "30 19 * * 1,4" (Mon & Thu 19:30 UTC).
@@ -11,11 +26,13 @@
 # "chipkickmedia": standings.json / fixtures.json / news.json)
 # with its own fetchedAt, so Home, Ladder and Fixtures each show
 # when that specific cache was last refreshed. The exported
-# front-end reads only those cache JSONs — it never calls the
-# upstream APIs from the browser.
+# front-end reads only those cache JSONs (via netlify/functions/
+# data.js) — it never calls the upstream APIs from the browser.
 #
 # Set the FOOTBALL_DATA_API_KEY environment variable in the Netlify
 # site settings (never in code) and the EPL ladder + fixtures switch
 # from the TheSportsDB fallback to football-data.org automatically.
+# The Request Invoice function also needs GMAIL_CLIENT_ID,
+# GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN in the site settings.
 [functions]
   directory = "netlify/functions"

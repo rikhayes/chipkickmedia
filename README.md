@@ -38,19 +38,52 @@ bun install
 The client lives in `client/`, server actions in `server/src/`, the
 schema in `server/src/schema.ts`, and migrations in `drizzle/`.
 
+To build the Netlify static front-end locally (the same build
+Netlify runs):
+
+```sh
+bun run build:netlify
+```
+
+That writes the publishable site to `client/dist-netlify/`.
+
 ## Deploying to Netlify
 
-The Netlify export uses the scheduled functions in
-`netlify/functions/` (see `netlify.toml`):
+Import this repository in Netlify (Add new site → Import an
+existing project → GitHub → `rikhayes/chipkickmedia`). Everything
+Netlify needs is already in `netlify.toml` — no build settings to
+type in:
+
+- **Build command:** `bun run build:netlify`
+- **Publish directory:** `client/dist-netlify`
+- **Functions directory:** `netlify/functions`
+
+How the export works: the Muse-only `@hatch/space-sdk` package is
+an *optional* dependency in `package.json` — its `file:` path
+exists only on the Muse machine, so `bun install` / `npm install`
+on Netlify simply skips it and succeeds. The Netlify build
+(`client/build-netlify.mjs`) bundles the same client with its two
+SDK imports redirected to the shims in `netlify/shims/`, whose
+action client talks to the Netlify functions instead of Muse
+server actions. There is no Muse server or SQLite on Netlify.
+
+The Netlify functions in `netlify/functions/`:
 
 - `news.js` — hourly (`@hourly`); writes `news.json` to Netlify Blobs.
 - `standings.js` — daily 6am Adelaide; writes `standings.json`.
 - `fixtures.js` — Tue & Fri 6am Adelaide; writes `fixtures.json`.
-- `request-invoice.js` — sends Support invoice-request emails via the
-  Gmail API.
+- `data.js` — the front-end's read endpoint: serves the Blobs
+  caches above (standings / fixtures / news), the podcast episodes
+  (fetched server-side from the creators' own RSS feeds) and the
+  ABC Sport radio station. It never calls the upstream sports APIs.
+- `request-invoice.js` — sends Support invoice-request emails via
+  the Gmail API.
 
-The exported front-end reads only those Blobs caches — it never calls
-upstream APIs from the browser.
+The exported front-end reads only those Blobs caches via `data.js`
+— it never calls upstream APIs from the browser. On a brand-new
+site the caches are empty until the first scheduled run, so the
+app shows its empty states; the functions can also be triggered
+from Netlify's Functions tab to fill them straight away.
 
 ### Environment variables (set in Netlify site settings, never in code)
 

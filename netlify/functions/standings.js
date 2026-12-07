@@ -231,7 +231,7 @@ export default async (cycleAt) => {
   for (const def of LADDERS) {
     try {
       const rows = await def.fetch();
-      byKey.set(def.key, { key: def.key, label: def.label, officialUrl: def.officialUrl, rows, fetchedAt: stamp });
+      byKey.set(def.key, { key: def.key, label: def.label, officialUrl: def.officialUrl, rows, fetchedAt: stamp, updatedAt: stamp });
       updated.push(def.key);
     } catch {
       failed.push(def.key); // last cached ladder stays in place

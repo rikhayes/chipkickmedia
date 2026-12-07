@@ -307,7 +307,7 @@ export default async (cycleAt) => {
   for (const def of SETS) {
     try {
       const data = await def.fetch();
-      byKey.set(def.key, { key: def.key, label: def.label, ...data, fetchedAt: stamp });
+      byKey.set(def.key, { key: def.key, label: def.label, ...data, fetchedAt: stamp, updatedAt: stamp });
       updated.push(def.key);
     } catch {
       failed.push(def.key); // last cached fixtures stay in place

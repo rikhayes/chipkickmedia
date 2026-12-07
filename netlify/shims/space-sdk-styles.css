@@ -1,0 +1,42 @@
+/* Netlify export shim — the styles the Muse SDK's client module
+   normally pulls in as a side effect, reduced to what this app
+   needs when it runs as a plain static site on Netlify (no Muse
+   shell, no hosting header). Safe-area variables keep their
+   defaults so the Tailwind safe-area utilities behave the same. */
+:root {
+  --twsa-safe-area-inset-top: env(safe-area-inset-top, 0px);
+  --twsa-safe-area-inset-right: env(safe-area-inset-right, 0px);
+  --twsa-safe-area-inset-bottom: env(safe-area-inset-bottom, 0px);
+  --twsa-safe-area-inset-left: env(safe-area-inset-left, 0px);
+}
+
+html,
+body,
+[data-generated-space-root] {
+  height: 100%;
+  min-height: 100%;
+}
+
+html img,
+html video,
+html canvas {
+  height: revert-layer;
+}
+
+[data-generated-space-root] {
+  inset: 0;
+  overflow: auto;
+  position: fixed;
+  scrollbar-width: none;
+}
+
+.hatch-space-root[data-hatch-space-root] {
+  --hatch-space-bottom-padding: calc(
+    var(--bottom-padding, 0px) + env(safe-area-inset-bottom, 0px)
+  );
+  box-sizing: border-box;
+  min-height: calc(100dvh + var(--hatch-space-bottom-padding));
+  padding-bottom: var(--hatch-space-bottom-padding);
+  background: var(--bg, #0e0e0e);
+  color: var(--text, #f2efe9);
+}

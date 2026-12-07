@@ -15,6 +15,7 @@ node_modules/
 .space-build-cvm/
 client/dist/
 client/dist-cvm/
+client/dist-netlify/
 
 # Runtime data (the app's own database, stored blobs, audit captures)
 app.db
