@@ -2,9 +2,11 @@
 #
 # Build: Netlify runs the repo's Bun package manager, installs the
 # dependencies from package.json (the Muse-only @hatch/space-sdk
-# is an OPTIONAL dependency whose file: path exists only on the
-# Muse machine, so the install simply skips it on Netlify), then
-# runs the build command below. That command bundles the static
+# is NOT listed in package.json at all — an earlier optional
+# file: dependency still made Bun try to extract its tarball and
+# fail the install — and there is no committed bun.lock, whose
+# newer lockfile version Netlify's Bun could not parse; installs
+# resolve fresh), then runs the build command below. That command bundles the static
 # front-end with client/build-netlify.mjs — the same client as the
 # Muse app, with its two Muse SDK imports redirected to the
 # Netlify shims in netlify/shims/ — into the publish directory.

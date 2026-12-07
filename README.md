@@ -59,9 +59,11 @@ type in:
 - **Functions directory:** `netlify/functions`
 
 How the export works: the Muse-only `@hatch/space-sdk` package is
-an *optional* dependency in `package.json` — its `file:` path
-exists only on the Muse machine, so `bun install` / `npm install`
-on Netlify simply skips it and succeeds. The Netlify build
+not listed in `package.json` at all — an earlier optional `file:`
+dependency still made Bun try to extract its tarball on Netlify
+and fail the install, so it was removed entirely; there is also no
+committed `bun.lock` (the local Bun's lockfile version is newer
+than Netlify's Bun can parse), so installs resolve fresh. The Netlify build
 (`client/build-netlify.mjs`) bundles the same client with its two
 SDK imports redirected to the shims in `netlify/shims/`, whose
 action client talks to the Netlify functions instead of Muse

@@ -2,9 +2,9 @@
 //
 // The Muse build (client/build.mjs, via @hatch/space-sdk/build)
 // bundles the client against the real Muse SDK and its server
-// actions. Netlify has no Muse runtime and the SDK package is an
-// optional dependency there (its file: path exists only on the
-// Muse machine, so the install skips it), so this build bundles
+// actions. Netlify has no Muse runtime and the SDK package is
+// not a dependency there at all (it is absent from package.json;
+// its file: path exists only on the Muse machine), so this build bundles
 // the SAME client entry (client/index.html) with Bun directly and
 // redirects the two SDK imports the client uses to the Netlify
 // shims in netlify/shims/:

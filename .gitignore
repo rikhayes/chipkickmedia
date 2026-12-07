@@ -1,6 +1,9 @@
 # Dependencies
 node_modules/
 .bun-cache/
+# No committed lockfile: the local Bun writes a lockfile version
+# Netlify's Bun cannot parse, so installs resolve fresh everywhere.
+bun.lock
 
 # Environment / secrets — never commit
 .env
