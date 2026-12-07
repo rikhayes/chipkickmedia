@@ -1,8 +1,16 @@
 /* ChipKickMedia — fixtures.js (Netlify export)
  *
- * Scheduled on its own: twice a week only — Tuesday and Friday at
- * 6am Adelaide time (ACDT, UTC+10:30 — Monday and Thursday 19:30
- * UTC, cron "30 19 * * 1,4"). No hourly fixtures check. This
+ * Runs twice a week only — Tuesday and Friday at 6am Adelaide
+ * time (ACDT, UTC+10:30 — Monday and Thursday 19:30 UTC, cron
+ * "30 19 * * 1,4") — AND on demand. Netlify refuses HTTP calls
+ * to any function that carries a schedule (a browser GET
+ * returns 403), so the schedule does NOT live in this file: it
+ * lives in fixtures-scheduled.js, a thin scheduled twin that
+ * imports this module's default export and runs the exact same
+ * code. This file itself is a plain HTTP function, so opening
+ * /.netlify/functions/fixtures in a browser runs the refresh
+ * immediately and returns a short JSON success message. No
+ * hourly fixtures check. This
  * module's default export fetches the four fixture sets from the
  * same free sources the Muse app uses and writes them as ONE
  * cache JSON to Netlify Blobs (store "chipkickmedia", key
@@ -42,8 +50,10 @@
  */
 import { getStore } from "@netlify/blobs";
 
-/* Tue & Fri 6am Adelaide (ACDT = UTC+10:30) = Mon & Thu 19:30 UTC. */
-export const config = { schedule: "30 19 * * 1,4" };
+/* No schedule config here on purpose — see the header comment.
+   The schedule ("30 19 * * 1,4", Tue & Fri 6am Adelaide = Mon &
+   Thu 19:30 UTC) lives in fixtures-scheduled.js so this function
+   stays invocable over HTTP. */
 
 const UA = "ChipKickMedia/1.0 (fixtures; contact info@heatstreet.com.au)";
 const TSDB_BASE = "https://www.thesportsdb.com/api/v1/json/123";
@@ -315,5 +325,10 @@ export default async (cycleAt) => {
   }
   const out = { sets: SETS.map((d) => byKey.get(d.key)).filter(Boolean) };
   await store.setJSON("fixtures.json", out);
-  return new Response(JSON.stringify({ updated, failed }), { headers: { "content-type": "application/json" } });
+  /* Short success message for manual browser runs — counts only,
+     never any secret or env var value. */
+  return new Response(
+    JSON.stringify({ ok: true, function: "fixtures", message: "Fixtures refresh ran — fixtures.json written to Blobs.", updated, failed, ranAt: stamp }),
+    { headers: { "content-type": "application/json" } },
+  );
 };

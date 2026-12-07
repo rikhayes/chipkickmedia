@@ -18,18 +18,28 @@
   publish = "client/dist-netlify"
 
 # Split refresh schedules (Adelaide time, ACDT = UTC+10:30):
-# - fixtures:  Tue & Fri 6am Adelaide only — netlify/functions/fixtures.js
-#   carries schedule "30 19 * * 1,4" (Mon & Thu 19:30 UTC).
-# - standings: daily 6am Adelaide only — netlify/functions/standings.js
-#   carries schedule "30 19 * * *" (19:30 UTC previous day).
-# - news:      hourly — netlify/functions/news.js carries "@hourly".
-# There is NO combined hourly refresh.js driving all three. Each
-# function writes its own cache JSON to Netlify Blobs (store
-# "chipkickmedia": standings.json / fixtures.json / news.json)
-# with its own fetchedAt, so Home, Ladder and Fixtures each show
-# when that specific cache was last refreshed. The exported
-# front-end reads only those cache JSONs (via netlify/functions/
-# data.js) — it never calls the upstream APIs from the browser.
+# - fixtures:  Tue & Fri 6am Adelaide only — schedule "30 19 * * 1,4"
+#   (Mon & Thu 19:30 UTC), carried by netlify/functions/fixtures-scheduled.js.
+# - standings: daily 6am Adelaide only — schedule "30 19 * * *"
+#   (19:30 UTC previous day), carried by netlify/functions/standings-scheduled.js.
+# - news:      hourly — schedule "@hourly", carried by
+#   netlify/functions/news-scheduled.js.
+# The schedules live on those thin *-scheduled.js twins, NOT on
+# fixtures.js / standings.js / news.js themselves: Netlify refuses
+# HTTP calls to any function carrying a schedule (browser GET =
+# 403), so a scheduled function can never be run on demand. Each
+# twin's handler simply runs its main function — same code, same
+# Blobs write — while the main functions stay plain HTTP
+# functions, so a browser GET to /.netlify/functions/standings
+# (or fixtures / news) runs that refresh immediately and returns
+# a short JSON success message. There is NO combined hourly
+# refresh.js driving all three. Each function writes its own
+# cache JSON to Netlify Blobs (store "chipkickmedia":
+# standings.json / fixtures.json / news.json) with its own
+# fetchedAt, so Home, Ladder and Fixtures each show when that
+# specific cache was last refreshed. The exported front-end
+# reads only those cache JSONs (via netlify/functions/data.js) —
+# it never calls the upstream APIs from the browser.
 #
 # Set the FOOTBALL_DATA_API_KEY environment variable in the Netlify
 # site settings (never in code) and the EPL ladder + fixtures switch

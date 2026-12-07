@@ -74,6 +74,15 @@ The Netlify functions in `netlify/functions/`:
 - `news.js` — hourly (`@hourly`); writes `news.json` to Netlify Blobs.
 - `standings.js` — daily 6am Adelaide; writes `standings.json`.
 - `fixtures.js` — Tue & Fri 6am Adelaide; writes `fixtures.json`.
+- `news-scheduled.js` / `standings-scheduled.js` /
+  `fixtures-scheduled.js` — thin scheduled twins carrying the
+  three schedules above (unchanged) and running the main
+  functions' exact code. The schedules live on the twins because
+  Netlify refuses HTTP calls to any function carrying a schedule
+  (browser GET = 403); with no schedule on the main functions, a
+  browser GET to `/.netlify/functions/news` (or `standings` /
+  `fixtures`) runs that refresh on demand and returns a short
+  JSON success message.
 - `data.js` — the front-end's read endpoint: serves the Blobs
   caches above (standings / fixtures / news), the podcast episodes
   (fetched server-side from the creators' own RSS feeds) and the
@@ -84,8 +93,11 @@ The Netlify functions in `netlify/functions/`:
 The exported front-end reads only those Blobs caches via `data.js`
 — it never calls upstream APIs from the browser. On a brand-new
 site the caches are empty until the first scheduled run, so the
-app shows its empty states; the functions can also be triggered
-from Netlify's Functions tab to fill them straight away.
+app shows its empty states; any of the three refreshes can also
+be run straight away by opening its function URL in a browser —
+`/.netlify/functions/standings`, `/.netlify/functions/fixtures`,
+`/.netlify/functions/news` — which runs it immediately and
+returns a short JSON success message.
 
 ### Environment variables (set in Netlify site settings, never in code)
 

@@ -1,16 +1,24 @@
 /* ChipKickMedia — standings.js (Netlify export)
  *
- * Scheduled on its own: daily at 6am Adelaide time (ACDT, UTC+10:30
- * — 19:30 UTC the previous day, cron "30 19 * * *"). EPL is the
- * only ladder really moving right now, on weekly matchdays, not
- * hourly, so there is no hourly ladder check. This module's
- * default export fetches the four ladders from the same free
- * sources the Muse app uses and writes them as ONE cache JSON to
- * Netlify Blobs (store "chipkickmedia", key "standings.json") with
- * its own fetchedAt, so Ladder shows when this cache was last
- * refreshed. The exported front-end reads ONLY that cache JSON —
- * it never calls these APIs from the browser (CORS, and the
- * football-data.org key must never reach the browser).
+ * Runs daily at 6am Adelaide time (ACDT, UTC+10:30 — 19:30 UTC
+ * the previous day, cron "30 19 * * *") AND on demand. Netlify
+ * refuses HTTP calls to any function that carries a schedule
+ * (a browser GET returns 403), so the schedule does NOT live in
+ * this file: it lives in standings-scheduled.js, a thin scheduled
+ * twin that imports this module's default export and runs the
+ * exact same code. This file itself is a plain HTTP function, so
+ * opening /.netlify/functions/standings in a browser runs the
+ * refresh immediately and returns a short JSON success message.
+ * EPL is the only ladder really moving right now, on weekly
+ * matchdays, not hourly, so there is no hourly ladder check.
+ * This module's default export fetches the four ladders from the
+ * same free sources the Muse app uses and writes them as ONE
+ * cache JSON to Netlify Blobs (store "chipkickmedia", key
+ * "standings.json") with its own fetchedAt, so Ladder shows when
+ * this cache was last refreshed. The exported front-end reads
+ * ONLY that cache JSON — it never calls these APIs from the
+ * browser (CORS, and the football-data.org key must never reach
+ * the browser).
  *
  * Sources (no keys, except EPL):
  * - AFL:  Squiggle — https://api.squiggle.com.au/?q=standings;year=2026
@@ -31,8 +39,10 @@
  */
 import { getStore } from "@netlify/blobs";
 
-/* Daily 6am Adelaide (ACDT = UTC+10:30) = 19:30 UTC previous day. */
-export const config = { schedule: "30 19 * * *" };
+/* No schedule config here on purpose — see the header comment.
+   The schedule ("30 19 * * *", daily 6am Adelaide = 19:30 UTC the
+   previous day) lives in standings-scheduled.js so this function
+   stays invocable over HTTP. */
 
 const UA = "ChipKickMedia/1.0 (standings; contact info@heatstreet.com.au)";
 const TSDB_BASE = "https://www.thesportsdb.com/api/v1/json/123";
@@ -239,5 +249,10 @@ export default async (cycleAt) => {
   }
   const out = { ladders: LADDERS.map((d) => byKey.get(d.key)).filter(Boolean) };
   await store.setJSON("standings.json", out);
-  return new Response(JSON.stringify({ updated, failed }), { headers: { "content-type": "application/json" } });
+  /* Short success message for manual browser runs — counts only,
+     never any secret or env var value. */
+  return new Response(
+    JSON.stringify({ ok: true, function: "standings", message: "Standings refresh ran — standings.json written to Blobs.", updated, failed, ranAt: stamp }),
+    { headers: { "content-type": "application/json" } },
+  );
 };

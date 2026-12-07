@@ -1,7 +1,15 @@
 /* ChipKickMedia — news.js (Netlify export)
  *
- * Scheduled on its own: hourly ("@hourly") — news is the only
- * cache that goes stale fast. This module's default export fetches
+ * Runs hourly ("@hourly") — news is the only cache that goes
+ * stale fast — AND on demand. Netlify refuses HTTP calls to any
+ * function that carries a schedule (a browser GET returns 403),
+ * so the schedule does NOT live in this file: it lives in
+ * news-scheduled.js, a thin scheduled twin that imports this
+ * module's default export and runs the exact same code. This
+ * file itself is a plain HTTP function, so opening
+ * /.netlify/functions/news in a browser runs the refresh
+ * immediately and returns a short JSON success message. This
+ * module's default export fetches
  * the external news for the four feed sports (AFL / AFLW / BBL /
  * EPL) from the allowlisted free sources, runs every candidate
  * through the SAME filter chain as the Muse app, and writes the
@@ -67,7 +75,9 @@
  */
 import { getStore } from "@netlify/blobs";
 
-export const config = { schedule: "@hourly" };
+/* No schedule config here on purpose — see the header comment.
+   The schedule ("@hourly") lives in news-scheduled.js so this
+   function stays invocable over HTTP. */
 
 const UA = "Mozilla/5.0 (compatible; ChipKickMedia/1.0; contact info@heatstreet.com.au)";
 const KEYS = ["afl", "aflw", "bbl", "epl"];
@@ -366,5 +376,10 @@ export default async (cycleAt) => {
   }
   const out = { sports: KEYS.map((k) => byKey.get(k)).filter(Boolean) };
   await store.setJSON("news.json", out);
-  return new Response(JSON.stringify({ updated, failed }), { headers: { "content-type": "application/json" } });
+  /* Short success message for manual browser runs — counts only,
+     never any secret or env var value. */
+  return new Response(
+    JSON.stringify({ ok: true, function: "news", message: "News refresh ran — news.json written to Blobs.", updated, failed, ranAt: typeof cycleAt === "string" ? cycleAt : new Date().toISOString() }),
+    { headers: { "content-type": "application/json" } },
+  );
 };

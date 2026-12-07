@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiRequest, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { actionFields } from "@hatch/space-sdk/fields";
@@ -81,6 +81,41 @@ function sportTheme(article: Article): SportTheme {
 
 const FEED_PILL_STORAGE_KEY = "chipkickmedia-feed-pill-v1";
 const EVERGREEN_POLL_STORAGE_KEY = "chipkickmedia-evergreen-polls-v1";
+
+/* The active tab (view) + selected league (feed pill), saved on this
+   device on every tab change and restored on load / refresh — a
+   refresh keeps the reader on the tab they were on (News stays on
+   News) instead of resetting to Home. Only the tab and the league
+   are stored; an open article is not restored. */
+const TAB_STORAGE_KEY = "chipkickmedia-active-tab-v1";
+const KNOWN_VIEWS: ReadonlySet<string> = new Set([
+  "home",
+  "top-news",
+  "podcasts",
+  "play",
+  "archives",
+  "standings",
+  "fixtures",
+  "support",
+  "about",
+  "disclosures",
+  "privacy",
+  "terms",
+]);
+
+function loadStoredView(): string {
+  try {
+    const raw = window.localStorage.getItem(TAB_STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === "object") {
+      const v = (parsed as { view?: unknown }).view;
+      if (typeof v === "string" && (KNOWN_VIEWS.has(v) || sportBySlug(v))) return v;
+    }
+  } catch {
+    /* fall through to Home */
+  }
+  return "home";
+}
 
 const FEED_PILLS = [
   { id: "afl", label: "AFL", feedTitle: "AFL" },
@@ -226,6 +261,18 @@ function updatedAgoLabel(iso: string | null): string {
   if (hours < 24) return `Last updated ${hours} ${hours === 1 ? "hour" : "hours"} ago`;
   const days = Math.floor(hours / 24);
   return `Last updated ${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+/* "12:34" / "1:02:03" for the shared player's elapsed / remaining
+   readouts. */
+function clockLabel(secs: number): string {
+  const total = Number.isFinite(secs) && secs > 0 ? Math.floor(secs) : 0;
+  const s = total % 60;
+  const m = Math.floor(total / 60) % 60;
+  const h = Math.floor(total / 3600);
+  const mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 /* The sport tag shown on every tile — a quiet dark chip naming the
@@ -877,9 +924,12 @@ type BeforeInstallPromptEvent = Event & {
 };
 
 export function App() {
-  /* The app always opens on Home (the team picker), every launch —
-     the last view is never restored. The news feed is the News tab. */
-  const [view, setView] = useState<string>("home");
+  /* The app reopens on the tab the reader was last on (saved
+     on-device on every tab change — see TAB_STORAGE_KEY), so a
+     refresh or a relaunch keeps them on News / Fixtures / Podcasts
+     rather than resetting to Home. First ever visit opens on Home
+     (the team picker). */
+  const [view, setView] = useState<string>(loadStoredView);
   const [openSlug, setOpenSlug] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   /* Add to Home Screen — the deferred browser install prompt when
@@ -950,8 +1000,8 @@ export function App() {
      they never sit over the podcast cards while the reader types. */
   const [searchActive, setSearchActive] = useState(false);
   /* Home feed sport pill — AFL by default; the last pill picked is
-     remembered on this device so the feed reopens on that sport.
-     The app still always opens on the Home feed itself. */
+     remembered on this device so the feed reopens on that sport,
+     on whichever tab was open last (see TAB_STORAGE_KEY). */
   const [feedSport, setFeedSport] = useState<FeedPillId>(() => {
     try {
       const raw = window.localStorage.getItem(FEED_PILL_STORAGE_KEY);
@@ -1023,6 +1073,17 @@ export function App() {
       /* private mode etc. — the pill just won't persist */
     }
   };
+  /* Save the active tab + selected league on every change, so a
+     page load / browser refresh restores exactly this tab and
+     re-reads that tab's data — the reader never lands back on
+     Home by accident. */
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify({ view, feedSport }));
+    } catch {
+      /* private mode etc. — the tab just won't persist */
+    }
+  }, [view, feedSport]);
   /* Gentle crossfade for tab / pill switches: the current view
      fades out briefly (~120ms) before the switch commits, then the
      new view fades in via .view-fade — a true fade-out + fade-in,
@@ -1309,6 +1370,43 @@ export function App() {
 
   const radioStations = radioQuery.data?.stations ?? RADIO_FALLBACK_STATIONS;
 
+  /* Manual refresh — the "Refresh now" button on Home (team
+     picker), Fixtures and Standings. It runs the combined cache
+     refresh (refreshAllCaches: every ladder, fixture set and news
+     sport) and then re-reads the caches, so a site whose caches
+     are still empty before the first scheduled scan can be filled
+     on demand instead of sitting on "Not fetched yet". A failure
+     is surfaced as an error line in those views — never a silent
+     stuck state. On the Netlify export the same action is served
+     by netlify/functions/data.js, which runs the three refresh
+     functions and their Blobs writes. */
+  const queryClient = useQueryClient();
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const refreshMutation = useMutation({
+    mutationFn: async () => await api.refreshAllCaches({}),
+    onSuccess: (res) => {
+      if (res.updated.length === 0 && res.failed.length > 0) {
+        setRefreshError("Refresh failed — the data sources didn't respond. Please try again in a bit.");
+      } else if (res.failed.length > 0) {
+        setRefreshError("Some leagues couldn't refresh just now — the rest are up to date.");
+      } else {
+        setRefreshError(null);
+      }
+      void queryClient.invalidateQueries({ queryKey: ["standings"] });
+      void queryClient.invalidateQueries({ queryKey: ["fixtures"] });
+      void queryClient.invalidateQueries({ queryKey: ["news"] });
+    },
+    onError: (error) => {
+      setRefreshError(
+        error instanceof Error ? error.message : "Refresh failed — please try again in a bit.",
+      );
+    },
+  });
+  const refreshData = () => {
+    setRefreshError(null);
+    refreshMutation.mutate();
+  };
+
   /* Player state that survives closing the app: the mute setting and,
      for a podcast episode, which episode was playing and where it
      got to — so on reopen the episode is sitting there ready to
@@ -1383,8 +1481,11 @@ export function App() {
   const loadTrack = (track: Track, startAt = 0) => {
     const el = audioRef.current;
     if (!el) return;
-    /* Starting a podcast episode takes the radio off air. */
-    if (radioAudioRef.current) radioAudioRef.current.pause();
+    /* Starting a podcast episode stops the radio outright — only
+       one medium ever plays at a time (stopRadio is defined with
+       the radio controls below; it only runs on a user tap, by
+       which time every control exists). */
+    stopRadio();
     setAudioFocus("podcast");
     cancelBreath();
     cancelFade();
@@ -1445,20 +1546,48 @@ export function App() {
     const el = audioRef.current;
     if (!el || !currentTrackRef.current) return;
     if (el.paused) {
-      /* Resuming a podcast takes the radio off air. */
-      if (radioAudioRef.current) radioAudioRef.current.pause();
+      /* Resuming a podcast stops the radio outright — one medium
+         at a time. */
+      stopRadio();
       setAudioFocus("podcast");
       void el.play().catch(() => setIsPlaying(false));
       if (el.volume < 1) fadeVolumeTo(1, FADE_MS);
     } else el.pause();
   };
 
+  /* One mute for the shared player — it applies to whichever
+     medium is loaded (podcast episode or radio), since only one
+     ever plays at a time. */
   const toggleMute = () => {
-    const el = audioRef.current;
     const next = !muted;
     setMuted(next);
-    if (el) el.muted = next;
+    if (audioRef.current) audioRef.current.muted = next;
+    if (radioAudioRef.current) radioAudioRef.current.muted = next;
     persistPlayerPatch({ muted: next });
+  };
+
+  /* Stop — not just pause: the episode is unloaded, the saved
+     resume position is cleared and the shared player bar clears,
+     so the podcast is fully off. The current-track ref is nulled
+     BEFORE the element pauses, so the pause listener's position
+     save has nothing to re-save. */
+  const stopPodcast = () => {
+    const el = audioRef.current;
+    cancelBreath();
+    cancelFade();
+    fadingOutRef.current = false;
+    currentTrackRef.current = null;
+    queueRef.current = [];
+    if (el) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    }
+    setCurrentTrack(null);
+    setIsPlaying(false);
+    setElapsed(0);
+    setDuration(0);
+    persistPlayerPatch({ episode: null });
   };
 
   const stepQueue = (dir: 1 | -1) => {
@@ -1625,6 +1754,7 @@ export function App() {
     try {
       ms.setActionHandler("play", () => togglePlay());
       ms.setActionHandler("pause", () => togglePlay());
+      ms.setActionHandler("stop", () => stopPodcast());
       ms.setActionHandler("previoustrack", () => stepQueue(-1));
       ms.setActionHandler("nexttrack", () => stepQueue(1));
       ms.setActionHandler("seekto", (details) => {
@@ -1677,7 +1807,9 @@ export function App() {
     const el = radioAudioRef.current;
     if (!el || !radioStationRef.current) return;
     if (el.paused) {
-      if (audioRef.current) audioRef.current.pause();
+      /* Resuming the radio stops any podcast episode outright —
+         one medium at a time. */
+      stopPodcast();
       setAudioFocus("radio");
       /* A station that failed gets a full reload on retry, not a
          bare play() against a broken src. */
@@ -1698,7 +1830,9 @@ export function App() {
   const playRadioStation = (station: RadioStation, forceReload = false) => {
     const el = radioAudioRef.current;
     if (!el) return;
-    if (audioRef.current) audioRef.current.pause();
+    /* Starting the radio stops any podcast episode outright —
+       one medium at a time. */
+    stopPodcast();
     setAudioFocus("radio");
     if (!forceReload && radioStationRef.current?.id === station.id && !radioErrorRef.current) {
       if (el.paused) void el.play().catch((e: unknown) => failRadio(e));
@@ -1713,6 +1847,7 @@ export function App() {
     radioErrorRef.current = null;
     setRadioError(null);
     el.src = streamUrl;
+    el.muted = muted;
     void el.play().catch((e: unknown) => failRadio(e));
   };
 
@@ -2243,16 +2378,21 @@ export function App() {
   const isTerms = view === "terms";
   const isHome = view === "home";
   const isNews = view === "top-news" || view === "afl";
-  /* The radio mini player is up only while the radio is actually
-     playing — or while it carries a load error for the loaded
-     station, so a failed stream still tells the listener. Pausing
-     or stopping takes the bar away completely: no dead ABC Sport
-     bar with a Play button left sitting above the footer. The
-     station itself stays loaded on a pause, resumable from the
-     radio sheet; a stop clears it entirely (stopRadio). */
-  const radioBarVisible =
-    radioStation !== null &&
-    (radioPlaying || (radioError !== null && radioError.stationId === radioStation.id));
+  /* The ONE shared mini player (podcast + radio) shows whichever
+     medium was started most recently and is still loaded — the
+     audio focus — falling back to the other medium if the focused
+     one has been stopped and cleared. A paused medium stays in
+     the bar with a Play button, so the bar always matches the
+     state the episode rows and the radio sheet show; Stop or
+     Close clears the medium and the bar goes away. */
+  const playerMedium: "podcast" | "radio" | null =
+    audioFocus === "radio" && radioStation
+      ? "radio"
+      : currentTrack
+        ? "podcast"
+        : radioStation
+          ? "radio"
+          : null;
   const viewSport =
     !isPodcasts &&
     !isArchives &&
@@ -2988,9 +3128,7 @@ export function App() {
           of the mini player floating above it) — the pill never sits
           over content at the end of the scroll. */}
       <main
-        className={`mx-auto max-w-3xl px-4 ${
-          currentTrack && radioBarVisible ? "pb-80" : currentTrack || radioBarVisible ? "pb-60" : "pb-40"
-        }`}
+        className={`mx-auto max-w-3xl px-4 ${playerMedium ? "pb-64" : "pb-40"}`}
       >
         <div key={viewFadeKey} className={isFadingOut ? "view-fade-out" : "view-fade"}>
         {allQuery.isPending ? (
@@ -3021,7 +3159,13 @@ export function App() {
             stickyTop={headerHeight}
           />
         ) : isHome ? (
-          <HomeView ladders={ladders} fixtureSets={fixtureSets} />
+          <HomeView
+            ladders={ladders}
+            fixtureSets={fixtureSets}
+            onRefresh={refreshData}
+            refreshing={refreshMutation.isPending}
+            refreshError={refreshError}
+          />
         ) : isPodcasts ? (
           <PodcastsView
             player={player}
@@ -3045,6 +3189,9 @@ export function App() {
             loading={standingsQuery.isPending}
             error={standingsQuery.isError}
             onRetry={() => standingsQuery.refetch()}
+            onRefresh={refreshData}
+            refreshing={refreshMutation.isPending}
+            refreshError={refreshError}
             focusKey={ladderFocus}
             onFocus={setLadderFocus}
             onBack={handleBack}
@@ -3057,6 +3204,9 @@ export function App() {
             loading={fixturesQuery.isPending}
             error={fixturesQuery.isError}
             onRetry={() => fixturesQuery.refetch()}
+            onRefresh={refreshData}
+            refreshing={refreshMutation.isPending}
+            refreshError={refreshError}
             focusKey={fixtureFocus}
             onFocus={setFixtureFocus}
             onBack={handleBack}
@@ -3247,112 +3397,194 @@ export function App() {
           radio only ever loads a stream on an explicit Play tap. */}
       <audio ref={radioAudioRef} preload="none" aria-hidden="true" />
 
-      {/* Mini player — keeps podcast controls in reach while reading the news.
-          It floats just above the footer nav. */}
-      {currentTrack && (
+      {/* THE shared mini player — one bar for podcast and radio
+          alike, floating just above the footer nav (never over
+          it, so News / Home / Podcasts stay tappable, and with
+          safe-area clearance below the nav so nothing sits under
+          the Powered by Netlify badge). It shows the medium that
+          was started most recently: a podcast episode gets a
+          progress bar with seek plus elapsed / remaining times;
+          the radio gets a LIVE badge and no seek (a live stream
+          has nothing to seek). Both get the same controls — one
+          Play/Pause toggle that flips with the real play state,
+          Stop (fully stops and clears the medium), mute, and a
+          Close X (stops and removes the bar). The bar renders from
+          the same state as the episode rows and the radio sheet,
+          so the bar and the lists never disagree: paused in the
+          list means the bar shows Play. */}
+      {playerMedium && (
         <div
           className={`fixed inset-x-0 z-40 transition-all duration-300 ${
             searchActive ? "pointer-events-none translate-y-4 opacity-0" : ""
           }`}
-          style={{ bottom: "calc(5.25rem + env(safe-area-inset-bottom, 0px))" }}
+          style={{ bottom: "calc(5.5rem + env(safe-area-inset-bottom, 0px))" }}
           aria-hidden={searchActive || undefined}
         >
           <div className="mx-auto max-w-3xl px-3 pb-2">
-            <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] py-1.5 pr-1.5 pl-4">
-              <button
-                type="button"
-                aria-label="Open Podcasts"
-                onClick={() => goPodcasts()}
-                className="min-w-0 flex-1 truncate text-left text-[13px] font-bold"
-              >
-                <span aria-hidden className="now-playing-dot mr-2 align-middle" />
-                <span className="mr-2 text-[10px] font-black tracking-widest text-[var(--accent)] uppercase">
-                  Podcast
-                </span>
-                {currentTrack.title}
-              </button>
-              <button
-                type="button"
-                aria-label={muted ? "Unmute the podcast player" : "Mute the podcast player"}
-                aria-pressed={muted}
-                onClick={toggleMute}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)]"
-              >
-                {muted ? <VolumeOffIcon /> : <VolumeOnIcon />}
-              </button>
-              <button
-                type="button"
-                aria-label={isPlaying ? `Pause: ${currentTrack.title}` : `Play: ${currentTrack.title}`}
-                onClick={togglePlay}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]"
-              >
-                {isPlaying ? <PauseIcon /> : <PlayIcon />}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Radio mini player — floats above the footer on every tab
-          while the radio is playing (stacked above the podcast mini
-          player when both are up). Pausing or stopping removes it
-          completely; it never lingers as a dead bar. Tap the station
-          name to reopen the radio sheet and change station. */}
-      {radioBarVisible && radioStation && (
-        <div
-          className={`fixed inset-x-0 z-40 transition-all duration-300 ${
-            searchActive ? "pointer-events-none translate-y-4 opacity-0" : ""
-          }`}
-          style={{
-            bottom: currentTrack
-              ? "calc(9.75rem + env(safe-area-inset-bottom, 0px))"
-              : "calc(5.25rem + env(safe-area-inset-bottom, 0px))",
-          }}
-          aria-hidden={searchActive || undefined}
-        >
-          <div className="mx-auto max-w-3xl px-3 pb-2">
-            <div className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] py-1.5 pr-1.5 pl-4">
-              <button
-                type="button"
-                aria-label={
-                  radioError && radioError.stationId === radioStation.id
-                    ? `Radio — couldn't play ${radioStation.name}, stream unavailable. Open the radio to retry`
-                    : `Radio — ${radioStation.name}. Open the radio to change station`
-                }
-                onClick={() => setRadioSheetOpen(true)}
-                className="min-w-0 flex-1 truncate text-left text-[13px] font-bold"
-              >
-                {radioError && radioError.stationId === radioStation.id ? (
-                  <span className="text-red-300">Couldn&rsquo;t play {radioStation.name} — stream unavailable</span>
-                ) : (
-                  <>
-                    {radioPlaying ? (
-                      <span className="mr-2 align-middle">
-                        <RadioEqBars />
+            <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              {playerMedium === "podcast" && currentTrack ? (
+                <>
+                  <div className="flex items-start gap-2">
+                    <button
+                      type="button"
+                      aria-label="Open Podcasts"
+                      onClick={() => goPodcasts()}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span aria-hidden className="now-playing-dot shrink-0" />
+                        <span className="text-[10px] font-black tracking-widest text-[var(--accent)] uppercase">
+                          Podcast
+                        </span>
+                        <span className="truncate text-[13px] font-bold">{currentTrack.title}</span>
                       </span>
-                    ) : (
-                      <span aria-hidden className="mr-2 inline-block h-2 w-2 rounded-full bg-red-500 align-middle" />
-                    )}
-                    <span className="mr-2 text-[10px] font-black tracking-widest text-[var(--accent)] uppercase">
-                      Radio
+                      <span className="mt-0.5 block truncate text-[11px] text-[var(--dim)]">
+                        {currentTrack.subtitle}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Close the player — stop the podcast"
+                      onClick={stopPodcast}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)] text-sm"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <div className="mt-1 flex items-center gap-2 text-[11px] font-semibold text-[var(--dim)] tabular-nums">
+                    <span aria-hidden>{clockLabel(elapsed)}</span>
+                    <input
+                      type="range"
+                      aria-label={`Seek in ${currentTrack.title} — ${clockLabel(elapsed)} of ${clockLabel(
+                        duration > 0 ? duration : currentTrack.durationSecs,
+                      )}`}
+                      min={0}
+                      max={Math.max(1, Math.floor(duration > 0 ? duration : currentTrack.durationSecs))}
+                      step={1}
+                      value={Math.min(
+                        Math.floor(elapsed),
+                        Math.max(1, Math.floor(duration > 0 ? duration : currentTrack.durationSecs)),
+                      )}
+                      onChange={(e) => seekTo(Number(e.target.value))}
+                      className="min-w-0 flex-1 accent-[var(--accent)]"
+                    />
+                    <span aria-hidden>
+                      -
+                      {clockLabel(
+                        Math.max(0, (duration > 0 ? duration : currentTrack.durationSecs) - elapsed),
+                      )}
                     </span>
-                    {radioStation.name}
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                aria-label={radioPlaying ? `Pause ${radioStation.name}` : `Play ${radioStation.name}`}
-                onClick={toggleRadio}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]"
-              >
-                {radioPlaying ? <PauseIcon /> : <PlayIcon />}
-              </button>
+                  </div>
+                  <div className="mt-1 flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={isPlaying ? `Pause: ${currentTrack.title}` : `Play: ${currentTrack.title}`}
+                      onClick={togglePlay}
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]"
+                    >
+                      {isPlaying ? <PauseIcon /> : <PlayIcon />}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Stop: ${currentTrack.title}`}
+                      onClick={stopPodcast}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)]"
+                    >
+                      <StopIcon />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={muted ? "Unmute the player" : "Mute the player"}
+                      aria-pressed={muted}
+                      onClick={toggleMute}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)]"
+                    >
+                      {muted ? <VolumeOffIcon /> : <VolumeOnIcon />}
+                    </button>
+                  </div>
+                </>
+              ) : radioStation ? (
+                <>
+                  <div className="flex items-start gap-2">
+                    <button
+                      type="button"
+                      aria-label={
+                        radioError && radioError.stationId === radioStation.id
+                          ? `Radio — couldn't play ${radioStation.name}, stream unavailable. Open the radio to retry`
+                          : `Radio — ${radioStation.name}. Open the radio to change station`
+                      }
+                      onClick={() => setRadioSheetOpen(true)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <span className="flex items-center gap-2">
+                        {radioPlaying ? (
+                          <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-red-600 px-2 py-0.5 text-[9px] font-black tracking-widest text-white uppercase">
+                            <span aria-hidden className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+                            Live
+                          </span>
+                        ) : (
+                          <span className="shrink-0 rounded-full border border-[var(--border)] px-2 py-0.5 text-[9px] font-black tracking-widest text-[var(--dim)] uppercase">
+                            Paused
+                          </span>
+                        )}
+                        <span className="text-[10px] font-black tracking-widest text-[var(--accent)] uppercase">
+                          Radio
+                        </span>
+                        <span className="truncate text-[13px] font-bold">{radioStation.name}</span>
+                        {radioPlaying && (
+                          <span aria-hidden className="shrink-0">
+                            <RadioEqBars />
+                          </span>
+                        )}
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11px] text-[var(--dim)]">
+                        {radioError && radioError.stationId === radioStation.id
+                          ? "Couldn't play — stream unavailable"
+                          : radioStation.covers}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Close the player — stop the radio"
+                      onClick={stopRadio}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)] text-sm"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <div className="mt-2 flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={radioPlaying ? `Pause ${radioStation.name}` : `Play ${radioStation.name}`}
+                      onClick={toggleRadio}
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]"
+                    >
+                      {radioPlaying ? <PauseIcon /> : <PlayIcon />}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Stop ${radioStation.name} and turn the radio off`}
+                      onClick={stopRadio}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)]"
+                    >
+                      <StopIcon />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={muted ? "Unmute the player" : "Mute the player"}
+                      aria-pressed={muted}
+                      onClick={toggleMute}
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)]"
+                    >
+                      {muted ? <VolumeOffIcon /> : <VolumeOnIcon />}
+                    </button>
+                  </div>
+                </>
+              ) : null}
             </div>
           </div>
         </div>
       )}
-
       {/* Footer nav — News ~ Home ~ Podcasts on a dark bar. The
           active tab is gold with no coloured background behind it;
           inactive tabs are grey. Podcasts keeps its new-episode dot. */}
@@ -3363,7 +3595,7 @@ export function App() {
           searchActive ? "pointer-events-none translate-y-[130%] opacity-0" : ""
         }`}
       >
-        <div className="mx-auto max-w-3xl px-3 pb-2">
+        <div className="mx-auto max-w-3xl px-3 pb-3">
           <div className="grid grid-cols-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1.5">
             <button
               type="button"
@@ -4350,6 +4582,9 @@ function StandingsView({
   loading,
   error,
   onRetry,
+  onRefresh,
+  refreshing,
+  refreshError,
   focusKey,
   onFocus,
   onBack,
@@ -4360,6 +4595,11 @@ function StandingsView({
   loading: boolean;
   error: boolean;
   onRetry: () => void;
+  /* Manual refresh — the real cache refresh, so a ladder that has
+     never been fetched can be fetched on demand. */
+  onRefresh: () => void;
+  refreshing: boolean;
+  refreshError: string | null;
   focusKey: string | null;
   onFocus: (key: string | null) => void;
   onBack?: () => void;
@@ -4405,17 +4645,44 @@ function StandingsView({
 
         {selected.rows.length === 0 ? (
           <div className="mt-6 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
-            <p className="text-lg font-black tracking-wide uppercase">
-              This ladder hasn't loaded yet
-            </p>
-            <button
-              type="button"
-              aria-label="Retry loading the standings"
-              onClick={onRetry}
-              className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
-            >
-              Try again
-            </button>
+            {selected.updatedAt === null ? (
+              <>
+                <p className="text-lg font-black tracking-wide uppercase">
+                  Ladder not fetched yet
+                </p>
+                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                  Waiting for the first scan — or fetch it right now.
+                </p>
+                <button
+                  type="button"
+                  aria-label="Refresh now — fetch the latest ladders"
+                  onClick={onRefresh}
+                  disabled={refreshing}
+                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)] disabled:opacity-60"
+                >
+                  {refreshing ? "Refreshing…" : "Refresh now"}
+                </button>
+                {refreshError && (
+                  <p role="alert" className="mt-3 text-sm font-semibold text-red-300">
+                    {refreshError}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <p className="text-lg font-black tracking-wide uppercase">
+                  This ladder hasn't loaded yet
+                </p>
+                <button
+                  type="button"
+                  aria-label="Retry loading the standings"
+                  onClick={onRetry}
+                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
+                >
+                  Try again
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <div className="mt-4 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
@@ -4472,9 +4739,25 @@ function StandingsView({
   return (
     <div>
       {onBack && <StickyBackBar label={backLabel ?? "Back to News"} onBack={onBack} stickyTop={stickyTop} />}
-      <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
-        Standings
-      </h1>
+      <div className="flex items-start justify-between gap-3">
+        <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
+          Standings
+        </h1>
+        <button
+          type="button"
+          aria-label="Refresh now — fetch the latest ladders"
+          onClick={onRefresh}
+          disabled={refreshing}
+          className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-60"
+        >
+          {refreshing ? "Refreshing…" : "Refresh now"}
+        </button>
+      </div>
+      {refreshError && (
+        <p role="alert" className="mt-2 text-sm font-semibold text-red-300">
+          {refreshError}
+        </p>
+      )}
       {loading && ladders.length === 0 ? (
         <p className="py-16 text-center text-[var(--dim)]">Loading the ladders…</p>
       ) : error && ladders.length === 0 ? (
@@ -4575,13 +4858,98 @@ function groupFixtureGames(games: FixtureGame[]): Array<{ label: string; games: 
   return groups;
 }
 
+/* Full team lists per league, in the exact names each league's own
+   source uses (Squiggle for the AFL, the AFL API for the AFLW,
+   Cricket Australia for the BBL, TheSportsDB / football-data.org
+   for the EPL — the picker's name matching strips a trailing "FC",
+   so "Arsenal" still matches football-data's "Arsenal FC"). The
+   picker reads its teams from the cached ladders first; these
+   lists are the fallback so the picker works before the first
+   standings scan has ever run (empty cache on a brand-new site)
+   and in the off-season — it never collapses to just "Skip". */
+const FALLBACK_TEAMS: Record<string, string[]> = {
+  afl: [
+    "Adelaide",
+    "Brisbane Lions",
+    "Carlton",
+    "Collingwood",
+    "Essendon",
+    "Fremantle",
+    "Geelong",
+    "Gold Coast",
+    "Greater Western Sydney",
+    "Hawthorn",
+    "Melbourne",
+    "North Melbourne",
+    "Port Adelaide",
+    "Richmond",
+    "St Kilda",
+    "Sydney",
+    "West Coast",
+    "Western Bulldogs",
+  ],
+  aflw: [
+    "Adelaide Crows",
+    "Brisbane Lions",
+    "Carlton",
+    "Collingwood",
+    "Essendon",
+    "Fremantle",
+    "Geelong Cats",
+    "Gold Coast Suns",
+    "GWS Giants",
+    "Hawthorn",
+    "Melbourne",
+    "North Melbourne",
+    "Port Adelaide",
+    "Richmond",
+    "St Kilda",
+    "Sydney Swans",
+    "West Coast Eagles",
+    "Western Bulldogs",
+  ],
+  bbl: [
+    "Adelaide Strikers",
+    "Brisbane Heat",
+    "Hobart Hurricanes",
+    "Melbourne Renegades",
+    "Melbourne Stars",
+    "Perth Scorchers",
+    "Sydney Sixers",
+    "Sydney Thunder",
+  ],
+  epl: [
+    "Arsenal",
+    "Aston Villa",
+    "Bournemouth",
+    "Brentford",
+    "Brighton and Hove Albion",
+    "Chelsea",
+    "Coventry City",
+    "Crystal Palace",
+    "Everton",
+    "Fulham",
+    "Hull City",
+    "Ipswich Town",
+    "Leeds United",
+    "Liverpool",
+    "Manchester City",
+    "Manchester United",
+    "Newcastle United",
+    "Nottingham Forest",
+    "Sunderland",
+    "Tottenham Hotspur",
+  ],
+};
+
 /* ------------------------------------------------------------------ */
 /* Home — a simple team picker and one next-game line per picked     */
 /* team. Pick one team per league (AFL, AFLW, BBL, EPL) or       */
 /* Skip; picks save on this device and stay on reload. No news, no    */
 /* standings, no cards on Home — just the lines. Team lists come      */
-/* from the cached ladders; next games from the cached fixtures,      */
-/* all times in Melbourne time (Australia/Melbourne).                 */
+/* from the cached ladders, with FALLBACK_TEAMS standing in until a    */
+/* league's ladder has been fetched once; next games come from the    */
+/* cached fixtures, all times in Melbourne time (Australia/Melbourne). */
 /* ------------------------------------------------------------------ */
 
 const HOME_PICK_LEAGUES = [
@@ -4674,9 +5042,17 @@ function homeGameWhenLabel(iso: string): string {
 function HomeView({
   ladders,
   fixtureSets,
+  onRefresh,
+  refreshing,
+  refreshError,
 }: {
   ladders: Ladder[];
   fixtureSets: FixtureSet[];
+  /* Manual refresh — runs the combined cache refresh so a picker
+     still waiting on the first scan can fetch straight away. */
+  onRefresh: () => void;
+  refreshing: boolean;
+  refreshError: string | null;
 }) {
   const [picks, setPicks] = useState<HomePicks>(loadHomePicks);
   /* The picker can be hidden once teams are picked and opened again
@@ -4709,6 +5085,12 @@ function HomeView({
     const team = picks[league.key];
     if (!team) return [];
     const set = fixtureSets.find((s) => s.key === league.key);
+    /* This league's fixtures have never been fetched (empty cache,
+       first scan still to run) — say so plainly instead of claiming
+       there is no game this week. */
+    if (!set || !set.updatedAt) {
+      return [{ key: league.key, text: `${team} - Fixtures not fetched yet - ${league.label}` }];
+    }
     const game = set?.upcoming.find((g) => {
       if (g.played) return false;
       const t = new Date(g.startUtc).getTime();
@@ -4744,8 +5126,12 @@ function HomeView({
       <div className="content-fade mt-5 flex flex-col gap-4">
         {HOME_PICK_LEAGUES.map((league) => {
           const ladder = ladders.find((l) => l.key === league.key);
-          const teams = [...new Set((ladder?.rows ?? []).map((r) => r.team))].sort((a, b) =>
-            a.localeCompare(b),
+          /* Teams come from the cached ladder; until that league's
+             ladder has ever been fetched, the full fallback list
+             stands in so the picker is never just "Skip". */
+          const ladderTeams = [...new Set((ladder?.rows ?? []).map((r) => r.team))];
+          const teams = (ladderTeams.length > 0 ? ladderTeams : (FALLBACK_TEAMS[league.key] ?? [])).sort(
+            (a, b) => a.localeCompare(b),
           );
           return (
             <div key={league.key} className="flex items-center gap-3">
@@ -4772,6 +5158,37 @@ function HomeView({
             </div>
           );
         })}
+        {/* Some leagues' fixtures have never been fetched (a new
+            site before its first scheduled scan): the picker above
+            already works off the fallback team lists, and this note
+            + Refresh button say what's missing and fetch it now
+            instead of leaving the reader stuck on "Not fetched
+            yet". */}
+        {HOME_PICK_LEAGUES.some((league) => {
+          const set = fixtureSets.find((s) => s.key === league.key);
+          return !set || !set.updatedAt;
+        }) && (
+          <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+            <p className="text-sm font-semibold">Fixtures not fetched yet — waiting for first scan</p>
+            <p className="mt-0.5 text-[13px] text-[var(--dim)]">
+              Team picks work now; next-game times appear once the first fixtures scan lands.
+            </p>
+            <button
+              type="button"
+              aria-label="Refresh now — fetch the latest ladders, fixtures and news"
+              onClick={onRefresh}
+              disabled={refreshing}
+              className="mt-2.5 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60"
+            >
+              {refreshing ? "Refreshing…" : "Refresh now"}
+            </button>
+            {refreshError && (
+              <p role="alert" className="mt-2 text-[13px] font-semibold text-red-300">
+                {refreshError}
+              </p>
+            )}
+          </div>
+        )}
       </div>
       )}
 
@@ -4845,6 +5262,9 @@ function FixturesView({
   loading,
   error,
   onRetry,
+  onRefresh,
+  refreshing,
+  refreshError,
   focusKey,
   onFocus,
   onBack,
@@ -4855,6 +5275,13 @@ function FixturesView({
   loading: boolean;
   error: boolean;
   onRetry: () => void;
+  /* Manual refresh — runs the real cache refresh (not just a
+     re-read), so a set that has never been fetched can be fetched
+     on demand; a failure shows as an error line, not a stuck
+     "Not fetched yet". */
+  onRefresh: () => void;
+  refreshing: boolean;
+  refreshError: string | null;
   focusKey: string | null;
   onFocus: (key: string | null) => void;
   onBack?: () => void;
@@ -4887,17 +5314,44 @@ function FixturesView({
 
         {!hasGames ? (
           <div className="mt-6 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
-            <p className="text-lg font-black tracking-wide uppercase">
-              These fixtures haven't loaded yet
-            </p>
-            <button
-              type="button"
-              aria-label="Retry loading the fixtures"
-              onClick={onRetry}
-              className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
-            >
-              Try again
-            </button>
+            {selected.updatedAt === null ? (
+              <>
+                <p className="text-lg font-black tracking-wide uppercase">
+                  Fixtures not fetched yet
+                </p>
+                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                  Waiting for the first scan — or fetch them right now.
+                </p>
+                <button
+                  type="button"
+                  aria-label="Refresh now — fetch the latest fixtures"
+                  onClick={onRefresh}
+                  disabled={refreshing}
+                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)] disabled:opacity-60"
+                >
+                  {refreshing ? "Refreshing…" : "Refresh now"}
+                </button>
+                {refreshError && (
+                  <p role="alert" className="mt-3 text-sm font-semibold text-red-300">
+                    {refreshError}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <p className="text-lg font-black tracking-wide uppercase">
+                  These fixtures haven't loaded yet
+                </p>
+                <button
+                  type="button"
+                  aria-label="Retry loading the fixtures"
+                  onClick={onRetry}
+                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
+                >
+                  Try again
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <>
@@ -4926,9 +5380,25 @@ function FixturesView({
   return (
     <div>
       {onBack && <StickyBackBar label={backLabel ?? "Back to News"} onBack={onBack} stickyTop={stickyTop} />}
-      <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
-        Fixtures
-      </h1>
+      <div className="flex items-start justify-between gap-3">
+        <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
+          Fixtures
+        </h1>
+        <button
+          type="button"
+          aria-label="Refresh now — fetch the latest fixtures"
+          onClick={onRefresh}
+          disabled={refreshing}
+          className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-60"
+        >
+          {refreshing ? "Refreshing…" : "Refresh now"}
+        </button>
+      </div>
+      {refreshError && (
+        <p role="alert" className="mt-2 text-sm font-semibold text-red-300">
+          {refreshError}
+        </p>
+      )}
       {loading && sets.length === 0 ? (
         <p className="py-16 text-center text-[var(--dim)]">Loading the fixtures…</p>
       ) : error && sets.length === 0 ? (

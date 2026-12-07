@@ -8,11 +8,20 @@
  * the client already expects:
  *
  * - getStandings / getFixtures / getNews read ONLY the Blobs
- *   caches the scheduled functions write (store "chipkickmedia":
+ *   caches the refresh functions write (store "chipkickmedia":
  *   standings.json / fixtures.json / news.json). This function
  *   never calls the upstream sports APIs — refreshing stays with
  *   standings.js (daily 6am Adelaide), fixtures.js (Tue & Fri 6am
- *   Adelaide) and news.js (hourly), exactly as scheduled.
+ *   Adelaide) and news.js (hourly), exactly as scheduled via
+ *   their *-scheduled.js twins, and each can also be run on
+ *   demand with a browser GET to its own function URL.
+ * - refreshStandings / refreshFixtures / refreshNews /
+ *   refreshAllCaches run the three refresh functions in-process
+ *   (the same modules the scheduled twins run — identical code,
+ *   identical Blobs writes) and answer with the Muse actions'
+ *   { updated, failed } shape. This backs the app's "Refresh now"
+ *   button, so a brand-new site can fill its caches on demand
+ *   instead of waiting for the first scheduled scan.
  * - getPodcastEpisodes / getPodcastLatestEpisodes fetch the shows'
  *   own public RSS feeds server-side (the browser cannot, CORS)
  *   and return the latest episodes; audio itself streams direct
@@ -34,6 +43,9 @@
  * never an error page.
  */
 import { getStore } from "@netlify/blobs";
+import runStandings from "./standings.js";
+import runFixtures from "./fixtures.js";
+import runNews from "./news.js";
 
 const json = (status, body) =>
   new Response(JSON.stringify(body), {
@@ -381,6 +393,18 @@ async function getRadioStations() {
   return { stations: [station] };
 }
 
+/* Run one refresh function module and read back its
+   { updated, failed } summary (each refresh handler returns a
+   short JSON Response with counts — see standings.js). */
+async function callRefresh(run) {
+  const res = await run();
+  const body = await res.json().catch(() => ({}));
+  return {
+    updated: Array.isArray(body.updated) ? body.updated : [],
+    failed: Array.isArray(body.failed) ? body.failed : [],
+  };
+}
+
 export default async (req) => {
   if (req.method !== "POST") return json(405, { error: "Method not allowed" });
   let body;
@@ -401,6 +425,28 @@ export default async (req) => {
         return json(200, await getNews());
       case "getRadioStations":
         return json(200, await getRadioStations());
+      case "refreshStandings":
+        return json(200, await callRefresh(runStandings));
+      case "refreshFixtures":
+        return json(200, await callRefresh(runFixtures));
+      case "refreshNews":
+        return json(200, await callRefresh(runNews));
+      case "refreshAllCaches": {
+        /* The Muse action's shape: every entry prefixed by its
+           cache (standings:afl, fixtures:epl, news:bbl, …). */
+        const parts = [
+          ["standings", await callRefresh(runStandings)],
+          ["fixtures", await callRefresh(runFixtures)],
+          ["news", await callRefresh(runNews)],
+        ];
+        const updated = [];
+        const failed = [];
+        for (const [prefix, res] of parts) {
+          for (const key of res.updated) updated.push(`${prefix}:${key}`);
+          for (const key of res.failed) failed.push(`${prefix}:${key}`);
+        }
+        return json(200, { updated, failed });
+      }
       case "getPodcastEpisodes": {
         const showId = typeof args.showId === "string" ? args.showId : "";
         if (!(showId in PODCAST_FEEDS)) return json(400, { error: "Unknown podcast show" });
