@@ -1407,6 +1407,63 @@ export function App() {
     refreshMutation.mutate();
   };
 
+  /* First-load self-population — a brand-new site (empty Blobs,
+     no cache written yet) must not sit on an empty feed until the
+     first scheduled scan or until someone finds the Refresh now
+     button. Once the three cache reads have settled, if any cache
+     has NEVER been fetched (every entry still carries a null
+     updatedAt), the app runs the same combined refresh itself,
+     exactly once per page load, and the invalidations in the
+     mutation re-read the caches when it lands. While that first
+     refresh is in flight the feed shows a loading state; if it
+     finishes and the caches are still completely empty, the feed
+     shows the first-load error state with a Retry instead of a
+     settled empty feed. A cache that has been fetched before —
+     even one whose sport simply has no stories right now — never
+     triggers this: "caught up" stays "caught up". */
+  const cachesSettled =
+    !standingsQuery.isPending && !fixturesQuery.isPending && !newsQuery.isPending;
+  const standingsNeverFetched =
+    ladders.length > 0 && ladders.every((l) => l.updatedAt === null);
+  const fixturesNeverFetched =
+    fixtureSets.length > 0 && fixtureSets.every((s) => s.updatedAt === null);
+  const newsNeverFetched =
+    newsSports.length > 0 && newsSports.every((s) => s.updatedAt === null);
+  const anyCacheNeverFetched =
+    standingsNeverFetched || fixturesNeverFetched || newsNeverFetched;
+  const allCachesNeverFetched =
+    standingsNeverFetched && fixturesNeverFetched && newsNeverFetched;
+  const [autoRefreshState, setAutoRefreshState] = useState<"idle" | "running" | "done">("idle");
+  const autoRefreshSawPendingRef = useRef(false);
+  useEffect(() => {
+    if (!cachesSettled || !anyCacheNeverFetched || autoRefreshState !== "idle") return;
+    autoRefreshSawPendingRef.current = false;
+    setAutoRefreshState("running");
+    refreshData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cachesSettled, anyCacheNeverFetched, autoRefreshState]);
+  useEffect(() => {
+    if (autoRefreshState !== "running") return;
+    if (refreshMutation.isPending) {
+      autoRefreshSawPendingRef.current = true;
+      return;
+    }
+    if (autoRefreshSawPendingRef.current && cachesSettled) {
+      setAutoRefreshState("done");
+    }
+  }, [autoRefreshState, refreshMutation.isPending, cachesSettled]);
+  /* The first-load states only apply while there is genuinely
+     nothing to show anywhere — once any cache has data, the normal
+     per-view states take over. */
+  const firstLoadLoading = allCachesNeverFetched && autoRefreshState !== "done";
+  const firstLoadFailed =
+    allCachesNeverFetched && autoRefreshState === "done" && !refreshMutation.isPending;
+  const retryFirstLoad = () => {
+    autoRefreshSawPendingRef.current = false;
+    setAutoRefreshState("running");
+    refreshData();
+  };
+
   /* Player state that survives closing the app: the mute setting and,
      for a podcast episode, which episode was playing and where it
      got to — so on reopen the episode is sitting there ready to
@@ -3343,9 +3400,44 @@ export function App() {
               </section>
             )}
 
-            {/* Nothing for this sport right now — the reader is
-                caught up, with a way through to Play. */}
+            {/* Nothing for this sport right now. Three states:
+                while the first-load refresh is still running (the
+                caches have never been fetched at all) this is a
+                loading state, never "caught up"; if that refresh
+                finished and the caches are still completely empty
+                it is an error state with a Retry; only once the
+                caches hold data is the reader genuinely caught up,
+                with a way through to Play. */}
             {feedArticles.length === 0 && !newsQuery.isPending && (!feedNews || feedNews.items.length === 0) && (
+              firstLoadLoading ? (
+                <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center" role="status">
+                  <p className="text-lg font-black tracking-wide uppercase">Loading the latest</p>
+                  <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                    Fetching the newest stories, ladders and fixtures — a first load takes a few seconds.
+                  </p>
+                </div>
+              ) : firstLoadFailed ? (
+                <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
+                  <p className="text-lg font-black tracking-wide uppercase">The latest didn't load</p>
+                  <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                    The first scan didn't come back. Check your connection and try again.
+                  </p>
+                  <button
+                    type="button"
+                    aria-label="Retry loading the latest news, ladders and fixtures"
+                    onClick={retryFirstLoad}
+                    disabled={refreshMutation.isPending}
+                    className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--accent-ink)] disabled:opacity-60"
+                  >
+                    {refreshMutation.isPending ? "Refreshing…" : "Try again"}
+                  </button>
+                  {refreshError && (
+                    <p role="alert" className="mx-auto mt-3 max-w-sm text-[13px] font-semibold text-red-300">
+                      {refreshError}
+                    </p>
+                  )}
+                </div>
+              ) : (
               <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
                 <p className="text-lg font-black tracking-wide uppercase">You are caught up</p>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
@@ -3360,6 +3452,7 @@ export function App() {
                   Go to Play
                 </button>
               </div>
+              )
             )}
           </>
         ) : (
@@ -5158,20 +5251,29 @@ function HomeView({
             </div>
           );
         })}
-        {/* Some leagues' fixtures have never been fetched (a new
-            site before its first scheduled scan): the picker above
-            already works off the fallback team lists, and this note
-            + Refresh button say what's missing and fetch it now
+        {/* NO league's fixtures have ever been fetched (a new
+            site before its first scan): the picker above already
+            works off the fallback team lists, and this note +
+            Refresh button say what's missing and fetch it now
             instead of leaving the reader stuck on "Not fetched
-            yet". */}
-        {HOME_PICK_LEAGUES.some((league) => {
-          const set = fixtureSets.find((s) => s.key === league.key);
-          return !set || !set.updatedAt;
-        }) && (
+            yet". The note is deliberately all-or-nothing — it reads
+            the same fixture sets the Fixtures view reads, and only
+            shows while every set is unfetched. The moment any
+            league's fixtures land, Home and the Fixtures page
+            agree and the note is gone; a single league still
+            waiting is reported on that league's own next-game line
+            and its Fixtures page, not by a global banner. */}
+        {fixtureSets.length > 0 && fixtureSets.every((s) => !s.updatedAt) && (
           <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3">
-            <p className="text-sm font-semibold">Fixtures not fetched yet — waiting for first scan</p>
+            <p className="text-sm font-semibold">
+              {refreshing
+                ? "Fetching the latest fixtures…"
+                : "Fixtures not fetched yet — waiting for first scan"}
+            </p>
             <p className="mt-0.5 text-[13px] text-[var(--dim)]">
-              Team picks work now; next-game times appear once the first fixtures scan lands.
+              {refreshing
+                ? "The first scan is running — next-game times appear as soon as it lands."
+                : "Team picks work now; next-game times appear once the first fixtures scan lands."}
             </p>
             <button
               type="button"
@@ -5180,7 +5282,7 @@ function HomeView({
               disabled={refreshing}
               className="mt-2.5 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60"
             >
-              {refreshing ? "Refreshing…" : "Refresh now"}
+              {refreshing ? "Refreshing…" : refreshError ? "Try again" : "Refresh now"}
             </button>
             {refreshError && (
               <p role="alert" className="mt-2 text-[13px] font-semibold text-red-300">

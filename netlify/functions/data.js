@@ -37,10 +37,15 @@
  *   ChipKickMedia-written article was removed on 2026-12-07, so
  *   Home shows only the official external news.
  *
- * A cache that has not been written yet (a brand-new site before
- * its first scheduled run) reads as empty ladders / fixture sets /
- * sports with a null updatedAt — the app's honest empty state,
- * never an error page.
+ * A cache file that has not been written yet (a brand-new site
+ * before its first scheduled run) is refreshed on the spot: the
+ * read runs that cache's refresh function in-process first, then
+ * serves what it wrote, so a first load populates itself. Only if
+ * that refresh also fails does the read fall back to empty ladders
+ * / fixture sets / sports with a null updatedAt — the app's honest
+ * empty state with its own retry, never an error page. The app
+ * likewise triggers refreshAllCaches itself on first load when a
+ * cache has never been fetched.
  */
 import { getStore } from "@netlify/blobs";
 import runStandings from "./standings.js";
@@ -81,8 +86,41 @@ async function readCache(key) {
    calls it updatedAt. Accept either, prefer updatedAt. */
 const stampOf = (entry) => entry?.updatedAt ?? entry?.fetchedAt ?? null;
 
+/* First-load self-heal: a read that finds NO cache file at all
+   (a brand-new site whose Blobs are still empty, before the first
+   scheduled scan) runs that cache's refresh in-process — the same
+   modules the scheduled twins run, with the same Blobs writes —
+   and then re-reads, so the first visitor's feed populates itself
+   instead of sitting empty until the next scheduled run. Only a
+   completely missing file triggers this; a cache that exists (even
+   with a sport legitimately holding no stories) is served as-is.
+   Concurrent first reads share one in-flight refresh per cache,
+   and a failed refresh leaves the honest empty shape — the app's
+   own first-load retry state takes over from there. */
+const inflightRefreshes = new Map();
+function refreshCacheOnce(name, run) {
+  if (!inflightRefreshes.has(name)) {
+    inflightRefreshes.set(
+      name,
+      (async () => {
+        try {
+          await callRefresh(run);
+        } catch {
+          /* the refresh failed — the empty state stands */
+        }
+        inflightRefreshes.delete(name);
+      })(),
+    );
+  }
+  return inflightRefreshes.get(name);
+}
+
 async function getStandings() {
-  const cache = await readCache("standings.json");
+  let cache = await readCache("standings.json");
+  if (!cache) {
+    await refreshCacheOnce("standings", runStandings);
+    cache = await readCache("standings.json");
+  }
   const byKey = new Map((cache?.ladders ?? []).map((l) => [l.key, l]));
   return {
     ladders: LADDER_META.map((meta) => {
@@ -111,7 +149,11 @@ async function getStandings() {
 }
 
 async function getFixtures() {
-  const cache = await readCache("fixtures.json");
+  let cache = await readCache("fixtures.json");
+  if (!cache) {
+    await refreshCacheOnce("fixtures", runFixtures);
+    cache = await readCache("fixtures.json");
+  }
   const byKey = new Map((cache?.sets ?? []).map((s) => [s.key, s]));
   return {
     sets: FIXTURE_META.map((meta) => {
@@ -128,7 +170,11 @@ async function getFixtures() {
 }
 
 async function getNews() {
-  const cache = await readCache("news.json");
+  let cache = await readCache("news.json");
+  if (!cache) {
+    await refreshCacheOnce("news", runNews);
+    cache = await readCache("news.json");
+  }
   const byKey = new Map((cache?.sports ?? []).map((s) => [s.key, s]));
   return {
     sports: NEWS_KEYS.map((key) => {
