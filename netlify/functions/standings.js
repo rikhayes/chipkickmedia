@@ -9,7 +9,7 @@
  * exact same code. This file itself is a plain HTTP function, so
  * opening /.netlify/functions/standings in a browser runs the
  * refresh immediately and returns a short JSON success message.
- * This module's default export fetches the 17 ladders from the
+ * This module's default export fetches the 15 ladders from the
  * same sources the Muse app uses and writes them as ONE cache
  * JSON to Netlify Blobs (store "chipkickmedia", key
  * "standings.json") with its own fetchedAt, so Ladder shows when
@@ -36,12 +36,16 @@
  *   not set, these leagues fall back to TheSportsDB's free
  *   public API (ladder computed from a full-season per-round
  *   sweep of results, dropped rounds retried).
- * - API-Football leagues (A-League Men 188, A-League Women 189
- *   only): api-football (api-sports.io), key read from the
- *   API_FOOTBALL_KEY Netlify env var. A missing key falls back
- *   to the same TheSportsDB sweep; a 429 fails that league
- *   only — the rest still refresh. The A-League is NOT in
- *   football-data.org and is never fetched from there.
+ * - API-Football leagues (A-League Men 188, A-League Women 189,
+ *   Scottish Premiership 179): api-football (api-sports.io), key
+ *   read from the API_FOOTBALL_KEY Netlify env var. ANY failure
+ *   of the API call — missing key, rejection, empty response —
+ *   falls back to TheSportsDB (lookuptable.php first, then the
+ *   computed sweep; ids 4356 / 4805 / 4330, verified live
+ *   2026-12-08); only when the fallback also fails does the
+ *   league fail, and the scan JSON then names both reasons. The
+ *   A-League is NOT in football-data.org and is never fetched
+ *   from there.
  *
  * A fetch that fails keeps that ladder's last cached rows — the
  * cache is only overwritten per-sport on success, never blanked.
@@ -71,6 +75,17 @@ const rec = (v) => (v !== null && typeof v === "object" && !Array.isArray(v) ? v
 const num = (v, fb = 0) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
 const row = (r) => ({ draws: 0, pct: null, nrr: null, gd: null, group: null, winPct: null, gb: null, last10: null, ...r });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/* A failure's message for the scan report (FIX 2026-12-08): the
+   real reason a league failed, with any configured API key value
+   scrubbed out and the length capped — the scan JSON names WHY,
+   never a secret. */
+function sanitiseError(e) {
+  let msg = e instanceof Error ? e.message : String(e);
+  for (const secret of [process.env.API_FOOTBALL_KEY, process.env.FOOTBALL_DATA_API_KEY]) {
+    if (secret) msg = msg.split(secret).join("[key removed]");
+  }
+  return msg.slice(0, 300);
+}
 /* "Now" in Australia/Sydney — the season-year anchor, matching the
    Muse app: July or later starts a new European season. */
 function seasonStartYear() {
@@ -349,6 +364,13 @@ const TSDB_LEAGUES = {
   cl: { tsdbId: "4480", seasonKind: "european", maxRound: 16 },
   alm: { tsdbId: "4356", seasonKind: "european", maxRound: 27 },
   alw: { tsdbId: "4805", seasonKind: "european", maxRound: 23 },
+  /* Scottish Premiership — added 2026-12-08. TheSportsDB id
+     4330 verified live the same day: lookupleague names it
+     "Scottish Premier League" (alternate "Scotland Premiership,
+     SPFL") and cross-references API-Football league 179, and
+     lookuptable.php serves its full 2026-2027 table. 38 rounds
+     (33 + the 5 split rounds) of 6 games = 228. */
+  scot: { tsdbId: "4330", seasonKind: "european", maxRound: 38, expectedTotal: 228 },
 };
 const tsdbGamesCache = new Map();
 
@@ -461,12 +483,17 @@ function computeTsdbLadder(games) {
 }
 
 /* TheSportsDB publishes the table itself (lookuptable.php) —
-   ONE request per league instead of a 34–46-round sweep. It is
-   the standings fallback's first call (verified live 2026-12-08
-   on the free key for the Premier League, LaLiga, Championship
-   and both A-Leagues); the Champions League's league-phase
-   table is not served there, so an empty answer falls back to
-   the computed sweep below. */
+   ONE request per league instead of a 34–46-round sweep.
+   CAUTION (verified live 2026-12-08): on the free public key
+   lookuptable.php TRUNCATES every table to its top 5 rows (the
+   Premier League's included), so a short table is never served
+   as a ladder — every league this fallback serves has at least
+   11 teams, so only a table of 10+ rows is accepted whole. The
+   truncated table still earns its keep as the cross-check for
+   the computed sweep (see tsdbLeagueLadder). `fresh` marks a
+   table updated within the last 4 days — only a fresh table is
+   trusted as a cross-check. The Champions League's league-phase
+   table is not served there at all. */
 async function tsdbTableLadder(def) {
   const season = tsdbSeasonFor(def);
   await tsdbPace();
@@ -474,9 +501,12 @@ async function tsdbTableLadder(def) {
   const list = data?.table;
   if (!Array.isArray(list) || !list.length) return null;
   const rows = [];
+  let freshest = 0;
   for (const item of list) {
     const r = rec(item);
     if (!r || typeof r.strTeam !== "string") continue;
+    const updated = typeof r.dateUpdated === "string" ? new Date(r.dateUpdated).getTime() : NaN;
+    if (Number.isFinite(updated) && updated > freshest) freshest = updated;
     rows.push(row({
       pos: num(Number(r.intRank), rows.length + 1), team: r.strTeam,
       played: num(Number(r.intPlayed)), wins: num(Number(r.intWin)),
@@ -485,14 +515,44 @@ async function tsdbTableLadder(def) {
       group: typeof r.strGroup === "string" && r.strGroup && r.strGroup !== r.strLeague ? r.strGroup : null,
     }));
   }
-  return rows.length ? rows.sort((a, b) => (a.group ?? "").localeCompare(b.group ?? "") || a.pos - b.pos) : null;
+  if (!rows.length) return null;
+  rows.sort((a, b) => (a.group ?? "").localeCompare(b.group ?? "") || a.pos - b.pos);
+  return { rows, fresh: freshest > 0 && Date.now() - freshest < 4 * 24 * 3600 * 1000 };
+}
+
+/* A computed ladder is only trustworthy if the sweep actually
+   saw the whole season: when the shared free key soft-limits,
+   whole rounds come back empty and the computed table silently
+   undercounts every team (seen live 2026-12-08: a Scottish
+   Premiership ladder 7 rounds short). The published table —
+   even truncated to 5 rows — is TheSportsDB's own count, so the
+   computed rows for those teams must agree with it on played
+   and points; a disagreement fails the league honestly (its
+   last cached ladder stays) instead of storing a wrong ladder. */
+function verifyComputedLadder(rows, published, leagueKey) {
+  const byTeam = new Map(rows.map((r) => [r.team, r]));
+  for (const p of published) {
+    const c = byTeam.get(p.team);
+    /* A one-round lag between the events and the published
+       table is normal (the table updates after the round), so a
+       small disagreement is tolerated — the computed table is
+       the fresher one. Anything bigger means rounds went
+       missing from the sweep. */
+    if (!c || Math.abs(c.played - p.played) > 1 || Math.abs(c.points - p.points) > 3) {
+      throw new Error(
+        `TheSportsDB sweep for ${leagueKey} is incomplete — computed table disagrees with the published table (${p.team}: computed P${c?.played ?? 0} Pts${c?.points ?? 0}, published P${p.played} Pts${p.points})`,
+      );
+    }
+  }
 }
 
 async function tsdbLeagueLadder(leagueKey) {
   const def = TSDB_LEAGUES[leagueKey];
-  const table = await tsdbTableLadder(def).catch(() => null);
-  if (table) return table;
-  return computeTsdbLadder(await tsdbSweep(leagueKey, def));
+  const published = await tsdbTableLadder(def).catch(() => null);
+  if (published && published.rows.length >= 10) return published.rows;
+  const rows = computeTsdbLadder(await tsdbSweep(leagueKey, def));
+  if (published && published.fresh) verifyComputedLadder(rows, published.rows, leagueKey);
+  return rows;
 }
 
 async function tsdbPlLadder() {
@@ -532,17 +592,37 @@ function afSeasonFor(leagueKey) {
 function afLadder(leagueKey, leagueId) {
   return async () => {
     const key = process.env.API_FOOTBALL_KEY;
-    if (!key) {
-      /* No API-Football key: TheSportsDB fallback — the table is
-         computed from the season's results (see TSDB_LEAGUES). */
-      if (TSDB_LEAGUES[leagueKey]) return tsdbLeagueLadder(leagueKey);
-      throw new Error("API_FOOTBALL_KEY is not set");
+    let apiError = null;
+    if (key) {
+      const season = afSeasonFor(leagueKey);
+      try {
+        let rows = await afLadderFor(leagueId, season, key).catch(() => null);
+        if (!rows) rows = await afLadderFor(leagueId, season - 1, key).catch(() => null);
+        if (!rows) rows = await afLadderFor(leagueId, season + 1, key);
+        return rows;
+      } catch (e) {
+        apiError = e;
+      }
     }
-    const season = afSeasonFor(leagueKey);
-    let rows = await afLadderFor(leagueId, season, key).catch(() => null);
-    if (!rows) rows = await afLadderFor(leagueId, season - 1, key).catch(() => null);
-    if (!rows) rows = await afLadderFor(leagueId, season + 1, key);
-    return rows;
+    /* TheSportsDB fallback — on ANY API-Football failure, not
+       just a missing key (fixed 2026-12-08: with the key present
+       but the free plan rejecting / emptying the current season,
+       these leagues failed outright even though TheSportsDB
+       serves their tables — lookuptable.php first, verified live
+       for the A-Leagues 4356 / 4805 and the Scottish Premiership
+       4330, then the computed sweep). Only when the fallback also
+       fails does the league fail, with both reasons named. */
+    if (TSDB_LEAGUES[leagueKey]) {
+      try {
+        return await tsdbLeagueLadder(leagueKey);
+      } catch (e) {
+        throw new Error(
+          `API-Football failed (${apiError ? sanitiseError(apiError) : "API_FOOTBALL_KEY is not set"}); TheSportsDB fallback also failed (${sanitiseError(e)})`,
+        );
+      }
+    }
+    if (apiError) throw apiError;
+    throw new Error("API_FOOTBALL_KEY is not set");
   };
 }
 
@@ -588,123 +668,6 @@ const AF_LEAGUES = [
   ["scot", 179, "Scottish Premiership — Live Ladder", "https://spfl.co.uk"],
 ];
 
-/* API-Sports other sports (2026-12-08) — NBL / NBA via
-   API-Basketball: the same licensed API-Sports account and key
-   (API_FOOTBALL_KEY), on its own 100/day bucket. NOT the ESPN
-   unofficial site API. League ids are discovered from the API's
-   own leagues list by name and country; the fallbacks are the
-   API's long-standing ids (NBL 1, NBA 12). (Super Rugby
-   Pacific, NHL and MLB were on this pattern too until the
-   2026-12-08 league cut removed them.) */
-async function apiSports(host, path, key) {
-  await afThrottle();
-  const res = await fetch(`https://${host}/${path}`, {
-    headers: { "x-apisports-key": key, "user-agent": UA }, signal: AbortSignal.timeout(12000),
-  });
-  if (!res.ok) throw new Error(`API-Sports unavailable (HTTP ${res.status})`);
-  const data = rec(await res.json());
-  const errs = rec(data?.errors);
-  if (errs && Object.keys(errs).length > 0 && (!Array.isArray(data?.response) || data.response.length === 0)) {
-    throw new Error("API-Sports returned an error (quota or plan)");
-  }
-  return data;
-}
-/* The leagues list is fetched once per host per run and shared
-   by every league on that host (NBL and NBA both live on the
-   basketball host) — the old code paid a throttled discovery
-   call for every single league. */
-const apiSportsLeaguesCache = new Map();
-async function apiSportsLeagueId(host, key, nameIncludes, countryName, fallbackId) {
-  try {
-    if (!apiSportsLeaguesCache.has(host)) {
-      apiSportsLeaguesCache.set(host, apiSports(host, "leagues", key).catch(() => null));
-    }
-    const data = await apiSportsLeaguesCache.get(host);
-    for (const item of data?.response ?? []) {
-      const r = rec(item), country = rec(r?.country);
-      if (!r || typeof r.name !== "string") continue;
-      if (!r.name.toLowerCase().includes(nameIncludes.toLowerCase())) continue;
-      if (countryName && typeof country?.name === "string" && country.name !== countryName) continue;
-      if (num(r.id) > 0) return num(r.id);
-    }
-  } catch { /* fall through to the fallback id */ }
-  if (fallbackId > 0) return fallbackId;
-  throw new Error("API-Sports league id could not be resolved");
-}
-function statNum(v) {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  const r = rec(v);
-  if (r) {
-    if (typeof r.total === "number") return r.total;
-    if (typeof r.percentage === "string" || typeof r.percentage === "number") return Number(r.percentage) || 0;
-  }
-  return 0;
-}
-function apiSportsRows(data) {
-  const resp = Array.isArray(data?.response) ? data.response : [];
-  if (!resp.length) return [];
-  let groups;
-  if (Array.isArray(resp[0])) groups = resp;
-  else {
-    const st = rec(rec(resp[0])?.league)?.standings;
-    if (Array.isArray(st) && st.length && Array.isArray(st[0])) groups = st;
-    else if (Array.isArray(st)) groups = [st];
-    else groups = [resp];
-  }
-  const rows = [];
-  groups.forEach((g, gi) => {
-    if (!Array.isArray(g)) return;
-    for (const item of g) {
-      const r = rec(item), team = rec(r?.team);
-      if (!r || typeof team?.name !== "string") continue;
-      const games = rec(r.games) ?? rec(r.all) ?? {};
-      const played = statNum(games.played), wins = statNum(games.win ?? games.wins ?? games.won);
-      const winRaw = rec(games.win)?.percentage;
-      let winPct = null;
-      if (typeof winRaw === "string" || typeof winRaw === "number") {
-        const p = Number(winRaw);
-        if (Number.isFinite(p)) winPct = p > 1 ? p / 100 : p;
-      }
-      if (winPct === null && played > 0) winPct = Math.round((wins / played) * 1000) / 1000;
-      let points = 0, gd = null;
-      if (typeof r.points === "number") points = r.points;
-      else {
-        const pts = rec(r.points);
-        if (pts && typeof pts.difference === "number") gd = pts.difference;
-        if (typeof r.goalsDiff === "number") gd = r.goalsDiff;
-      }
-      if (gd === null) {
-        const goals = rec(r.goals);
-        if (goals && typeof goals.for === "number" && typeof goals.against === "number") gd = goals.for - goals.against;
-      }
-      rows.push(row({
-        pos: num(r.position ?? r.rank, rows.length + 1), team: team.name, played, wins,
-        losses: statNum(games.lose ?? games.losses ?? games.lost),
-        draws: statNum(games.draw ?? games.draws), points, gd, winPct,
-        group: typeof r.group === "string" && r.group ? r.group : groups.length > 1 ? `Group ${gi + 1}` : null,
-      }));
-    }
-  });
-  return rows.sort((a, b) => (a.group ?? "").localeCompare(b.group ?? "") || a.pos - b.pos);
-}
-function apiSportsLadder(host, nameIncludes, countryName, fallbackId, seasons) {
-  return async () => {
-    const key = process.env.API_FOOTBALL_KEY;
-    if (!key) throw new Error("API_FOOTBALL_KEY is not set");
-    const leagueId = await apiSportsLeagueId(host, key, nameIncludes, countryName, fallbackId);
-    for (const season of seasons()) {
-      const data = await apiSports(host, `standings?league=${leagueId}&season=${encodeURIComponent(season)}`, key).catch(() => null);
-      const rows = data ? apiSportsRows(data) : [];
-      if (rows.length) return rows;
-    }
-    throw new Error("API-Sports returned no standings");
-  };
-}
-const basketballSeasons = () => {
-  const y = seasonStartYear();
-  return [`${y}-${y + 1}`, `${y - 1}-${y}`];
-};
-
 const LADDERS = [
   { key: "afl", label: "AFL — 2026 Final Ladder", officialUrl: "https://www.afl.com.au/ladder", fetch: aflLadder },
   { key: "aflw", label: "AFLW — 2026 Final Ladder", officialUrl: "https://www.afl.com.au/aflw/ladder", fetch: aflwLadder },
@@ -712,8 +675,6 @@ const LADDERS = [
   { key: "bblw", label: "BBLW — 2026/27 Live Ladder", officialUrl: "https://www.cricket.com.au/big-bash/ladder", fetch: bblwLadder },
   ...FD_CODES.map(([key, code, label, officialUrl, oos]) => ({ key, label, officialUrl, fetch: fdLadder(key, code, oos) })),
   ...AF_LEAGUES.map(([key, id, label, officialUrl]) => ({ key, label, officialUrl, fetch: afLadder(key, id) })),
-  { key: "nbl", label: "NBL — Live Ladder", officialUrl: "https://nbl.com.au", fetch: apiSportsLadder("v1.basketball.api-sports.io", "NBL", "Australia", 1, basketballSeasons) },
-  { key: "nba", label: "NBA — Live Ladder", officialUrl: "https://www.nba.com", fetch: apiSportsLadder("v1.basketball.api-sports.io", "NBA", "USA", 12, basketballSeasons) },
 ];
 
 /* ------------------------------------------------------------------
@@ -780,6 +741,9 @@ export default async (cycleAt) => {
   const fixturesCache = (await store.get("fixtures.json", { type: "json" }).catch(() => null)) ?? { sets: [] };
   const fixtureByKey = new Map((fixturesCache.sets ?? []).map((s) => [s.key, s]));
   const updated = [], failed = [], skipped = [], deferred = [];
+  /* Why each failed league failed (sanitised, secret-free) — the
+     scan report says the reason, not just the league name. */
+  const errors = {};
   /* Stalest first (never-fetched before everything): if a pass
      is cut short, the next pass starts where this one stopped
      instead of starving the same late ladders every time. */
@@ -809,12 +773,17 @@ export default async (cycleAt) => {
       if (!def) break;
       if (Date.now() > deadline) { deferred.push(def.key); continue; }
       try {
-        const rows = await def.fetch();
-        byKey.set(def.key, { key: def.key, label: def.label, officialUrl: def.officialUrl, rows, fetchedAt: stamp, updatedAt: stamp });
+        const result = await def.fetch();
+        /* A fetcher may return { rows, label } instead of bare
+           rows when its data needs its own label. */
+        const rows = Array.isArray(result) ? result : result.rows;
+        const label = Array.isArray(result) ? def.label : (result.label ?? def.label);
+        byKey.set(def.key, { key: def.key, label, officialUrl: def.officialUrl, rows, fetchedAt: stamp, updatedAt: stamp });
         updated.push(def.key);
         await persist();
-      } catch {
+      } catch (e) {
         failed.push(def.key); // last cached ladder stays in place
+        errors[def.key] = sanitiseError(e);
       }
     }
   });
@@ -826,7 +795,7 @@ export default async (cycleAt) => {
     JSON.stringify({
       ok: true, function: "standings",
       message: `Standings refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — Refreshed ${updated.length} ladder(s); ${failed.length} failed${skipped.length ? `; ${skipped.length} off season (skipped)` : ""}${deferred.length ? `; ${deferred.length} deferred to the next run` : ""}.`,
-      updated, failed, skipped, deferred, ranAt: stamp,
+      updated, failed, errors, skipped, deferred, ranAt: stamp,
     }),
     { headers: { "content-type": "application/json" } },
   );

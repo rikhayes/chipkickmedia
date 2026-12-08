@@ -78,8 +78,6 @@ const LADDER_META = [
   { key: "alm", label: "A-League Men — Live Ladder", officialUrl: "https://aleagues.com.au" },
   { key: "alw", label: "A-League Women — Live Ladder", officialUrl: "https://aleagues.com.au" },
   { key: "scot", label: "Scottish Premiership — Live Ladder", officialUrl: "https://spfl.co.uk" },
-  { key: "nbl", label: "NBL — Live Ladder", officialUrl: "https://nbl.com.au" },
-  { key: "nba", label: "NBA — Live Ladder", officialUrl: "https://www.nba.com" },
 ];
 const FIXTURE_META = [
   { key: "afl", label: "AFL — 2027 Fixtures" },
@@ -97,13 +95,11 @@ const FIXTURE_META = [
   { key: "alm", label: "A-League Men — Fixtures" },
   { key: "alw", label: "A-League Women — Fixtures" },
   { key: "scot", label: "Scottish Premiership — Fixtures" },
-  { key: "nbl", label: "NBL — Fixtures" },
-  { key: "nba", label: "NBA — Fixtures" },
 ];
 const NEWS_KEYS = [
   "afl", "aflw", "bbl", "bblw",
   "pl", "pd", "sa", "bl1", "fl1", "ppl", "elc", "cl", "alm", "alw",
-  "scot", "nbl", "nba",
+  "scot",
 ];
 
 /* Bounded: a Blobs read that stalls (store trouble, a wedged

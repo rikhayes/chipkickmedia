@@ -17,7 +17,7 @@
 // Output is client/dist-netlify/ — the publish directory named in
 // netlify.toml. Nothing here changes the Muse build.
 
-import { readFile, rm } from "node:fs/promises";
+import { cp, readFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import tailwindPlugin from "bun-plugin-tailwind";
 
@@ -86,5 +86,12 @@ for (const output of result.outputs) {
   }
   if (changed) await Bun.write(output.path, text);
 }
+
+/* Static install files — the PWA manifest and the ChipKickMedia
+   app icons (client/public/) are not part of the bundle; copy them
+   into the publish root so the installed app (Add to Home Screen)
+   shows the ChipKickMedia badge, not a generic or host icon. The
+   Muse build does the same copy into client/dist (build.mjs). */
+await cp("./client/public", OUTDIR, { recursive: true });
 
 console.log(`Netlify client built to ${OUTDIR} (${result.outputs.length} outputs)`);

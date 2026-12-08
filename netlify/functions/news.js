@@ -10,8 +10,8 @@
  * /.netlify/functions/news in a browser runs the refresh
  * immediately and returns a short JSON success message. This
  * module's default export fetches
- * the external news for the 17 leagues (AFL / AFLW / BBL / BBLW,
- * the eleven football leagues, NBL and NBA) from the allowlisted
+ * the external news for the 15 leagues (AFL / AFLW / BBL / BBLW,
+ * the eleven football leagues) from the allowlisted
  * free sources. News is never gated by the off-season rule: a
  * finished league's news keeps refreshing hourly as normal. Every story is tagged to exactly ONE league on
  * ingest — the AFL pool splits AFL vs AFLW, the cricket pool
@@ -37,14 +37,23 @@
  *
  * TIER 1 — AFL/AFLW: afl.com.au, club official sites, ABC Sport,
  *   ESPN AFL (only ESPN serves an RSS feed, so it is the Tier 1
- *   feed fetched). BBL: ESPNcricinfo, BBC Sport cricket
- *   (cricket.com.au publishes no RSS and is not scraped).
+ *   feed fetched). BBL: Cricket Australia (cricket.com.au's
+ *   official RSS — added 2026-12-08; it DOES publish RSS now and
+ *   its pages are still never scraped), ESPNcricinfo, BBC Sport
+ *   cricket. ESPNcricinfo's CDN 403s every article page for this
+ *   fetcher (Akamai), so it is exempted from the readability scan
+ *   only (skipReadabilityCheck) — the paywall check still applies
+ *   and its feed description is the snippet shown. No other source
+ *   is exempted.
  *   EPL: BBC Sport, Sky Sports, The Guardian, ESPN (Sky Sports' RSS
  *   is a general all-sports feed with no Premier League edition, so
  *   BBC Sport, The Guardian and ESPN are fetched).
  * TIER 2 — AFL/AFLW: The Mongrel Punt, Footyology, The Footy
  *   Almanac, Girls Play Footy, Siren Sport, SEN, The Roar. BBL:
- *   The Cricketer, Wisden, local state cricket sites, fan blogs.
+ *   Wisden, local state cricket sites, fan blogs. (The Cricketer —
+ *   403 bot wall at feed level — and The Roar's cricket feed —
+ *   RSS frozen at January 2026 items — were removed from the BBL
+ *   pool 2026-12-08 after re-verification: both served nothing.)
  *   EPL: The Football Faithful, Football London, fan sites / club
  *   fanzines, local journos. Only Tier 2 sources with a public RSS
  *   feed are fetched (Footyology, The Footy Almanac, The Roar,
@@ -92,7 +101,7 @@ const UA = "Mozilla/5.0 (compatible; ChipKickMedia/1.0; contact info@heatstreet.
 const KEYS = [
   "afl", "aflw", "bbl", "bblw",
   "pl", "pd", "sa", "bl1", "fl1", "ppl", "elc", "cl",
-  "alm", "alw", "scot", "nbl", "nba",
+  "alm", "alw", "scot",
 ];
 const PER_SPORT = 8;
 const SCAN_LIMIT = 16;
@@ -118,11 +127,18 @@ const AFL_FEEDS = [
   { sourceName: "AFLRATINGS", feedUrl: "https://aflratings.com.au/feed/", hosts: ["aflratings.com.au"], tier: 2 },
 ];
 const BBL_FEEDS = [
-  { sourceName: "ESPNcricinfo", feedUrl: "https://www.espncricinfo.com/rss/content/story/feeds/0.xml", hosts: ["espncricinfo.com", "cricinfo.com"], tier: 1 },
+  /* Cricket Australia's official RSS (added 2026-12-08, verified
+     live the same day: 35 items, fresh BBL stories daily in
+     season, article pages pass the readability scan). Its item
+     links are RELATIVE (/news/…) — fetchFeed resolves them
+     against the feed URL. ESPNcricinfo is exempted from the
+     readability scan only (see the header comment). The Cricketer
+     and The Roar's cricket feed were removed 2026-12-08 (403 bot
+     wall / frozen January 2026 RSS — both re-verified). */
+  { sourceName: "cricket.com.au", feedUrl: "https://www.cricket.com.au/news/rss", hosts: ["cricket.com.au"], tier: 1 },
+  { sourceName: "ESPNcricinfo", feedUrl: "https://www.espncricinfo.com/rss/content/story/feeds/0.xml", hosts: ["espncricinfo.com", "cricinfo.com"], tier: 1, skipReadabilityCheck: true },
   { sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/cricket/rss.xml", hosts: ["bbc.co.uk", "bbc.com"], tier: 1 },
-  { sourceName: "The Cricketer", feedUrl: "https://www.thecricketer.com/feed", hosts: ["thecricketer.com"], tier: 2 },
   { sourceName: "Wisden", feedUrl: "https://www.wisden.com/feed", hosts: ["wisden.com"], tier: 2 },
-  { sourceName: "The Roar", feedUrl: "https://www.theroar.com.au/cricket/feed/", hosts: ["theroar.com.au"], tier: 2 },
 ];
 const FOOTBALL_FEEDS = [
   { sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/football/rss.xml", hosts: ["bbc.co.uk", "bbc.com"], tier: 1 },
@@ -147,6 +163,28 @@ const FOOTBALL_FEEDS = [
      cut.) */
   { sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/football/scottish-premiership/rss.xml", hosts: ["bbc.co.uk", "bbc.com"], tier: 1 },
   { sourceName: "The Guardian", feedUrl: "https://www.theguardian.com/football/scottish-premiership/rss", hosts: ["theguardian.com"], tier: 1 },
+  /* Dedicated league feeds for Serie A and the Primeira Liga
+     (added 2026-12-08, mirroring server/src/actions.ts). Neither
+     league had a dedicated feed: both subsisted on the odd
+     tagged item in the UK general feeds, so any run where those
+     items rotated out — or their article fetches failed — left
+     the league with zero stories (sa / ppl in the failed list).
+     Both feeds verified live 2026-12-08 (fresh items the same
+     day, article pages pass the readability scan): Football
+     Italia, the English-language Serie A specialist (20 fresh
+     items, 8+ classifying to Serie A on the day, articles
+     ~1,200 words, no paywall), and Notícias ao Minuto's sports
+     feed (one of Portugal's biggest news outlets, UTF-8 with
+     clean titles; several fresh Primeira Liga items a day).
+     Rejected after live testing the same day: Record (titles
+     are double-escaped CDATA that would render with literal
+     <![CDATA[ ]]> wrappers, and the feed is ISO-8859-1),
+     Maisfutebol (article pages return 403 to this fetcher —
+     every story would die at the readability scan), PortuGOAL
+     (no working RSS), O Jogo (403), A Bola and SAPO Desporto
+     (no feed found). */
+  { sourceName: "Football Italia", feedUrl: "https://football-italia.net/feed/", hosts: ["football-italia.net"], tier: 2 },
+  { sourceName: "Notícias ao Minuto", feedUrl: "https://www.noticiasaominuto.com/rss/desporto", hosts: ["noticiasaominuto.com"], tier: 1 },
   { sourceName: "The Football Faithful", feedUrl: "https://thefootballfaithful.com/feed/", hosts: ["thefootballfaithful.com"], tier: 2 },
   { sourceName: "Football365", feedUrl: "https://www.football365.com/feed", hosts: ["football365.com"], tier: 2 },
   { sourceName: "TEAMtalk", feedUrl: "https://www.teamtalk.com/feed", hosts: ["teamtalk.com"], tier: 2 },
@@ -161,14 +199,6 @@ const FOOTBALL_FEEDS = [
   { sourceName: "Birmingham Live", feedUrl: "https://www.birminghammail.co.uk/sport/football/rss.xml", hosts: ["birminghammail.co.uk"], tier: 2 },
   { sourceName: "Liverpool Echo", feedUrl: "https://www.liverpoolecho.co.uk/sport/football/rss.xml", hosts: ["liverpoolecho.co.uk"], tier: 2 },
   { sourceName: "Manchester Evening News", feedUrl: "https://www.manchestereveningnews.co.uk/sport/football/rss.xml", hosts: ["manchestereveningnews.co.uk"], tier: 2 },
-];
-/* Basketball — ESPN's published league RSS feeds (verified live
-   2026-12-08; RSS only, never the banned ESPN unofficial API). */
-const NBL_FEEDS = [
-  { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/nbl/news", hosts: ["espn.com"], tier: 1 },
-];
-const NBA_FEEDS = [
-  { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/nba/news", hosts: ["espn.com"], tier: 1 },
 ];
 const AFL_CLUBS = [
   "Adelaide Crows", "Brisbane Lions", "Carlton", "Collingwood", "Essendon", "Fremantle",
@@ -206,7 +236,15 @@ async function fetchFeed(def) {
   const out = [];
   for (const block of xml.split(/<item[\s>]/).slice(1)) {
     const title = tagText(block, "title");
-    const link = tagText(block, "link");
+    let link = tagText(block, "link");
+    /* cricket.com.au's RSS serves RELATIVE item links
+       (/news/4620411/…) — resolve them against the feed URL so
+       they become the absolute article URLs the host check below
+       and the card's link need. Any other relative link resolves
+       the same standard way; an unresolvable one is dropped. */
+    if (link && !link.startsWith("http")) {
+      try { link = new URL(link, def.feedUrl).href; } catch { link = null; }
+    }
     if (!title || !link || !link.startsWith("http")) continue;
     let host = "";
     try { host = new URL(link).hostname; } catch { continue; }
@@ -228,7 +266,7 @@ async function fetchFeed(def) {
     out.push({
       headline: title, excerpt, url: link, sourceName: def.sourceName, tier: def.tier,
       publishedAt: published, imageUrl: thumbUrl && thumbUrl.startsWith("http") ? thumbUrl : null,
-      categories,
+      categories, skipReadabilityCheck: def.skipReadabilityCheck === true,
     });
   }
   return def.aflRelevantOnly ? out.filter(isAflRelevant) : out;
@@ -237,9 +275,10 @@ async function fetchFeed(def) {
 const fetchAllFeeds = async (defs) =>
   (await Promise.all(defs.map((d) => fetchFeed(d).catch(() => [])))).flat();
 
-/* cricket.com.au publishes no RSS and its news pages are NOT
-   scraped (scraper removed in the 2026-12-07 legal audit) — BBL
-   news here is official RSS only. */
+/* cricket.com.au DOES publish an official RSS feed (in the pool
+   since 2026-12-08 — the earlier "no RSS" note was out of date);
+   its news pages are still NOT scraped (scraper removed in the
+   2026-12-07 legal audit) — BBL news here is official RSS only. */
 /* Snippet only — at most 160 characters at a word boundary, never
    enough of the article that the reader needn't click through. */
 const SNIPPET_MAX = 160;
@@ -409,15 +448,12 @@ async function gather(key) {
       .filter((c) => c.sourceName !== "ESPN" || isAflRelevant(c))
       .filter((c) => (isAflwNews(c) ? "aflw" : "afl") === key);
   } else if (key === "bbl" || key === "bblw") {
-    /* Official RSS feeds only — cricket.com.au's news pages are no
-       longer scraped for headlines (legal audit 2026-12-07). The
-       men's and women's Big Bash split strictly. */
+    /* Official RSS feeds only — cricket.com.au's own RSS is in the
+       pool; its news pages are never scraped for headlines (legal
+       audit 2026-12-07). The men's and women's Big Bash split
+       strictly. */
     const items = await fetchPoolCached("cricket", BBL_FEEDS);
     pool = items.filter(key === "bbl" ? isBblNews : isWbblNews);
-  } else if (key === "nbl") {
-    pool = await fetchPoolCached("nbl", NBL_FEEDS);
-  } else if (key === "nba") {
-    pool = await fetchPoolCached("nba", NBA_FEEDS);
   } else {
     /* Football: the shared pool, tagged per league; an untaggable
        story is dropped from every football feed. */
@@ -443,22 +479,40 @@ async function gather(key) {
 const PAYWALL_RE = /subscribe|premium|\/code\/|members-only|member-only|sign-in|signin|paywall/i;
 const passesPaywallCheck = (c) => !PAYWALL_RE.test(c.url) && !PAYWALL_RE.test(c.headline);
 
-/* Filter 3 — readability scan of the article page itself. */
+/* Filter 3 — readability scan of the article page itself. A feed
+   def flagged skipReadabilityCheck (ESPNcricinfo only — its CDN
+   403s every article page for this fetcher) skips this scan; the
+   paywall check above still applies to it in full. */
 async function passesReadabilityCheck(url) {
-  try {
-    const res = await fetch(url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(12000), redirect: "follow" });
-    if (!res.ok) return false;
-    const html = await res.text();
-    const text = html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ");
-    if (/subscribe to continue reading/i.test(text)) return false;
-    return text.split(" ").filter(Boolean).length >= 200;
-  } catch {
-    return false;
+  /* One retry on a failed fetch (network error or a non-OK
+     response) after a short pause — mirroring server/src/
+     actions.ts. A scan run fetches every pool feed and then
+     dozens of article pages back to back, and a transient
+     failure window used to kill EVERY candidate of a thin-pool
+     league at once (Serie A, Primeira Liga and the Scottish
+     Premiership all failed this way on 2026-12-08 while their
+     feeds and article pages passed every direct test). The
+     retry changes no criterion: the subscribe-wall scan and the
+     200-word bar apply in full to whichever response succeeds,
+     and a page that fails twice drops exactly as before. */
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+    try {
+      const res = await fetch(url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(12000), redirect: "follow" });
+      if (!res.ok) continue;
+      const html = await res.text();
+      const text = html
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ");
+      if (/subscribe to continue reading/i.test(text)) return false;
+      return text.split(" ").filter(Boolean).length >= 200;
+    } catch {
+      continue;
+    }
   }
+  return false;
 }
 
 /* Filter 4 — dedupe helpers (see the header comment). */
@@ -525,7 +579,7 @@ async function refreshSport(key, prevByKey, cycleAt) {
   const kept = [];
   for (let i = 0; i < scanned.length && kept.length < PER_SPORT; i += 4) {
     const batch = scanned.slice(i, i + 4);
-    const oks = await Promise.all(batch.map((c) => passesReadabilityCheck(c.url)));
+    const oks = await Promise.all(batch.map((c) => (c.skipReadabilityCheck ? Promise.resolve(true) : passesReadabilityCheck(c.url))));
     batch.forEach((c, j) => { if (oks[j] && kept.length < PER_SPORT) kept.push(c); });
   }
   if (!kept.length) return null; // keep the last cached stories
@@ -553,12 +607,41 @@ export default async (cycleAt) => {
   const prev = (await store.get("news.json", { type: "json" }).catch(() => null)) ?? { sports: [] };
   const byKey = new Map((prev.sports ?? []).map((s) => [s.key, s]));
   const updated = [], failed = [];
+  /* Why each failed sport failed — mirrors the Muse actions'
+     refreshNews errors record (added 2026-12-08). */
+  const errors = {};
   for (const key of KEYS) {
     try {
       const fresh = await refreshSport(key, byKey, cycleAt);
-      if (fresh) { byKey.set(key, fresh); updated.push(key); } else failed.push(key);
-    } catch {
+      if (fresh) {
+        byKey.set(key, fresh);
+        /* Move semantics (fixed 2026-12-08, mirroring
+           server/src/actions.ts): a story lives under exactly
+           one league. When this sport saves a story whose URL
+           still sits in another sport's cached list (filed
+           there earlier, before its headline / snippet changed
+           and re-classified it here), strip it from that list —
+           in the Muse actions the same situation hit the
+           news_items.url unique constraint and failed the whole
+           league (this is what kept Serie A and the Scottish
+           Premiership failing); here it would have left the
+           story duplicated under two leagues. */
+        const savedUrls = new Set(fresh.items.map((i) => i.url));
+        for (const other of KEYS) {
+          if (other === key) continue;
+          const entry = byKey.get(other);
+          if (entry?.items?.some((i) => savedUrls.has(i.url))) {
+            byKey.set(other, { ...entry, items: entry.items.filter((i) => !savedUrls.has(i.url)) });
+          }
+        }
+        updated.push(key);
+      } else {
+        failed.push(key);
+        errors[key] = "No stories survived the filters (paywall / readability / dedupe)";
+      }
+    } catch (e) {
       failed.push(key); // last cached stories stay in place
+      errors[key] = String(e?.message ?? e).slice(0, 300);
     }
   }
   const out = { sports: KEYS.map((k) => byKey.get(k)).filter(Boolean) };
@@ -566,7 +649,7 @@ export default async (cycleAt) => {
   /* Short success message for manual browser runs — counts only,
      never any secret or env var value. */
   return new Response(
-    JSON.stringify({ ok: true, function: "news", message: "News refresh ran — news.json written to Blobs.", updated, failed, ranAt: typeof cycleAt === "string" ? cycleAt : new Date().toISOString() }),
+    JSON.stringify({ ok: true, function: "news", message: "News refresh ran — news.json written to Blobs.", updated, failed, errors, ranAt: typeof cycleAt === "string" ? cycleAt : new Date().toISOString() }),
     { headers: { "content-type": "application/json" } },
   );
 };

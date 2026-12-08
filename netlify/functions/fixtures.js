@@ -11,7 +11,7 @@
  * /.netlify/functions/fixtures in a browser runs the refresh
  * immediately and returns a short JSON success message. No
  * hourly fixtures check. This module's default export fetches
- * the 17 fixture sets from the same sources the Muse app uses
+ * the 15 fixture sets from the same sources the Muse app uses
  * and writes them as ONE cache JSON to Netlify Blobs (store
  * "chipkickmedia", key "fixtures.json") with its own fetchedAt,
  * so Fixtures shows when this cache was last refreshed. The
@@ -50,12 +50,15 @@
  *   public per-round endpoints — ALL rounds of the season with
  *   dropped rounds retried, so PL fixtures run to Matchday 38
  *   (380 games).
- * - API-Football leagues (A-League Men 188, A-League Women 189
- *   only): api-football, key from the API_FOOTBALL_KEY Netlify
- *   env var.
- *   A missing key falls back to the same TheSportsDB sweep; a
- *   429 fails that league only. The A-League is NOT in
- *   football-data.org and is never fetched from there.
+ * - API-Football leagues (A-League Men 188, A-League Women 189,
+ *   Scottish Premiership 179): api-football, key from the
+ *   API_FOOTBALL_KEY Netlify env var. ANY failure of the API
+ *   call — missing key, rejection, empty response — falls back
+ *   to the same TheSportsDB sweep (ids 4356 / 4805 / 4330,
+ *   verified live 2026-12-08); only when the fallback also
+ *   fails does the league fail, with both reasons named in the
+ *   scan JSON. The A-League is NOT in football-data.org and is
+ *   never fetched from there.
  *
  * Each set is Upcoming first (soonest first), then Results
  * (newest first), grouped by Round / Matchday (AFL/AFLW/football)
@@ -92,6 +95,17 @@ const numOrNull = (v) => {
   return null;
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/* A failure's message for the scan report (FIX 2026-12-08): the
+   real reason a league failed, with any configured API key value
+   scrubbed out and the length capped — the scan JSON names WHY,
+   never a secret. */
+function sanitiseError(e) {
+  let msg = e instanceof Error ? e.message : String(e);
+  for (const secret of [process.env.API_FOOTBALL_KEY, process.env.FOOTBALL_DATA_API_KEY]) {
+    if (secret) msg = msg.split(secret).join("[key removed]");
+  }
+  return msg.slice(0, 300);
+}
 const split = (games) => ({
   upcoming: games.filter((g) => !g.played).sort((a, b) => a.startUtc.localeCompare(b.startUtc)),
   results: games.filter((g) => g.played).sort((a, b) => b.startUtc.localeCompare(a.startUtc)),
@@ -429,6 +443,11 @@ const TSDB_LEAGUES = {
   cl: { tsdbId: "4480", seasonKind: "european", maxRound: 16 },
   alm: { tsdbId: "4356", seasonKind: "european", maxRound: 27 },
   alw: { tsdbId: "4805", seasonKind: "european", maxRound: 23 },
+  /* Scottish Premiership — added 2026-12-08, id 4330 verified
+     live (lookupleague: "Scottish Premier League", SPFL;
+     eventsround serves its 2026-2027 rounds). 38 rounds
+     (33 + 5 split rounds) of 6 games = 228. */
+  scot: { tsdbId: "4330", seasonKind: "european", maxRound: 38, expectedTotal: 228 },
 };
 const tsdbGamesCache = new Map();
 
@@ -491,6 +510,12 @@ async function tsdbRoundGames(def, season, round, prefix) {
    2026-12-08 timeouts). */
 let sweepDeadlineAt = 0;
 
+/* Rounds each league's cached fixture set already holds (league
+   key → Set of round numbers), filled by the run from the Blobs
+   cache before its workers start. The sweep fetches rounds that
+   are missing from the cache FIRST (see tsdbSweep). */
+const tsdbPrevRounds = new Map();
+
 async function tsdbSweep(leagueKey, def) {
   const cached = tsdbGamesCache.get(leagueKey);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.games;
@@ -500,6 +525,25 @@ async function tsdbSweep(leagueKey, def) {
   const emptyRounds = [];
   const rounds = [];
   for (let r = 1; r <= def.maxRound; r += 1) rounds.push(r);
+  /* Missing rounds first (fixed 2026-12-08, mirroring
+     server/src/actions.ts): the sweep spends its paced request
+     budget on rounds NOT in the cached set before re-checking
+     any that are. A-League Men / Women can never skip cached
+     rounds (no uniform per-round count), so sweeping in round
+     order re-fetched rounds 1–16 every run and the pacer /
+     deadline ran out before rounds 17+ were ever reached —
+     their fixture sets never completed. Missing-first ordering
+     plus the run's merge completes the season in one run even
+     if the re-check tail is cut short. (Verified live
+     2026-12-08: the missing rounds are published — ALM round
+     17 serves 6 events, ALW round 14 serves 5.) */
+  const held = tsdbPrevRounds.get(leagueKey);
+  if (held && held.size > 0) {
+    const missing = rounds.filter((r) => !held.has(r));
+    const kept = rounds.filter((r) => held.has(r));
+    rounds.length = 0;
+    rounds.push(...missing, ...kept);
+  }
   let next = 0;
   const workers = Array.from({ length: 5 }, async () => {
     while (next < rounds.length) {
@@ -581,6 +625,33 @@ function afFixtures(leagueKey, leagueId) {
       if (def) return tsdbLeagueFixtures(leagueKey, def);
       throw new Error("API_FOOTBALL_KEY is not set");
     }
+    try {
+      return await afFixturesFromApi(leagueKey, leagueId, key);
+    } catch (e) {
+      /* TheSportsDB fallback — on ANY API-Football failure, not
+         just a missing key (fixed 2026-12-08: with the key
+         present but the free plan rejecting / emptying the
+         current season, these leagues failed outright even
+         though TheSportsDB serves their full seasons — the
+         per-round sweep, ids 4356 / 4805 / 4330 verified live).
+         Only when the fallback also fails does the league fail,
+         with both reasons named. */
+      const def = TSDB_LEAGUES[leagueKey];
+      if (def) {
+        try {
+          return await tsdbLeagueFixtures(leagueKey, def);
+        } catch (e2) {
+          throw new Error(
+            `API-Football failed (${sanitiseError(e)}); TheSportsDB fallback also failed (${sanitiseError(e2)})`,
+          );
+        }
+      }
+      throw e;
+    }
+  };
+}
+
+async function afFixturesFromApi(leagueKey, leagueId, key) {
     const season = afSeasonFor(leagueKey);
     const games = [];
     const seen = new Set();
@@ -623,7 +694,6 @@ function afFixtures(leagueKey, leagueId) {
     }
     if (!games.length) throw new Error(`API-Football returned no fixtures for league ${leagueId}`);
     return split(games);
-  };
 }
 
 const FD_CODES = [
@@ -643,98 +713,6 @@ const AF_LEAGUES = [
   ["scot", 179, "Scottish Premiership — Fixtures"],
 ];
 
-/* API-Sports other sports (2026-12-08) — NBL / NBA via
-   API-Basketball: same licensed API-Sports key
-   (API_FOOTBALL_KEY), own 100/day bucket. League ids discovered
-   from the API's leagues list. (Super Rugby Pacific, NHL and
-   MLB were on this pattern too until the 2026-12-08 cut.) */
-async function apiSports(host, path, key) {
-  await afThrottle();
-  const res = await fetch(`https://${host}/${path}`, {
-    headers: { "x-apisports-key": key, "user-agent": UA }, signal: AbortSignal.timeout(12000),
-  });
-  if (!res.ok) throw new Error(`API-Sports unavailable (HTTP ${res.status})`);
-  const data = rec(await res.json());
-  const errs = rec(data?.errors);
-  if (errs && Object.keys(errs).length > 0 && (!Array.isArray(data?.response) || data.response.length === 0)) {
-    throw new Error("API-Sports returned an error (quota or plan)");
-  }
-  return data;
-}
-/* The leagues list is fetched once per host per run and shared
-   by every league on that host (NBL and NBA share the
-   basketball host). */
-const apiSportsLeaguesCache = new Map();
-async function apiSportsLeagueId(host, key, nameIncludes, countryName, fallbackId) {
-  try {
-    if (!apiSportsLeaguesCache.has(host)) {
-      apiSportsLeaguesCache.set(host, apiSports(host, "leagues", key).catch(() => null));
-    }
-    const data = await apiSportsLeaguesCache.get(host);
-    for (const item of data?.response ?? []) {
-      const r = rec(item), country = rec(r?.country);
-      if (!r || typeof r.name !== "string") continue;
-      if (!r.name.toLowerCase().includes(nameIncludes.toLowerCase())) continue;
-      if (countryName && typeof country?.name === "string" && country.name !== countryName) continue;
-      if (num(r.id) > 0) return num(r.id);
-    }
-  } catch { /* fall through to the fallback id */ }
-  if (fallbackId > 0) return fallbackId;
-  throw new Error("API-Sports league id could not be resolved");
-}
-function apiSportsFixtures(leagueKey, host, nameIncludes, countryName, fallbackId, seasons) {
-  return async () => {
-    const key = process.env.API_FOOTBALL_KEY;
-    if (!key) throw new Error("API_FOOTBALL_KEY is not set");
-    const leagueId = await apiSportsLeagueId(host, key, nameIncludes, countryName, fallbackId);
-    const dateFmt = new Intl.DateTimeFormat("en-AU", {
-      timeZone: "Australia/Melbourne", weekday: "short", day: "numeric", month: "short",
-    });
-    const games = [];
-    const seen = new Set();
-    for (const season of seasons()) {
-      if (games.length > 0) break;
-      const data = rec(await apiSports(host, `games?league=${leagueId}&season=${encodeURIComponent(season)}`, key).catch(() => null));
-      const resp = Array.isArray(data?.response) ? data.response : [];
-      for (const item of resp) {
-        const g = rec(item), teams = rec(g?.teams);
-        const home = rec(teams?.home), away = rec(teams?.away);
-        if (!g || typeof home?.name !== "string" || typeof away?.name !== "string") continue;
-        const start = new Date(typeof g.date === "string" ? g.date : "");
-        if (Number.isNaN(start.getTime())) continue;
-        const status = rec(g.status);
-        const short = typeof status?.short === "string" ? status.short : "";
-        const long = typeof status?.long === "string" ? status.long : "";
-        const played = ["FT", "AET", "PEN", "AOT"].includes(short) || /finished|after/i.test(long);
-        const scores = rec(g.scores);
-        const hs = scores?.home, as = scores?.away;
-        const id = `${leagueKey}-${num(g.id)}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const league = rec(g.league), stage = rec(g.stage);
-        games.push({
-          id,
-          group: typeof league?.round === "string" && league.round ? league.round
-            : typeof stage?.name === "string" && stage.name ? stage.name : dateFmt.format(start),
-          homeTeam: home.name, awayTeam: away.name,
-          startUtc: start.toISOString(),
-          venue: typeof g.venue === "string" ? g.venue : "",
-          played,
-          homeScore: played ? (typeof hs === "number" ? String(hs) : typeof rec(hs)?.total === "number" ? String(rec(hs).total) : null) : null,
-          awayScore: played ? (typeof as === "number" ? String(as) : typeof rec(as)?.total === "number" ? String(rec(as).total) : null) : null,
-          resultText: null,
-        });
-      }
-    }
-    if (!games.length) throw new Error("API-Sports returned no games");
-    return split(games);
-  };
-}
-const basketballSeasonsFx = () => {
-  const y = seasonStartYear();
-  return [`${y}-${y + 1}`, `${y - 1}-${y}`];
-};
-
 const SETS = [
   { key: "afl", label: "AFL — 2027 Fixtures", fetch: aflFixtures },
   { key: "aflw", label: "AFLW — Fixtures & Results", fetch: aflwFixtures },
@@ -742,8 +720,6 @@ const SETS = [
   { key: "bblw", label: "BBLW — 2026/27 Fixtures", fetch: bblwFixtures },
   ...FD_CODES.map(([key, code, label, oos]) => ({ key, label, fetch: fdFixtures(key, code, oos) })),
   ...AF_LEAGUES.map(([key, id, label]) => ({ key, label, fetch: afFixtures(key, id) })),
-  { key: "nbl", label: "NBL — Fixtures", fetch: apiSportsFixtures("nbl", "v1.basketball.api-sports.io", "NBL", "Australia", 1, basketballSeasonsFx) },
-  { key: "nba", label: "NBA — Fixtures", fetch: apiSportsFixtures("nba", "v1.basketball.api-sports.io", "NBA", "USA", 12, basketballSeasonsFx) },
 ];
 
 /* Union-merge two fixture sets by game id (the fresh version of
@@ -800,13 +776,45 @@ export default async (cycleAt) => {
   const legacyEpl = byKey.get("epl");
   if (legacyEpl && !byKey.has("pl")) byKey.set("pl", { ...legacyEpl, key: "pl" });
   const updated = [], failed = [], skipped = [], deferred = [];
+  /* Why each failed league failed (sanitised, secret-free) — the
+     scan report says the reason, not just the league name. */
+  const errors = {};
   /* Stalest first (never-fetched before everything): if a pass
      is cut short, the next pass starts where this one stopped
      instead of starving the same late sets every time. */
-  const orderedSets = [...SETS].sort(
+  const stalest = [...SETS].sort(
     (a, b) =>
       String(byKey.get(a.key)?.fetchedAt ?? "").localeCompare(String(byKey.get(b.key)?.fetchedAt ?? "")),
   );
+  /* The API-Football leagues (A-League Men, A-League Women,
+     Scottish Premiership) go first, stalest first among
+     themselves (fixed 2026-12-08, mirroring refreshFixtures in
+     server/src/actions.ts): when their API-Sports calls fail
+     they depend entirely on the shared TheSportsDB pacer, and
+     their partial merges kept re-stamping their caches as
+     fresh — so stalest-first alone queued them behind the
+     football-data leagues' sweeps and the deadline expired
+     before a lane ever reached them. First claim on the pacer,
+     plus the sweep's missing-rounds-first order, lets their
+     seasons complete before the wider sweeps start. */
+  const afKeys = new Set(AF_LEAGUES.map(([k]) => k));
+  const orderedSets = [
+    ...stalest.filter((s) => afKeys.has(s.key)),
+    ...stalest.filter((s) => !afKeys.has(s.key)),
+  ];
+  /* Rounds already held per league, for the sweeps'
+     missing-rounds-first order. */
+  tsdbPrevRounds.clear();
+  for (const s of SETS) {
+    const prevSet = byKey.get(s.key);
+    if (!prevSet) continue;
+    const heldRounds = new Set();
+    for (const g of [...(prevSet.upcoming ?? []), ...(prevSet.results ?? [])]) {
+      const m = /^Matchday (\d+)$/.exec(g?.group ?? "");
+      if (m) heldRounds.add(Number(m[1]));
+    }
+    if (heldRounds.size > 0) tsdbPrevRounds.set(s.key, heldRounds);
+  }
   const active = [];
   for (const def of orderedSets) {
     const prevSet = byKey.get(def.key);
@@ -838,17 +846,20 @@ export default async (cycleAt) => {
       if (Date.now() > deadline) { deferred.push(def.key); continue; }
       try {
         let data = await def.fetch();
+        /* A fetcher may carry its own label on the data. */
+        const label = data.label ?? def.label;
         const prevSet = byKey.get(def.key);
         if (prevSet && FOOTBALL_KEYS.has(def.key)) {
           const freshTotal = data.upcoming.length + data.results.length;
           const prevTotal = (prevSet.upcoming?.length ?? 0) + (prevSet.results?.length ?? 0);
           if (freshTotal < prevTotal) data = mergeSets(prevSet, data);
         }
-        byKey.set(def.key, { key: def.key, label: def.label, ...data, fetchedAt: stamp, updatedAt: stamp });
+        byKey.set(def.key, { key: def.key, ...data, label, fetchedAt: stamp, updatedAt: stamp });
         updated.push(def.key);
         await persist();
-      } catch {
+      } catch (e) {
         failed.push(def.key); // last cached fixtures stay in place
+        errors[def.key] = sanitiseError(e);
       }
     }
   });
@@ -861,7 +872,7 @@ export default async (cycleAt) => {
     JSON.stringify({
       ok: true, function: "fixtures",
       message: `Fixtures refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — Refreshed ${updated.length} set(s); ${failed.length} failed${skipped.length ? `; ${skipped.length} off season (skipped)` : ""}${deferred.length ? `; ${deferred.length} deferred to the next run` : ""}.`,
-      updated, failed, skipped, deferred, ranAt: stamp,
+      updated, failed, errors, skipped, deferred, ranAt: stamp,
     }),
     { headers: { "content-type": "application/json" } },
   );

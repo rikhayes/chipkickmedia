@@ -351,8 +351,9 @@ const STANDINGS_UA = "ChipKickMedia/1.0 (standings fetcher; contact info@heatstr
    Eleven leagues (nine cut on 2026-12-08 at the owner's call —
    Eredivisie, Brasileirao, World Cup, European Championship,
    Saudi Pro League and MLS went with the football set; Super
-   Rugby Pacific, NHL and MLB went from the API-Sports set —
-   leaving 17 leagues in the app in total).
+   Rugby Pacific, NHL and MLB went from the API-Sports set;
+   NBL and NBA were cut later the same day, leaving 15 leagues
+   in the app in total).
    football-data.org (key: FOOTBALL_DATA_API_KEY) carries EIGHT:
    PL Premier League, PD LaLiga, SA Serie A, BL1 Bundesliga,
    FL1 Ligue 1, PPL Primeira Liga, ELC Championship, CL
@@ -360,9 +361,12 @@ const STANDINGS_UA = "ChipKickMedia/1.0 (standings fetcher; contact info@heatstr
    tier 100 requests/day) carries ONLY: A-League Men (188),
    A-League Women (189) and Scottish Premiership (179). The
    A-League is NOT in football-data.org and is never fetched
-   from there. A missing API-Football key or a 429 fails the
-   API-Football leagues only — the football-data leagues are
-   never blanked by it. */
+   from there. ANY API-Football failure (missing key, rejection,
+   empty response) falls back to TheSportsDB for those three
+   leagues (tables via lookuptable.php, fixtures via the
+   per-round sweep) — only when the fallback also fails does the
+   league fail, with both reasons named in the refresh result.
+   The football-data leagues are never blanked by any of it. */
 export const FOOTBALL_LEAGUE_DEFS = {
   pl: { name: "English Premier League", fdCode: "PL" },
   pd: { name: "LaLiga", fdCode: "PD" },
@@ -403,12 +407,6 @@ const LADDER_META = {
   alm: { label: "A-League Men — Live Ladder", officialUrl: "https://aleagues.com.au" },
   alw: { label: "A-League Women — Live Ladder", officialUrl: "https://aleagues.com.au" },
   scot: { label: "Scottish Premiership — Live Ladder", officialUrl: "https://spfl.co.uk" },
-  /* NBL / NBA via API-Sports API-Basketball (added 2026-12-08) —
-     the same single API-Sports key, its own 100-requests/day
-     quota. Licensed provider data: the banned ESPN unofficial
-     site API is not used anywhere for these leagues either. */
-  nbl: { label: "NBL — Live Ladder", officialUrl: "https://nbl.com.au" },
-  nba: { label: "NBA — Live Ladder", officialUrl: "https://www.nba.com" },
 } as const;
 
 type LadderKey = keyof typeof LADDER_META;
@@ -709,7 +707,15 @@ async function fetchBblwLadder(): Promise<StandingRow[]> {
 /* stream permission.                                                */
 /* ------------------------------------------------------------------ */
 
-const LADDER_FETCHERS: Record<LadderKey, (keys: FootballKeys) => Promise<StandingRow[]>> = {
+/* Most fetchers return bare rows; a fetcher may instead return
+   { rows, labelOverride } when its data needs a label other than
+   the static one — the override is stored with the rows and
+   served in place of the static label. */
+type LadderFetchResult =
+  | StandingRow[]
+  | { rows: StandingRow[]; labelOverride: string | null };
+
+const LADDER_FETCHERS: Record<LadderKey, (keys: FootballKeys) => Promise<LadderFetchResult>> = {
   afl: async () => fetchAflLadder(),
   aflw: async () => fetchAflwLadder(),
   bbl: async () => fetchBblLadder(),
@@ -725,18 +731,29 @@ const LADDER_FETCHERS: Record<LadderKey, (keys: FootballKeys) => Promise<Standin
   alm: async (keys) => fetchAfLadder("alm", keys.af),
   alw: async (keys) => fetchAfLadder("alw", keys.af),
   scot: async (keys) => fetchAfLadder("scot", keys.af),
-  nbl: async (keys) => fetchApiSportsLadder("nbl", keys.af),
-  nba: async (keys) => fetchApiSportsLadder("nba", keys.af),
 };
+
+/* A failure's message for the scan reports (2026-12-08): the
+   real reason a league failed, with any API key value scrubbed
+   out and the length capped — reports name WHY, never a secret. */
+function sanitiseScanError(e: unknown, keys?: FootballKeys): string {
+  let msg = e instanceof Error ? e.message : String(e);
+  for (const secret of [keys?.af, keys?.fd]) {
+    if (secret) msg = msg.split(secret).join("[key removed]");
+  }
+  return msg.slice(0, 300);
+}
 
 async function refreshOneLadder(
   ctx: Ctx,
   key: LadderKey,
   keys: FootballKeys,
   cycleAt?: Date,
-): Promise<{ status: "updated" | "failed"; rows: number }> {
+): Promise<{ status: "updated" | "failed"; rows: number; error?: string }> {
   try {
-    const rows = await LADDER_FETCHERS[key](keys);
+    const fetched = await LADDER_FETCHERS[key](keys);
+    const rows = Array.isArray(fetched) ? fetched : fetched.rows;
+    const labelOverride = Array.isArray(fetched) ? null : fetched.labelOverride;
     const db = ctx.db<typeof schema>();
     const existing = await db
       .select()
@@ -744,9 +761,13 @@ async function refreshOneLadder(
       .where(eq(schema.standings.sportKey, key))
       .limit(1);
     const values = {
-      label: LADDER_META[key].label,
+      label: labelOverride ?? LADDER_META[key].label,
       officialUrl: LADDER_META[key].officialUrl,
-      rowsJson: JSON.stringify(rows),
+      /* A labelOverride is stored wrapped with the rows so
+         getStandings can serve that label; plain rows stay a
+         bare array, the shape every older cache row already
+         has. */
+      rowsJson: JSON.stringify(labelOverride ? { rows, labelOverride } : rows),
       /* When refreshAllCaches (manual combined refresh) drives
          this fetch, it passes a shared stamp; the scheduled daily
          refreshStandings passes no stamp, so each ladder carries
@@ -759,9 +780,10 @@ async function refreshOneLadder(
       await db.insert(schema.standings).values({ sportKey: key, ...values });
     }
     return { status: "updated", rows: rows.length };
-  } catch {
-    /* the last cached ladder (if any) stays in place */
-    return { status: "failed", rows: 0 };
+  } catch (e) {
+    /* the last cached ladder (if any) stays in place — and the
+       reason is reported, not discarded */
+    return { status: "failed", rows: 0, error: sanitiseScanError(e, keys) };
   }
 }
 
@@ -831,7 +853,14 @@ const fixtureSetShape = z.object({
   results: z.array(fixtureGameShape),
 });
 
-type FixtureData = { upcoming: FixtureGame[]; results: FixtureGame[] };
+type FixtureData = {
+  upcoming: FixtureGame[];
+  results: FixtureGame[];
+  /* Set only when the set's games need a label other than the
+     static one: the full replacement label. getFixtures serves
+     it over the static FIXTURE_META label. */
+  labelOverride?: string;
+};
 
 const FIXTURE_META = {
   afl: { label: "AFL — 2027 Fixtures" },
@@ -849,8 +878,6 @@ const FIXTURE_META = {
   alm: { label: "A-League Men — Fixtures" },
   alw: { label: "A-League Women — Fixtures" },
   scot: { label: "Scottish Premiership — Fixtures" },
-  nbl: { label: "NBL — Fixtures" },
-  nba: { label: "NBA — Fixtures" },
 } as const;
 
 type FixtureKey = keyof typeof FIXTURE_META;
@@ -1320,7 +1347,11 @@ async function fetchApiFootball(path: string, key: string): Promise<unknown> {
      as a failure for this league only. */
   if (errors && typeof errors === "object" && Object.keys(errors as object).length > 0) {
     if (!Array.isArray(rec?.response) || rec.response.length === 0) {
-      throw new Error("API-Football returned an error (quota or plan)");
+      /* Name the API's own error (plan / quota / season window)
+         so the scan report says WHY the league failed. */
+      throw new Error(
+        `API-Football error: ${Object.values(errors as Record<string, unknown>).join("; ")}`,
+      );
     }
   }
   return data;
@@ -1418,8 +1449,12 @@ const TSDB_LEAGUE_DEFS: Partial<Record<FootballLeagueKey, TsdbLeagueDef>> = {
      own league directory (lookupleague): 4335 Spanish La Liga,
      4332 Italian Serie A, 4331 German Bundesliga, 4334 French
      Ligue 1, 4344 Portuguese Primeira Liga, 4329 English
-     League Championship. (The Eredivisie and Brasileirao
-     entries went with those leagues in the 2026-12-08 cut.) */
+     League Championship, 4330 Scottish Premier League (added
+     2026-12-08 — lookupleague cross-references API-Football
+     league 179, and lookuptable.php serves its full 2026-2027
+     table; 38 rounds — 33 plus the 5 split rounds — of 6 games
+     = 228). (The Eredivisie and Brasileirao entries went with
+     those leagues in the 2026-12-08 cut.) */
   pd: { tsdbId: "4335", seasonKind: "european", maxRound: 38, expectedTotal: 380 },
   sa: { tsdbId: "4332", seasonKind: "european", maxRound: 38, expectedTotal: 380 },
   bl1: { tsdbId: "4331", seasonKind: "european", maxRound: 34, expectedTotal: 306 },
@@ -1429,6 +1464,7 @@ const TSDB_LEAGUE_DEFS: Partial<Record<FootballLeagueKey, TsdbLeagueDef>> = {
   cl: { tsdbId: "4480", seasonKind: "european", maxRound: 16 },
   alm: { tsdbId: "4356", seasonKind: "european", maxRound: 27 },
   alw: { tsdbId: "4805", seasonKind: "european", maxRound: 23 },
+  scot: { tsdbId: "4330", seasonKind: "european", maxRound: 38, expectedTotal: 228 },
 };
 
 function tsdbSeasonLabel(def: TsdbLeagueDef): string {
@@ -1494,6 +1530,7 @@ async function sweepTsdbLeague(
   def: TsdbLeagueDef,
   idPrefix: string,
   skipRounds?: ReadonlySet<number>,
+  opts?: { requireComplete?: boolean; cachedRounds?: ReadonlySet<number> },
 ): Promise<EplGame[]> {
   /* A sweep that skips already-cached rounds bypasses the
      in-process cache — its result is deliberately partial (the
@@ -1511,6 +1548,28 @@ async function sweepTsdbLeague(
   for (let r = 1; r <= def.maxRound; r++) {
     if (skipRounds?.has(r)) continue;
     rounds.push(r);
+  }
+  /* Missing rounds first (fixed 2026-12-08): when the caller
+     hands over the rounds the fixture cache already holds, the
+     sweep spends its paced request budget on the rounds that are
+     NOT in the cache before re-checking any that are. A-League
+     Men / Women have no uniform per-round count, so they can
+     never skip cached rounds the way the uniform leagues do —
+     sweeping in round order meant every run re-fetched rounds
+     1–16 and the shared pacer / refresh deadline ran out before
+     rounds 17+ were ever reached, so those rounds stayed missing
+     run after run while the merged partial set kept re-stamping
+     the cache as fresh. Missing-first ordering plus the merge
+     completes the season in one run even if the re-check tail is
+     cut short. (Verified live 2026-12-08: the missing rounds are
+     published — ALM round 17 serves 6 events, ALW round 14
+     serves 5; only the final finals rounds are genuinely
+     unpublished.) */
+  if (opts?.cachedRounds && opts.cachedRounds.size > 0) {
+    const missing = rounds.filter((r) => !opts.cachedRounds!.has(r));
+    const held = rounds.filter((r) => opts.cachedRounds!.has(r));
+    rounds.length = 0;
+    rounds.push(...missing, ...held);
   }
   let next = 0;
   let aborted = false;
@@ -1538,13 +1597,15 @@ async function sweepTsdbLeague(
     }
   });
   await Promise.all(workers);
-  if (aborted && byId.size === 0) {
-    /* Stopped at the refresh deadline before a single round
-       landed: fail the league (its last cache stays) rather than
-       writing an empty set over it. A sweep that landed SOME
-       rounds returns them — the fixtures fetcher merges them
-       into the cached set, so the season grows run by run
-       instead of restarting from nothing. */
+  if (aborted && (byId.size === 0 || opts?.requireComplete)) {
+    /* Stopped at the refresh deadline: fail the league (its last
+       cache stays) rather than writing an empty set over it. A
+       sweep that landed SOME rounds returns them — the fixtures
+       fetcher merges them into the cached set, so the season
+       grows run by run instead of restarting from nothing — but
+       a LADDER computed from a partial sweep would be wrong
+       (teams on one round's games), so ladder callers pass
+       requireComplete and fail honestly instead. */
     throw new Error("TheSportsDB sweep stopped at the refresh deadline");
   }
   /* Completeness re-pass: when the league's full-season total is
@@ -1605,16 +1666,40 @@ function cachedFullRounds(def: TsdbLeagueDef, existing?: FixtureData): ReadonlyS
   return full.size > 0 ? full : undefined;
 }
 
-async function fetchEplTsdbGames(existing?: FixtureData): Promise<EplGame[]> {
-  const games = await sweepTsdbLeague("pl", PL_TSDB_DEF, "epl", cachedFullRounds(PL_TSDB_DEF, existing));
+/* Rounds the cached fixture set already holds at least one game
+   for — handed to the sweep so it can fetch the rounds that are
+   missing entirely before re-checking any of these (see
+   sweepTsdbLeague). */
+function cachedFixtureRounds(existing?: FixtureData): ReadonlySet<number> | undefined {
+  if (!existing) return undefined;
+  const rounds = new Set<number>();
+  for (const g of [...existing.upcoming, ...existing.results]) {
+    const m = /^Matchday (\d+)$/.exec(g.group);
+    if (m) rounds.add(Number(m[1]));
+  }
+  return rounds.size > 0 ? rounds : undefined;
+}
+
+async function fetchEplTsdbGames(existing?: FixtureData, requireComplete = false): Promise<EplGame[]> {
+  const games = await sweepTsdbLeague("pl", PL_TSDB_DEF, "epl", cachedFullRounds(PL_TSDB_DEF, existing), {
+    requireComplete,
+    cachedRounds: cachedFixtureRounds(existing),
+  });
   if (games.length === 0 && !existing) throw new Error("TheSportsDB returned no EPL matches");
   return games;
 }
 
-async function fetchTsdbLeagueGames(leagueKey: FootballLeagueKey, existing?: FixtureData): Promise<EplGame[]> {
+async function fetchTsdbLeagueGames(
+  leagueKey: FootballLeagueKey,
+  existing?: FixtureData,
+  requireComplete = false,
+): Promise<EplGame[]> {
   const def = TSDB_LEAGUE_DEFS[leagueKey];
   if (!def) throw new Error(`No TheSportsDB fallback for ${leagueKey}`);
-  const games = await sweepTsdbLeague(leagueKey, def, leagueKey, cachedFullRounds(def, existing));
+  const games = await sweepTsdbLeague(leagueKey, def, leagueKey, cachedFullRounds(def, existing), {
+    requireComplete,
+    cachedRounds: cachedFixtureRounds(existing),
+  });
   if (games.length === 0 && !existing) {
     throw new Error(`TheSportsDB returned no ${FOOTBALL_LEAGUE_DEFS[leagueKey].name} matches`);
   }
@@ -1723,6 +1808,101 @@ function computeLadderFromGames(games: EplGame[]): StandingRow[] {
     });
 }
 
+/* TheSportsDB publishes the table itself (lookuptable.php) —
+   ONE request per league instead of a full-round sweep (ids
+   verified live 2026-12-08 for both A-Leagues — 4356 and 4805,
+   season 2026-2027 — and the Scottish Premiership, 4330).
+   CAUTION (verified live the same day): on the free public key
+   lookuptable.php TRUNCATES every table to its top 5 rows, so a
+   short table is never served as a ladder — every league this
+   fallback serves has at least 11 teams, so only a table of 10+
+   rows is accepted whole. The truncated table still earns its
+   keep as the cross-check for the computed sweep below.
+   `fresh` marks a table updated within the last 4 days — only a
+   fresh table is trusted as a cross-check. */
+async function fetchTsdbPublishedTable(
+  leagueKey: FootballLeagueKey,
+): Promise<{ rows: StandingRow[]; fresh: boolean } | null> {
+  const def = TSDB_LEAGUE_DEFS[leagueKey];
+  if (!def) return null;
+  const season = tsdbSeasonLabel(def);
+  await tsdbPace();
+  const data = asRecord(
+    await fetchJson(`${TSDB_BASE}/lookuptable.php?l=${def.tsdbId}&s=${season}`, 10000).catch(() => null),
+  );
+  const list = data?.table;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const rows: StandingRow[] = [];
+  let freshest = 0;
+  for (const item of list) {
+    const r = asRecord(item);
+    if (!r || typeof r.strTeam !== "string") continue;
+    const updated = typeof r.dateUpdated === "string" ? new Date(r.dateUpdated).getTime() : NaN;
+    if (Number.isFinite(updated) && updated > freshest) freshest = updated;
+    rows.push({
+      pos: numOrNull(r.intRank) ?? rows.length + 1,
+      team: r.strTeam,
+      played: numOrNull(r.intPlayed) ?? 0,
+      wins: numOrNull(r.intWin) ?? 0,
+      losses: numOrNull(r.intLoss) ?? 0,
+      draws: numOrNull(r.intDraw) ?? 0,
+      points: numOrNull(r.intPoints) ?? 0,
+      pct: null,
+      nrr: null,
+      gd: numOrNull(r.intGoalDifference),
+      group:
+        typeof r.strGroup === "string" && r.strGroup && r.strGroup !== r.strLeague ? r.strGroup : null,
+      winPct: null,
+      gb: null,
+      last10: null,
+    });
+  }
+  if (rows.length === 0) return null;
+  rows.sort((a, b) => (a.group ?? "").localeCompare(b.group ?? "") || a.pos - b.pos);
+  return { rows, fresh: freshest > 0 && Date.now() - freshest < 4 * 24 * 3600 * 1000 };
+}
+
+/* A computed ladder is only trustworthy if the sweep actually
+   saw the whole season: when the shared free key soft-limits,
+   whole rounds come back empty and the computed table silently
+   undercounts every team (seen live 2026-12-08: a Scottish
+   Premiership ladder 7 rounds short). The published table —
+   even truncated to 5 rows — is TheSportsDB's own count, so the
+   computed rows for those teams must agree with it on played
+   and points; a disagreement fails the league honestly (its
+   last cached ladder stays) instead of storing a wrong ladder. */
+function verifyComputedLadder(rows: StandingRow[], published: StandingRow[], leagueName: string): void {
+  const byTeam = new Map(rows.map((r) => [r.team, r]));
+  for (const p of published) {
+    const c = byTeam.get(p.team);
+    /* A one-round lag between the events and the published
+       table is normal (the table updates after the round), so a
+       small disagreement is tolerated — the computed table is
+       the fresher one. Anything bigger means rounds went
+       missing from the sweep. */
+    if (!c || Math.abs(c.played - p.played) > 1 || Math.abs(c.points - p.points) > 3) {
+      throw new Error(
+        `TheSportsDB sweep for ${leagueName} is incomplete — computed table disagrees with the published table (${p.team}: computed P${c?.played ?? 0} Pts${c?.points ?? 0}, published P${p.played} Pts${p.points})`,
+      );
+    }
+  }
+}
+
+/* The TheSportsDB fallback ladder for a league: the published
+   table when it is served whole, otherwise the table computed
+   from the season's results, cross-checked against the
+   published table. Throws when neither produces a trustworthy
+   table. */
+async function tsdbFallbackLadderRows(leagueKey: FootballLeagueKey): Promise<StandingRow[]> {
+  const def = FOOTBALL_LEAGUE_DEFS[leagueKey];
+  const published = await fetchTsdbPublishedTable(leagueKey).catch(() => null);
+  if (published && published.rows.length >= 10) return published.rows;
+  const rows = computeLadderFromGames(await fetchTsdbLeagueGames(leagueKey, undefined, true));
+  if (rows.length === 0) throw new Error(`TheSportsDB ${def.name} table was empty`);
+  if (published && published.fresh) verifyComputedLadder(rows, published.rows, def.name);
+  return rows;
+}
+
 /* One football-data.org competition endpoint, season-explicit:
    the current season is requested by its start year first (2026
    for 2026/27). A response that comes back EMPTY for the resource
@@ -1791,7 +1971,7 @@ async function fetchEplLadder(apiKey: string | null): Promise<StandingRow[]> {
   /* No key configured: compute the table from the season's real
      results, in the Premier League's own order — points, then goal
      difference, then goals scored, then club name. */
-  const games = await fetchEplTsdbGames();
+  const games = await fetchEplTsdbGames(undefined, true);
   const rows = computeLadderFromGames(games);
   if (rows.length < 10) throw new Error("EPL table could not be computed from the season's results");
   return rows;
@@ -1904,9 +2084,7 @@ async function fetchFdLadder(leagueKey: FootballLeagueKey, fdKey: string | null)
        generalised) — the table is computed from the season's real
        results. */
     if (TSDB_LEAGUE_DEFS[leagueKey]) {
-      const rows = computeLadderFromGames(await fetchTsdbLeagueGames(leagueKey));
-      if (rows.length === 0) throw new Error(`TheSportsDB ${def.name} table was empty`);
-      return rows;
+      return tsdbFallbackLadderRows(leagueKey);
     }
     if (outOk) return [];
     throw new Error("FOOTBALL_DATA_API_KEY is not configured");
@@ -2002,27 +2180,44 @@ async function fetchAfLadder(leagueKey: FootballLeagueKey, afKey: string | null)
   const def = FOOTBALL_LEAGUE_DEFS[leagueKey];
   if (!("afId" in def)) throw new Error(`${def.name} is not an API-Football league`);
   if (!afKey) {
-    /* No API-Football key configured: TheSportsDB fallback, the
-       table computed from the season's real results — the league
-       is never blanked just because its key is missing. */
-    if (TSDB_LEAGUE_DEFS[leagueKey]) {
-      const rows = computeLadderFromGames(await fetchTsdbLeagueGames(leagueKey));
-      if (rows.length === 0) throw new Error(`TheSportsDB ${def.name} table was empty`);
-      return rows;
-    }
+    /* No API-Football key configured: TheSportsDB fallback — the
+       league is never blanked just because its key is missing. */
+    if (TSDB_LEAGUE_DEFS[leagueKey]) return tsdbFallbackLadderRows(leagueKey);
     throw new Error("API_FOOTBALL_KEY is not configured — skipping this league");
   }
+  try {
+    return await fetchAfLadderFromApi(leagueKey, def.afId, afKey);
+  } catch (e) {
+    /* TheSportsDB fallback — on ANY API-Football failure, not
+       just a missing key (fixed 2026-12-08: with the key present
+       but the free plan rejecting / emptying the current season,
+       the A-Leagues and the Scottish Premiership failed outright
+       even though TheSportsDB serves their tables). Only when
+       the fallback also fails does the league fail, with both
+       reasons named. */
+    if (TSDB_LEAGUE_DEFS[leagueKey]) {
+      const fallback = await tsdbFallbackLadderRows(leagueKey).catch(() => null);
+      if (fallback) return fallback;
+    }
+    throw e;
+  }
+}
+
+async function fetchAfLadderFromApi(
+  leagueKey: FootballLeagueKey,
+  afId: number,
+  afKey: string,
+): Promise<StandingRow[]> {
+  const def = FOOTBALL_LEAGUE_DEFS[leagueKey];
   const season = afSeasonFor(leagueKey);
-  let data = asRecord(await fetchApiFootball(`standings?league=${def.afId}&season=${season}`, afKey).catch(() => null));
+  let data = asRecord(await fetchApiFootball(`standings?league=${afId}&season=${season}`, afKey).catch(() => null));
   let resp = Array.isArray(data?.response) ? data.response : [];
   if (resp.length === 0) {
-    data = asRecord(await fetchApiFootball(`standings?league=${def.afId}&season=${season - 1}`, afKey).catch(() => null));
+    data = asRecord(await fetchApiFootball(`standings?league=${afId}&season=${season - 1}`, afKey).catch(() => null));
     resp = Array.isArray(data?.response) ? data.response : [];
   }
   if (resp.length === 0) {
-    /* Next season — MLS runs on a calendar year, so early in a
-       calendar year its current season is seasonStartYear + 1. */
-    data = asRecord(await fetchApiFootball(`standings?league=${def.afId}&season=${season + 1}`, afKey).catch(() => null));
+    data = asRecord(await fetchApiFootball(`standings?league=${afId}&season=${season + 1}`, afKey).catch(() => null));
     resp = Array.isArray(data?.response) ? data.response : [];
   }
   const league = asRecord(asRecord(resp[0])?.league);
@@ -2068,16 +2263,37 @@ async function fetchAfFixtures(
 ): Promise<FixtureData> {
   const def = FOOTBALL_LEAGUE_DEFS[leagueKey];
   if (!("afId" in def)) throw new Error(`${def.name} is not an API-Football league`);
+  /* TheSportsDB fallback — the full season's rounds, every
+     matchday, merged into the cached set (see mergeFixtureData).
+     Used when no API-Football key is configured AND whenever the
+     API call itself fails (fixed 2026-12-08: rejection, empty
+     response or no rows used to fail these leagues outright even
+     with a working fallback available). */
+  const tsdbFallback = async (): Promise<FixtureData | null> => {
+    if (!TSDB_LEAGUE_DEFS[leagueKey]) return null;
+    const fresh = tsdbGamesToFixtures(await fetchTsdbLeagueGames(leagueKey, existing));
+    return existing ? mergeFixtureData(existing, fresh) : fresh;
+  };
   if (!afKey) {
-    /* No API-Football key configured: TheSportsDB fallback — the
-       full season's rounds, every matchday, merged into the
-       cached set (see fetchAfLadder / mergeFixtureData). */
-    if (TSDB_LEAGUE_DEFS[leagueKey]) {
-      const fresh = tsdbGamesToFixtures(await fetchTsdbLeagueGames(leagueKey, existing));
-      return existing ? mergeFixtureData(existing, fresh) : fresh;
-    }
+    const fallback = await tsdbFallback();
+    if (fallback) return fallback;
     throw new Error("API_FOOTBALL_KEY is not configured — skipping this league");
   }
+  try {
+    return await fetchAfFixturesFromApi(leagueKey, def.afId, afKey);
+  } catch (e) {
+    const fallback = await tsdbFallback().catch(() => null);
+    if (fallback) return fallback;
+    throw e;
+  }
+}
+
+async function fetchAfFixturesFromApi(
+  leagueKey: FootballLeagueKey,
+  afId: number,
+  afKey: string,
+): Promise<FixtureData> {
+  const def = FOOTBALL_LEAGUE_DEFS[leagueKey];
   const season = afSeasonFor(leagueKey);
   const upcoming: FixtureGame[] = [];
   const results: FixtureGame[] = [];
@@ -2088,7 +2304,7 @@ async function fetchAfFixtures(
      longer fail a league that has fixtures. */
   for (const s of [season, season + 1, season - 1]) {
     if (upcoming.length + results.length > 0) break;
-    const data = asRecord(await fetchApiFootball(`fixtures?league=${def.afId}&season=${s}`, afKey).catch(() => null));
+    const data = asRecord(await fetchApiFootball(`fixtures?league=${afId}&season=${s}`, afKey).catch(() => null));
     const resp = Array.isArray(data?.response) ? data.response : [];
     for (const item of resp) {
       const f = asRecord(item);
@@ -2127,340 +2343,6 @@ async function fetchAfFixtures(
   upcoming.sort((a, b) => a.startUtc.localeCompare(b.startUtc));
   results.sort((a, b) => b.startUtc.localeCompare(a.startUtc));
   return { upcoming, results };
-}
-
-/* ------------------------------------------------------------------ */
-/* API-Sports, other sports — Super Rugby Pacific (API-Rugby), NBL   */
-/* and NBA (API-Basketball), added 2026-12-08. API-Sports is a       */
-/* licensed provider (the same account and key as API-Football:      */
-/* API_FOOTBALL_KEY, read server-side only) — this is NOT the ESPN   */
-/* unofficial site API, which stays banned everywhere in this app.   */
-/* Each sport is its own API with its own free 100 requests/day      */
-/* quota, so rugby and basketball never touch the football bucket.   */
-/* Scan rule is unchanged: ladders daily, fixtures Tue & Fri — each  */
-/* league costs about 1 standings call/day plus 2 fixture calls a    */
-/* week on its sport's bucket. A missing key or a failed fetch       */
-/* skips only that league; its last cached rows stay in place.       */
-/* League ids are discovered from the API's own leagues list by      */
-/* name (and country, for basketball) the first time a configured    */
-/* fallback id returns nothing, so an id change upstream cannot      */
-/* silently blank a league.                                          */
-/* ------------------------------------------------------------------ */
-
-async function fetchApiSports(host: string, path: string, key: string): Promise<unknown> {
-  await afThrottle();
-  const res = await fetch(`https://${host}/${path}`, {
-    headers: { "x-apisports-key": key, "user-agent": STANDINGS_UA },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!res.ok) throw new Error(`API-Sports unavailable (HTTP ${res.status})`);
-  const data = (await res.json()) as unknown;
-  const rec = asRecord(data);
-  const errors = rec?.errors;
-  if (errors && typeof errors === "object" && Object.keys(errors as object).length > 0) {
-    if (!Array.isArray(rec?.response) || rec.response.length === 0) {
-      throw new Error("API-Sports returned an error (quota or plan)");
-    }
-  }
-  return data;
-}
-
-const apiSportsLeagueIdCache = new Map<string, number>();
-
-async function discoverApiSportsLeagueId(
-  host: string,
-  key: string,
-  nameIncludes: string,
-  countryName?: string,
-): Promise<number | null> {
-  const cacheKey = `${host}:${nameIncludes}:${countryName ?? ""}`;
-  const hit = apiSportsLeagueIdCache.get(cacheKey);
-  if (hit) return hit;
-  const data = asRecord(await fetchApiSports(host, "leagues", key).catch(() => null));
-  const resp = Array.isArray(data?.response) ? data.response : [];
-  for (const item of resp) {
-    const r = asRecord(item);
-    const country = asRecord(r?.country);
-    if (!r || typeof r.name !== "string") continue;
-    if (!r.name.toLowerCase().includes(nameIncludes.toLowerCase())) continue;
-    if (countryName && typeof country?.name === "string" && country.name !== countryName) continue;
-    const id = num(r.id);
-    if (id > 0) {
-      apiSportsLeagueIdCache.set(cacheKey, id);
-      return id;
-    }
-  }
-  return null;
-}
-
-/* A stat that may be a plain number or an object carrying it
-   (API-Basketball nests win/lose totals and percentages). */
-function statNum(v: unknown): number {
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  const r = asRecord(v);
-  if (r) {
-    if (typeof r.total === "number") return r.total;
-    if (typeof r.percentage === "string") {
-      const p = Number(r.percentage);
-      return Number.isFinite(p) ? p : 0;
-    }
-    if (typeof r.percentage === "number") return r.percentage;
-  }
-  return 0;
-}
-
-function apiSportsStandingRows(data: unknown): StandingRow[] {
-  const rec = asRecord(data);
-  const resp = Array.isArray(rec?.response) ? rec.response : [];
-  if (resp.length === 0) return [];
-  /* Shapes seen across API-Sports: a flat row list, a list of
-     groups (arrays of rows), or football-style league wrappers
-     carrying their own standings groups. */
-  let groups: unknown[][] = [];
-  const first = resp[0];
-  if (Array.isArray(first)) {
-    groups = resp as unknown[][];
-  } else {
-    const league = asRecord(asRecord(first)?.league);
-    const st = league?.standings;
-    if (Array.isArray(st) && st.length > 0 && Array.isArray(st[0])) groups = st as unknown[][];
-    else if (Array.isArray(st)) groups = [st as unknown[]];
-    else groups = [resp];
-  }
-  const rows: StandingRow[] = [];
-  groups.forEach((g, gi) => {
-    if (!Array.isArray(g)) return;
-    for (const item of g) {
-      const r = asRecord(item);
-      const team = asRecord(r?.team);
-      if (!r || typeof team?.name !== "string") continue;
-      const games = asRecord(r.games) ?? asRecord(r.all) ?? {};
-      const played = statNum(games.played);
-      const wins = statNum(games.win ?? games.wins ?? games.won);
-      const losses = statNum(games.lose ?? games.losses ?? games.lost);
-      const draws = statNum(games.draw ?? games.draws);
-      const winRaw = asRecord(games.win)?.percentage;
-      let winPct: number | null = null;
-      if (typeof winRaw === "string" || typeof winRaw === "number") {
-        const p = Number(winRaw);
-        if (Number.isFinite(p)) winPct = p > 1 ? p / 100 : p;
-      }
-      if (winPct === null && played > 0) winPct = Math.round((wins / played) * 1000) / 1000;
-      let points = 0;
-      let gd: number | null = null;
-      if (typeof r.points === "number") points = r.points;
-      else {
-        const pts = asRecord(r.points);
-        if (pts && typeof pts.difference === "number") gd = pts.difference;
-        if (typeof r.goalsDiff === "number") gd = r.goalsDiff;
-      }
-      /* Hockey (and some rugby) rows carry goals for / against
-         instead of a ready-made difference — derive it so the
-         ladder's GD column is real rather than a row of dashes. */
-      if (gd === null) {
-        const goals = asRecord(r.goals);
-        if (goals && typeof goals.for === "number" && typeof goals.against === "number") {
-          gd = goals.for - goals.against;
-        }
-      }
-      rows.push({
-        pos: num(r.position ?? r.rank, rows.length + 1),
-        team: team.name,
-        played,
-        wins,
-        losses,
-        draws,
-        points,
-        pct: null,
-        nrr: null,
-        gd,
-        group:
-          typeof r.group === "string" && r.group
-            ? r.group
-            : groups.length > 1
-              ? `Group ${gi + 1}`
-              : null,
-        winPct,
-        gb: null,
-        last10: null,
-      });
-    }
-  });
-  return rows.sort((a, b) => (a.group ?? "").localeCompare(b.group ?? "") || a.pos - b.pos);
-}
-
-function apiSportsGamesToFixtures(data: unknown, keyPrefix: string): FixtureData {
-  const rec = asRecord(data);
-  const resp = Array.isArray(rec?.response) ? rec.response : [];
-  const dateFmt = new Intl.DateTimeFormat("en-AU", {
-    timeZone: "Australia/Melbourne",
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-  });
-  const upcoming: FixtureGame[] = [];
-  const results: FixtureGame[] = [];
-  for (const item of resp) {
-    const g = asRecord(item);
-    const teams = asRecord(g?.teams);
-    const home = asRecord(teams?.home);
-    const away = asRecord(teams?.away);
-    if (!g || typeof home?.name !== "string" || typeof away?.name !== "string") continue;
-    const start = new Date(typeof g.date === "string" ? g.date : "");
-    if (Number.isNaN(start.getTime())) continue;
-    const status = asRecord(g.status);
-    const short = typeof status?.short === "string" ? status.short : "";
-    const long = typeof status?.long === "string" ? status.long : "";
-    const played = ["FT", "AET", "PEN", "AOT"].includes(short) || /finished|after/i.test(long);
-    const scores = asRecord(g.scores);
-    const homeScoreRaw = scores?.home;
-    const awayScoreRaw = scores?.away;
-    const homeScore = played
-      ? typeof homeScoreRaw === "number"
-        ? String(homeScoreRaw)
-        : typeof asRecord(homeScoreRaw)?.total === "number"
-          ? String(asRecord(homeScoreRaw)?.total)
-          : null
-      : null;
-    const awayScore = played
-      ? typeof awayScoreRaw === "number"
-        ? String(awayScoreRaw)
-        : typeof asRecord(awayScoreRaw)?.total === "number"
-          ? String(asRecord(awayScoreRaw)?.total)
-          : null
-      : null;
-    const league = asRecord(g.league);
-    const stage = asRecord(g.stage);
-    const roundLabel =
-      typeof league?.round === "string" && league.round
-        ? league.round
-        : typeof stage?.name === "string" && stage.name
-          ? stage.name
-          : dateFmt.format(start);
-    const game: FixtureGame = {
-      id: `${keyPrefix}-${num(g.id)}`,
-      group: roundLabel,
-      homeTeam: home.name,
-      awayTeam: away.name,
-      startUtc: start.toISOString(),
-      venue: typeof g.venue === "string" ? g.venue : "",
-      played,
-      homeScore,
-      awayScore,
-      resultText: null,
-    };
-    (played ? results : upcoming).push(game);
-  }
-  upcoming.sort((a, b) => a.startUtc.localeCompare(b.startUtc));
-  results.sort((a, b) => b.startUtc.localeCompare(a.startUtc));
-  return { upcoming, results };
-}
-
-type ApiSportsLeagueKey = "nbl" | "nba";
-
-type ApiSportsLeagueDef = {
-  key: ApiSportsLeagueKey;
-  name: string;
-  host: string;
-  fallbackId: number;
-  discoverName: string;
-  discoverCountry?: string;
-  /* Season strings to try, most current first. */
-  seasons: () => string[];
-};
-
-const APISPORTS_LEAGUE_DEFS: Record<string, ApiSportsLeagueDef> = {
-  nbl: {
-    key: "nbl",
-    name: "NBL",
-    host: "v1.basketball.api-sports.io",
-    fallbackId: 1,
-    discoverName: "NBL",
-    discoverCountry: "Australia",
-    seasons: () => {
-      const y = seasonStartYear();
-      return [`${y}-${y + 1}`, `${y - 1}-${y}`];
-    },
-  },
-  nba: {
-    key: "nba",
-    name: "NBA",
-    host: "v1.basketball.api-sports.io",
-    fallbackId: 12,
-    discoverName: "NBA",
-    discoverCountry: "USA",
-    seasons: () => {
-      const y = seasonStartYear();
-      return [`${y}-${y + 1}`, `${y - 1}-${y}`];
-    },
-  },
-};
-
-async function apiSportsLeagueId(def: ApiSportsLeagueDef, afKey: string): Promise<number> {
-  const discovered = await discoverApiSportsLeagueId(
-    def.host,
-    afKey,
-    def.discoverName,
-    def.discoverCountry,
-  ).catch(() => null);
-  if (discovered) return discovered;
-  if (def.fallbackId > 0) return def.fallbackId;
-  throw new Error(`API-Sports ${def.name} league id could not be resolved`);
-}
-
-async function fetchApiSportsLadder(
-  defKey: ApiSportsLeagueKey,
-  afKey: string | null,
-): Promise<StandingRow[]> {
-  const def = APISPORTS_LEAGUE_DEFS[defKey];
-  if (!def) throw new Error("Unknown API-Sports league");
-  if (!afKey) throw new Error("API_FOOTBALL_KEY is not configured — skipping this league");
-  const leagueId = await apiSportsLeagueId(def, afKey);
-  for (const season of def.seasons()) {
-    const data = await fetchApiSports(
-      def.host,
-      `standings?league=${leagueId}&season=${encodeURIComponent(season)}`,
-      afKey,
-    ).catch(() => null);
-    const rows = data ? apiSportsStandingRows(data) : [];
-    if (rows.length > 0) return rows;
-  }
-  throw new Error(`API-Sports returned no ${def.name} standings`);
-}
-
-async function fetchApiSportsFixtures(
-  defKey: ApiSportsLeagueKey,
-  afKey: string | null,
-): Promise<FixtureData> {
-  const def = APISPORTS_LEAGUE_DEFS[defKey];
-  if (!def) throw new Error("Unknown API-Sports league");
-  if (!afKey) throw new Error("API_FOOTBALL_KEY is not configured — skipping this league");
-  const leagueId = await apiSportsLeagueId(def, afKey);
-  const merged: FixtureData = { upcoming: [], results: [] };
-  const seen = new Set<string>();
-  for (const season of def.seasons()) {
-    const data = await fetchApiSports(
-      def.host,
-      `games?league=${leagueId}&season=${encodeURIComponent(season)}`,
-      afKey,
-    ).catch(() => null);
-    if (!data) continue;
-    const part = apiSportsGamesToFixtures(data, def.key);
-    for (const game of [...part.upcoming, ...part.results]) {
-      if (seen.has(game.id)) continue;
-      seen.add(game.id);
-      (game.played ? merged.results : merged.upcoming).push(game);
-    }
-    /* One season with games is the season — older seasons are
-       only a fallback when the current one lists nothing. */
-    if (merged.upcoming.length + merged.results.length > 0) break;
-  }
-  if (merged.upcoming.length + merged.results.length === 0) {
-    throw new Error(`API-Sports returned no ${def.name} games`);
-  }
-  merged.upcoming.sort((a, b) => a.startUtc.localeCompare(b.startUtc));
-  merged.results.sort((a, b) => b.startUtc.localeCompare(a.startUtc));
-  return merged;
 }
 
 /* BBLW fixtures — the women's competition on the Cricket Australia
@@ -2584,8 +2466,6 @@ const FIXTURE_FETCHERS: Record<
   alm: async (keys, existing) => fetchAfFixtures("alm", keys.af, existing),
   alw: async (keys, existing) => fetchAfFixtures("alw", keys.af, existing),
   scot: async (keys, existing) => fetchAfFixtures("scot", keys.af, existing),
-  nbl: async (keys) => fetchApiSportsFixtures("nbl", keys.af),
-  nba: async (keys) => fetchApiSportsFixtures("nba", keys.af),
 };
 
 async function refreshOneFixtureSet(
@@ -2593,7 +2473,7 @@ async function refreshOneFixtureSet(
   key: FixtureKey,
   keys: FootballKeys,
   cycleAt?: Date,
-): Promise<{ status: "updated" | "failed"; total: number }> {
+): Promise<{ status: "updated" | "failed"; total: number; error?: string }> {
   try {
     const db = ctx.db<typeof schema>();
     const existing = await db
@@ -2620,7 +2500,7 @@ async function refreshOneFixtureSet(
     }
     const data = await FIXTURE_FETCHERS[key](keys, existingData);
     const values = {
-      label: FIXTURE_META[key].label,
+      label: data.labelOverride ?? FIXTURE_META[key].label,
       gamesJson: JSON.stringify(data),
       /* Shared stamp only when driven by the manual combined
          refresh (refreshAllCaches) — see refreshOneLadder. The
@@ -2633,9 +2513,10 @@ async function refreshOneFixtureSet(
       await db.insert(schema.fixtures).values({ sportKey: key, ...values });
     }
     return { status: "updated", total: data.upcoming.length + data.results.length };
-  } catch {
-    /* the last cached fixtures (if any) stay in place */
-    return { status: "failed", total: 0 };
+  } catch (e) {
+    /* the last cached fixtures (if any) stay in place — and the
+       reason is reported, not discarded */
+    return { status: "failed", total: 0, error: sanitiseScanError(e, keys) };
   }
 }
 
@@ -2670,14 +2551,18 @@ async function refreshOneFixtureSet(
 /*   pass the readability scan; club sites and ABC Sport still        */
 /*   expose no verifiable RSS). Items mentioning AFLW file under      */
 /*   AFLW, the rest under AFL.                                        */
-/* - BBL: ESPNcricinfo, BBC Sport, plus Tier 2 cricket independents.  */
-/*   Fetched: ESPNcricinfo's RSS and BBC Sport's cricket RSS          */
-/*   (verified live 2026-12-07), filtered to men's Big Bash items —   */
-/*   WBBL items are excluded (the WBBL is not the BBL pill).          */
-/*   cricket.com.au publishes no RSS and its news pages are not       */
-/*   scraped (scraper removed in the 2026-12-07 legal audit).         */
-/*   ESPNcricinfo's CDN currently refuses this fetcher (Akamai), so   */
-/*   its stories drop at the readability scan until that changes.     */
+/* - BBL: Cricket Australia (cricket.com.au), ESPNcricinfo, BBC       */
+/*   Sport, plus Tier 2 cricket independents. Fetched:                */
+/*   cricket.com.au's official RSS (added 2026-12-08, verified live   */
+/*   the same day — it DOES publish RSS now; the earlier "no RSS"     */
+/*   note was out of date. Its news pages are still never scraped),   */
+/*   ESPNcricinfo's RSS and BBC Sport's cricket RSS, filtered to      */
+/*   men's Big Bash items — WBBL items are excluded (the WBBL is      */
+/*   not the BBL pill). ESPNcricinfo's CDN refuses this fetcher       */
+/*   (Akamai), so its article pages can never pass the readability    */
+/*   scan; it is exempted from that one scan only, with its feed      */
+/*   description trusted as the snippet (the paywall check still      */
+/*   applies). No other source is exempted.                           */
 /* - EPL: BBC Sport, Sky Sports, The Guardian, ESPN. Fetched: BBC     */
 /*   Sport, The Guardian and ESPN's soccer RSS, filtered to Premier   */
 /*   League items — the competition named, or one of the 2026/27      */
@@ -2700,14 +2585,15 @@ async function refreshOneFixtureSet(
 /*   public RSS feed that could be verified (Siren Sport's feed URL   */
 /*   answers 202 with no items), so they are allowlisted but not      */
 /*   fetched.                                                         */
-/* - BBL: The Cricketer, Wisden, local state cricket sites, fan       */
-/*   blogs. Fetched: Wisden's RSS and The Roar's cricket RSS (both    */
-/*   live, filtered to BBL items), plus BBC Sport's cricket RSS as    */
-/*   Tier 1. The Cricketer's feed is behind the same kind of bot      */
-/*   wall and drops automatically. State cricket sites were          */
-/*   re-checked 2026-12-07 (Cricket NSW / Victoria / Queensland,      */
-/*   WACA, SACA, Cricket Tasmania): none publishes a verifiable       */
-/*   public RSS feed, so none is fetched.                             */
+/* - BBL: Wisden, local state cricket sites, fan blogs. Fetched:      */
+/*   Wisden's RSS (live, filtered to BBL items). The Cricketer (403   */
+/*   Cloudflare bot wall at feed level) and The Roar's cricket feed   */
+/*   (RSS frozen at January 2026 items — the URL is right, the feed   */
+/*   itself no longer updates) were removed 2026-12-08 after          */
+/*   re-verification: both contributed nothing. State cricket sites   */
+/*   were re-checked 2026-12-07 (Cricket NSW / Victoria /             */
+/*   Queensland, WACA, SACA, Cricket Tasmania): none publishes a      */
+/*   verifiable public RSS feed, so none is fetched.                  */
 /* - EPL: The Football Faithful, Football London, fan sites / club    */
 /*   fanzines, local journos. Fetched: The Football Faithful plus,    */
 /*   from the 2026-12-07 extension (each verified live — feed serves  */
@@ -2779,8 +2665,6 @@ const NEWS_KEYS = [
   "alm",
   "alw",
   "scot",
-  "nbl",
-  "nba",
 ] as const;
 type NewsKey = (typeof NEWS_KEYS)[number];
 const NEWS_PER_SPORT = 8;
@@ -2831,6 +2715,8 @@ type NewsCandidate = {
      headline nor the snippet says so, so the men's / women's
      classifiers read this alongside the headline and excerpt. */
   categories: string;
+  /* Carried from the feed def — see NewsFeedDef. */
+  skipReadabilityCheck: boolean;
 };
 
 /* tier: 1 = the established outlets, 2 = the independents (kept in
@@ -2844,6 +2730,13 @@ type NewsFeedDef = {
   hosts: string[];
   tier: 1 | 2;
   aflRelevantOnly?: boolean;
+  /* Exempts this ONE source from the readability scan (filter 3)
+     only. For a source whose article pages refuse this fetcher
+     outright (ESPNcricinfo — Akamai 403 on every page) the scan
+     can never pass, so the feed's own description is trusted as
+     the snippet, exactly as it is displayed. The paywall check
+     (filter 2) still applies in full. No other source gets this. */
+  skipReadabilityCheck?: boolean;
 };
 
 const AFL_NEWS_FEEDS: NewsFeedDef[] = [
@@ -2873,22 +2766,35 @@ const AFL_NEWS_FEEDS: NewsFeedDef[] = [
   { sourceName: "AFLRATINGS", feedUrl: "https://aflratings.com.au/feed/", hosts: ["aflratings.com.au"], tier: 2 },
 ];
 const BBL_NEWS_FEEDS: NewsFeedDef[] = [
-  /* Tier 1 — ESPNcricinfo plus BBC Sport's cricket feed (verified
-     live 2026-12-07, filtered to BBL items by isBblNews; its WBBL
-     items are excluded by the same rule). */
-  { sourceName: "ESPNcricinfo", feedUrl: "https://www.espncricinfo.com/rss/content/story/feeds/0.xml", hosts: ["espncricinfo.com", "cricinfo.com"], tier: 1 },
+  /* Tier 1 — Cricket Australia's official RSS (cricket.com.au,
+     added 2026-12-08, verified live the same day: the feed serves
+     35 items with fresh BBL stories daily in season and its
+     article pages pass the readability scan; the older "publishes
+     no RSS" note was out of date). Its item links are RELATIVE
+     (/news/…) — fetchNewsFeed resolves them against the feed URL.
+     ESPNcricinfo's CDN refuses this fetcher outright (Akamai
+     "Access Denied" on every article page), so its stories could
+     never pass the readability scan and silently emptied the pool
+     whenever it was the only fresh source; it is exempted from
+     that one scan only (skipReadabilityCheck) — the paywall check
+     still applies, and the snippet shown is the feed's own
+     description, exactly as for every other source. BBC Sport's
+     cricket feed completes Tier 1. All are filtered to BBL items
+     by isBblNews; WBBL items are excluded by the same rule. */
+  { sourceName: "cricket.com.au", feedUrl: "https://www.cricket.com.au/news/rss", hosts: ["cricket.com.au"], tier: 1 },
+  { sourceName: "ESPNcricinfo", feedUrl: "https://www.espncricinfo.com/rss/content/story/feeds/0.xml", hosts: ["espncricinfo.com", "cricinfo.com"], tier: 1, skipReadabilityCheck: true },
   { sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/cricket/rss.xml", hosts: ["bbc.co.uk", "bbc.com"], tier: 1 },
-  /* Tier 2 — The Cricketer's feed is behind a bot wall (verified
-     2026-12-07) and drops automatically; Wisden serves live. The
-     Roar's cricket feed (verified live 2026-12-07) joins them.
-     All are filtered to BBL items by isBblNews, like Tier 1.
-     State cricket sites (Cricket NSW, Cricket Victoria, Queensland
-     Cricket, WACA, SACA, Cricket Tasmania) were re-checked
-     2026-12-07: none publishes a verifiable public RSS feed, so
-     none is fetched. */
-  { sourceName: "The Cricketer", feedUrl: "https://www.thecricketer.com/feed", hosts: ["thecricketer.com"], tier: 2 },
+  /* Tier 2 — Wisden serves live, filtered to BBL items like
+     Tier 1. The Cricketer and The Roar's cricket feed were
+     REMOVED 2026-12-08 after re-verification: The Cricketer's
+     feed is a 403 Cloudflare bot wall, and The Roar's RSS serves
+     a frozen 6-item snapshot (newest item January 2026 — the URL
+     is correct, the feed itself no longer updates). Both
+     contributed nothing but noise. State cricket sites (Cricket
+     NSW, Cricket Victoria, Queensland Cricket, WACA, SACA,
+     Cricket Tasmania) were re-checked 2026-12-07: none publishes
+     a verifiable public RSS feed, so none is fetched. */
   { sourceName: "Wisden", feedUrl: "https://www.wisden.com/feed", hosts: ["wisden.com"], tier: 2 },
-  { sourceName: "The Roar", feedUrl: "https://www.theroar.com.au/cricket/feed/", hosts: ["theroar.com.au"], tier: 2 },
 ];
 const FOOTBALL_NEWS_FEEDS: NewsFeedDef[] = [
   /* Tier 1 */
@@ -2918,6 +2824,32 @@ const FOOTBALL_NEWS_FEEDS: NewsFeedDef[] = [
      cut.) */
   { sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/football/scottish-premiership/rss.xml", hosts: ["bbc.co.uk", "bbc.com"], tier: 1 },
   { sourceName: "The Guardian", feedUrl: "https://www.theguardian.com/football/scottish-premiership/rss", hosts: ["theguardian.com"], tier: 1 },
+  /* Dedicated league feeds for Serie A and the Primeira Liga
+     (added 2026-12-08). Neither league had a dedicated feed: both
+     subsisted on the odd tagged item in the UK general feeds, so
+     any run where those items rotated out — or their article
+     fetches failed — left the league with zero stories (sa / ppl
+     in the failed list). Both feeds below were verified live
+     2026-12-08 (fresh items the same day, article pages pass the
+     readability scan):
+     - Football Italia — the English-language Serie A specialist:
+       20 fresh items, 8+ classifying to Serie A on the day,
+       articles ~1,200 words, no paywall.
+     - Notícias ao Minuto's sports feed — one of Portugal's
+       biggest news outlets, UTF-8 with clean titles; several
+       fresh Primeira Liga items a day (its general sports items
+       that name no covered club are dropped by the classifier
+       like every other pool item).
+     Rejected after live testing the same day: Record (feed
+     serves, but its titles are double-escaped CDATA that would
+     render with literal <![CDATA[ ]]> wrappers, and the feed is
+     ISO-8859-1 so accented names garble), Maisfutebol (feed
+     serves, but its article pages return 403 to this fetcher —
+     every story would die at the readability scan), PortuGOAL
+     (no working RSS), O Jogo (403), A Bola and SAPO Desporto
+     (no feed found). */
+  { sourceName: "Football Italia", feedUrl: "https://football-italia.net/feed/", hosts: ["football-italia.net"], tier: 2 },
+  { sourceName: "Notícias ao Minuto", feedUrl: "https://www.noticiasaominuto.com/rss/desporto", hosts: ["noticiasaominuto.com"], tier: 1 },
   /* Sky Sports' football-carrying news feed (added 2026-12-08 for
      the restored European leagues; verified live the same day —
      the rss/12040 feed serves fresh items). It is a general
@@ -2953,19 +2885,6 @@ const FOOTBALL_NEWS_FEEDS: NewsFeedDef[] = [
   { sourceName: "Liverpool Echo", feedUrl: "https://www.liverpoolecho.co.uk/sport/football/rss.xml", hosts: ["liverpoolecho.co.uk"], tier: 2 },
   { sourceName: "Manchester Evening News", feedUrl: "https://www.manchestereveningnews.co.uk/sport/football/rss.xml", hosts: ["manchestereveningnews.co.uk"], tier: 2 },
 ];
-/* Basketball news — ESPN's own league RSS feeds (verified live
-   2026-12-08: real RSS, fresh items, Tier 1 ESPN like the AFL and
-   soccer feeds). Each feed is league-specific, so its items file
-   under that league directly with no classifier. The NBA feed is
-   ESPN's published RSS — NOT the banned ESPN unofficial site API,
-   which is not used anywhere in this app. */
-const NBL_NEWS_FEEDS: NewsFeedDef[] = [
-  { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/nbl/news", hosts: ["espn.com"], tier: 1 },
-];
-const NBA_NEWS_FEEDS: NewsFeedDef[] = [
-  { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/nba/news", hosts: ["espn.com"], tier: 1 },
-];
-
 /* AFL / AFLW club names — used to tell whether a general indie
    feed's item is actually a footy story, and to strip a leading
    team name when normalising titles for dedupe. */
@@ -3048,7 +2967,19 @@ async function fetchNewsFeed(def: NewsFeedDef): Promise<NewsCandidate[]> {
   const out: NewsCandidate[] = [];
   for (const block of blocks) {
     const title = tagText(block, "title");
-    const link = tagText(block, "link");
+    let link = tagText(block, "link");
+    /* cricket.com.au's RSS serves RELATIVE item links
+       (/news/4620411/…) — resolve them against the feed URL so
+       they become the absolute article URLs the host check below
+       and the card's link need. Any other relative link resolves
+       the same standard way; an unresolvable one is dropped. */
+    if (link && !link.startsWith("http")) {
+      try {
+        link = new URL(link, def.feedUrl).href;
+      } catch {
+        link = null;
+      }
+    }
     if (!title || !link || !link.startsWith("http")) continue;
     let host = "";
     try {
@@ -3089,6 +3020,7 @@ async function fetchNewsFeed(def: NewsFeedDef): Promise<NewsCandidate[]> {
       publishedAt: published,
       imageUrl: thumbUrl && thumbUrl.startsWith("http") ? thumbUrl : null,
       categories,
+      skipReadabilityCheck: def.skipReadabilityCheck === true,
     });
   }
   return def.aflRelevantOnly ? out.filter(isAflRelevant) : out;
@@ -3099,12 +3031,14 @@ async function fetchAllFeeds(defs: NewsFeedDef[]): Promise<NewsCandidate[]> {
   return lists.flat();
 }
 
-/* BBL news is official RSS only. cricket.com.au publishes no RSS
-   feed and its news listing pages are NOT scraped — that scraper
-   was removed in the 2026-12-07 legal audit. (ESPNcricinfo stays
-   allowlisted and is still fetched, but its CDN currently refuses
-   this fetcher outright — Akamai "Access Denied" — so its stories
-   drop at the readability scan until that changes.) */
+/* BBL news is official RSS only. cricket.com.au DOES publish an
+   official RSS feed (in the pool since 2026-12-08 — the earlier
+   "no RSS" note was out of date); its news listing pages are still
+   NOT scraped — that scraper was removed in the 2026-12-07 legal
+   audit. (ESPNcricinfo stays allowlisted and is still fetched, but
+   its CDN refuses this fetcher outright — Akamai "Access Denied"
+   on every article page — so it is exempted from the readability
+   scan only; see BBL_NEWS_FEEDS.) */
 function newsText(c: NewsCandidate): string {
   return `${c.headline} ${c.excerpt}`;
 }
@@ -3411,16 +3345,13 @@ async function gatherNewsCandidates(key: NewsKey): Promise<NewsCandidate[]> {
       .filter((c) => c.sourceName !== "ESPN" || isAflRelevant(c))
       .filter((c) => (isAflwNews(c) ? "aflw" : "afl") === key);
   } else if (key === "bbl" || key === "bblw") {
-    /* Official RSS feeds only — cricket.com.au's news pages are no
-       longer scraped for headlines (legal audit 2026-12-07). The
-       men's and women's Big Bash split strictly: WBBL stories file
-       under bblw only, everything else Big Bash under bbl. */
+    /* Official RSS feeds only — cricket.com.au's own RSS is in the
+       pool; its news pages are never scraped for headlines (legal
+       audit 2026-12-07). The men's and women's Big Bash split
+       strictly: WBBL stories file under bblw only, everything else
+       Big Bash under bbl. */
     const items = await fetchPoolCached("cricket", BBL_NEWS_FEEDS);
     pool = items.filter(key === "bbl" ? isBblNews : isWbblNews);
-  } else if (key === "nbl") {
-    pool = await fetchPoolCached("nbl", NBL_NEWS_FEEDS);
-  } else if (key === "nba") {
-    pool = await fetchPoolCached("nba", NBA_NEWS_FEEDS);
   } else {
     /* Football: the shared football pool, tagged per league by
        classifyFootballLeague. A story it cannot confidently tag
@@ -3455,26 +3386,45 @@ function passesPaywallCheck(c: NewsCandidate): boolean {
   return !PAYWALL_RE.test(c.url) && !PAYWALL_RE.test(c.headline);
 }
 
-/* Filter 3 — readability scan of the article page itself. */
+/* Filter 3 — readability scan of the article page itself. A feed
+   def flagged skipReadabilityCheck (ESPNcricinfo only — its CDN
+   403s every article page for this fetcher) skips this scan; the
+   paywall check above still applies to it in full. */
 async function passesReadabilityCheck(url: string): Promise<boolean> {
-  try {
-    const res = await fetch(url, {
-      headers: { "user-agent": NEWS_UA },
-      signal: AbortSignal.timeout(12000),
-      redirect: "follow",
-    });
-    if (!res.ok) return false;
-    const html = await res.text();
-    const text = html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ");
-    if (/subscribe to continue reading/i.test(text)) return false;
-    return text.split(" ").filter(Boolean).length >= 200;
-  } catch {
-    return false;
+  /* One retry on a failed fetch (network error or a non-OK
+     response) after a short pause — the same retry pattern the
+     TheSportsDB sweeps use. A scan run fetches every pool feed
+     and then dozens of article pages back to back, and a
+     transient failure window (a publisher throttling the burst,
+     a dropped connection) used to kill EVERY candidate of a
+     thin-pool league at once — Serie A, Primeira Liga and the
+     Scottish Premiership all failed this way on 2026-12-08 while
+     their feeds and article pages passed every direct test. The
+     retry changes no criterion: the subscribe-wall scan and the
+     200-word bar apply in full to whichever response succeeds,
+     and a page that fails twice drops exactly as before. */
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+    try {
+      const res = await fetch(url, {
+        headers: { "user-agent": NEWS_UA },
+        signal: AbortSignal.timeout(12000),
+        redirect: "follow",
+      });
+      if (!res.ok) continue;
+      const html = await res.text();
+      const text = html
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ");
+      if (/subscribe to continue reading/i.test(text)) return false;
+      return text.split(" ").filter(Boolean).length >= 200;
+    } catch {
+      continue;
+    }
   }
+  return false;
 }
 
 /* Filter 4 — dedupe. Titles are normalised (lowercase, punctuation
@@ -3555,7 +3505,7 @@ async function refreshOneNewsSport(
   ctx: Ctx,
   key: NewsKey,
   cycleAt?: Date,
-): Promise<"updated" | "failed"> {
+): Promise<{ status: "updated" | "failed"; error?: string }> {
   try {
     const gathered = await gatherNewsCandidates(key);
     /* Dedupe (filter 4): drop anything whose normalised title or
@@ -3591,12 +3541,16 @@ async function refreshOneNewsSport(
     const kept: NewsCandidate[] = [];
     for (let i = 0; i < scanned.length && kept.length < NEWS_PER_SPORT; i += 4) {
       const batch = scanned.slice(i, i + 4);
-      const oks = await Promise.all(batch.map((c) => passesReadabilityCheck(c.url)));
+      const oks = await Promise.all(
+        batch.map((c) => (c.skipReadabilityCheck ? Promise.resolve(true) : passesReadabilityCheck(c.url))),
+      );
       batch.forEach((c, j) => {
         if (oks[j] && kept.length < NEWS_PER_SPORT) kept.push(c);
       });
     }
-    if (kept.length === 0) return "failed";
+    if (kept.length === 0) {
+      return { status: "failed", error: "No stories survived the filters (paywall / readability / dedupe)" };
+    }
     const imageKeys = await Promise.all(kept.map((c) => storeNewsImage(ctx, key, c)));
     const db = ctx.db<typeof schema>();
     /* Shared stamp only when driven by the manual combined refresh
@@ -3605,6 +3559,23 @@ async function refreshOneNewsSport(
     const now = cycleAt ?? new Date();
     const statements: BatchItem<"sqlite">[] = [
       db.delete(schema.newsItems).where(eq(schema.newsItems.sportKey, key)),
+      /* Move semantics (fixed 2026-12-08): a kept story's URL is
+         deleted from EVERY league's rows before the inserts. The
+         dedupe above only looks at stories saved in the last 6
+         hours, but news_items.url is unique across the whole
+         table — a story filed under another league EARLIER than
+         that (its headline or snippet has since changed, so it
+         now classifies here; BBC and The Guardian both rewrite
+         headlines on running stories) still held its URL, the
+         insert hit the unique constraint, and the whole batch
+         rolled back: the league reported "failed" and kept its
+         old cache while every direct test of its feeds passed.
+         This is what kept Serie A and the Scottish Premiership
+         failing. A story lives under exactly one league, so a
+         stale filing elsewhere is removed in the same batch —
+         the story moves, it never duplicates and never takes
+         its new league's whole refresh down with it. */
+      db.delete(schema.newsItems).where(inArray(schema.newsItems.url, kept.map((c) => c.url))),
     ];
     kept.forEach((c, i) => {
       statements.push(
@@ -3625,10 +3596,14 @@ async function refreshOneNewsSport(
     });
     const [first, ...rest] = statements;
     if (first) await db.batch([first, ...rest]);
-    return "updated";
-  } catch {
-    /* the last cached stories (if any) stay in place */
-    return "failed";
+    return { status: "updated" };
+  } catch (e) {
+    /* the last cached stories (if any) stay in place — and the
+       reason is reported, not discarded (mirrors the ladder /
+       fixture refreshers; added 2026-12-08 so a failing league's
+       scan result names WHY, e.g. a batch insert collision,
+       instead of a bare "failed") */
+    return { status: "failed", error: sanitiseScanError(e) };
   }
 }
 
@@ -3638,8 +3613,10 @@ async function refreshOneNewsSport(
 /* the app never hosts, embeds or thumbnails video; a card is the   */
 /* publisher's own headline, source name and link, exactly like a   */
 /* news card. Items come from the allowlisted official / free       */
-/* publishers' own RSS feeds (afl.com.au, cricket.com.au publishes  */
-/* no RSS — the BBC cricket feed stands in for the Big Bash,        */
+/* publishers' own RSS feeds (afl.com.au; for the Big Bash the BBC  */
+/* cricket feed stands in — cricket.com.au's RSS is a text-news      */
+/* feed whose items are not highlights / video items, so it is not  */
+/* a Watch source),                                               */
 /* aleagues.com.au, BBC Sport and Sky Sports for football) and are  */
 /* kept only when the item is plainly a highlights / video item     */
 /* (its headline says "highlights" or its link is a video page),    */
@@ -3961,7 +3938,7 @@ export const Actions = {
 
   getStandings: defineAction({
     description:
-      "Returns the cached ladders for every league in the app (AFL 2026 final, AFLW 2026 final, BBL and BBLW 2026/27, the eleven football leagues: eight from football-data.org (Premier League, LaLiga, Serie A, Bundesliga, Ligue 1, Primeira Liga, Championship, Champions League), plus A-League Men, A-League Women and Scottish Premiership from API-Football, and NBL and NBA from API-Sports API-Basketball — the one API-Sports key serving every API-Sports host, each sport on its own daily quota) for the Standings view and the feed's standings shortcut cards. Ladders are fetched server-side from Squiggle, the AFL API, Cricket Australia, football-data.org and API-Sports (a football league whose football-data key is not configured falls back to TheSportsDB, its table computed from the season's results), and cached on a daily 6am Adelaide schedule; any ladder missing from the cache or older than 36 hours is refreshed inline first as a fallback if the daily run missed — except a finished league (its fixture set has no upcoming games and its last result is over a week old), which is off season: it is not re-scanned and its ladder is returned with offSeason set. Each ladder returns its own fetchedAt as updatedAt, so last-updated shows when that ladder cache was last refreshed. A ladder that has never been fetched successfully comes back with no rows and a null updatedAt rather than failing the call.",
+      "Returns the cached ladders for every league in the app (AFL 2026 final, AFLW 2026 final, BBL and BBLW 2026/27, the eleven football leagues: eight from football-data.org (Premier League, LaLiga, Serie A, Bundesliga, Ligue 1, Primeira Liga, Championship, Champions League), plus A-League Men, A-League Women and Scottish Premiership from API-Football) for the Standings view and the feed's standings shortcut cards. Ladders are fetched server-side from Squiggle, the AFL API, Cricket Australia, football-data.org and API-Sports (a football league whose football-data key is not configured falls back to TheSportsDB, its table computed from the season's results), and cached on a daily 6am Adelaide schedule; any ladder missing from the cache or older than 36 hours is refreshed inline first as a fallback if the daily run missed — except a finished league (its fixture set has no upcoming games and its last result is over a week old), which is off season: it is not re-scanned and its ladder is returned with offSeason set. Each ladder returns its own fetchedAt as updatedAt, so last-updated shows when that ladder cache was last refreshed. A ladder that has never been fetched successfully comes back with no rows and a null updatedAt rather than failing the call.",
     request: z.object({}),
     response: z.object({ ladders: z.array(ladderShape) }),
     privileged: [contracts.getFootballDataKey, contracts.getApiFootballKey],
@@ -3991,15 +3968,26 @@ export const Actions = {
           rows.find((r) => r.sportKey === key) ??
           (key === "pl" ? rows.find((r) => r.sportKey === "epl") : undefined);
         let parsed: StandingRow[] = [];
+        /* A ladder stored with a labelOverride (see
+           refreshOneLadder) is wrapped as
+           { rows, labelOverride }; every other cache row is the
+           bare rows array. */
+        let labelOverride: string | null = null;
         if (row) {
           try {
             const raw: unknown = JSON.parse(row.rowsJson);
-            if (Array.isArray(raw)) {
+            let rawRows: unknown = raw;
+            const wrap = asRecord(raw);
+            if (wrap && Array.isArray(wrap.rows)) {
+              rawRows = wrap.rows;
+              if (typeof wrap.labelOverride === "string") labelOverride = wrap.labelOverride;
+            }
+            if (Array.isArray(rawRows)) {
               /* Older cached rows predate the gd field and the
                  grouped-ladder fields (group / winPct / gb /
                  last10) — normalise so every row carries the full
                  shape. */
-              parsed = (raw as StandingRow[]).map((r) => ({
+              parsed = (rawRows as StandingRow[]).map((r) => ({
                 ...r,
                 pct: r.pct ?? null,
                 nrr: r.nrr ?? null,
@@ -4016,7 +4004,7 @@ export const Actions = {
         }
         return {
           key,
-          label: LADDER_META[key].label,
+          label: labelOverride ?? LADDER_META[key].label,
           officialUrl: LADDER_META[key].officialUrl,
           updatedAt: row ? row.fetchedAt.toISOString() : null,
           offSeason: offSeasonState.get(key)?.offSeason ?? false,
@@ -4035,12 +4023,16 @@ export const Actions = {
       updated: z.array(z.string()),
       failed: z.array(z.string()),
       counts: z.record(z.string(), z.number()),
+      /* Why each failed ladder failed (sanitised, secret-free) —
+         the scan says the reason, not just the league name. */
+      errors: z.record(z.string(), z.string()),
     }),
     privileged: [contracts.getFootballDataKey, contracts.getApiFootballKey],
     async handler(ctx) {
       const updated: string[] = [];
       const failed: string[] = [];
       const counts: Record<string, number> = {};
+      const errors: Record<string, string> = {};
       const keys = await footballKeys(ctx);
       /* Stalest first, with a soft deadline: a pass that runs out
          of time leaves the freshest sets for the next pass rather
@@ -4060,7 +4052,11 @@ export const Actions = {
         key,
         result:
           Date.now() > deadline
-            ? ({ status: "failed", rows: 0 } as const)
+            ? ({
+                status: "failed",
+                rows: 0,
+                error: "Refresh deadline reached before this ladder was fetched",
+              } as const)
             : await refreshOneLadder(ctx, key, keys),
       })).finally(() => {
         sweepDeadlineAt = 0;
@@ -4069,16 +4065,19 @@ export const Actions = {
         if (result.status === "updated") {
           updated.push(key);
           counts[key] = result.rows;
-        } else failed.push(key);
+        } else {
+          failed.push(key);
+          if (result.error) errors[key] = result.error;
+        }
       }
       if (updated.length > 0) ctx.invalidateQueries();
-      return { updated, failed, counts };
+      return { updated, failed, counts, errors };
     },
   }),
 
   getFixtures: defineAction({
     description:
-      "Returns the cached fixture sets for every league in the app (AFL 2027, AFLW, BBL and BBLW 2026/27, the eleven football leagues, NBL and NBA) — each with its upcoming games and results — for the Fixtures view and the feed's Up Next cards. Fixtures are fetched server-side from Squiggle, the AFL API, Cricket Australia, football-data.org (full current season per competition — every matchday, e.g. all 38 Premier League matchdays), API-Football and API-Basketball (a football league whose football-data key is not configured falls back to TheSportsDB's full-season per-round sweep — all rounds, with dropped rounds retried), and cached on a twice-weekly Tuesday and Friday 6am Adelaide schedule; any set missing from the cache or older than 5 days is refreshed inline first as a fallback if a scheduled run missed — except a finished league, which is off season (offSeason set on its set) and is not re-scanned until its next season. Each set returns its own fetchedAt as updatedAt, so last-updated shows when that fixtures cache was last refreshed. A set that has never been fetched successfully comes back with no games and a null updatedAt rather than failing the call.",
+      "Returns the cached fixture sets for every league in the app (AFL 2027, AFLW, BBL and BBLW 2026/27, the eleven football leagues) — each with its upcoming games and results — for the Fixtures view and the feed's Up Next cards. Fixtures are fetched server-side from Squiggle, the AFL API, Cricket Australia, football-data.org (full current season per competition — every matchday, e.g. all 38 Premier League matchdays) and API-Football (a football league whose football-data key is not configured falls back to TheSportsDB's full-season per-round sweep — all rounds, with dropped rounds retried), and cached on a twice-weekly Tuesday and Friday 6am Adelaide schedule; any set missing from the cache or older than 5 days is refreshed inline first as a fallback if a scheduled run missed — except a finished league, which is off season (offSeason set on its set) and is not re-scanned until its next season. Each set returns its own fetchedAt as updatedAt, so last-updated shows when that fixtures cache was last refreshed. A set that has never been fetched successfully comes back with no games and a null updatedAt rather than failing the call.",
     request: z.object({}),
     response: z.object({ sets: z.array(fixtureSetShape) }),
     privileged: [contracts.getFootballDataKey, contracts.getApiFootballKey],
@@ -4121,7 +4120,9 @@ export const Actions = {
         }
         return {
           key,
-          label: FIXTURE_META[key].label,
+          /* A set stored with a labelOverride serves that
+             label in place of the static one. */
+          label: parsed.labelOverride ?? FIXTURE_META[key].label,
           updatedAt: row ? row.fetchedAt.toISOString() : null,
           offSeason: fixtureDataOffSeason(parsed),
           upcoming: parsed.upcoming,
@@ -4140,12 +4141,15 @@ export const Actions = {
       updated: z.array(z.string()),
       failed: z.array(z.string()),
       counts: z.record(z.string(), z.number()),
+      /* Why each failed set failed (sanitised, secret-free). */
+      errors: z.record(z.string(), z.string()),
     }),
     privileged: [contracts.getFootballDataKey, contracts.getApiFootballKey],
     async handler(ctx) {
       const updated: string[] = [];
       const failed: string[] = [];
       const counts: Record<string, number> = {};
+      const errors: Record<string, string> = {};
       const keys = await footballKeys(ctx);
       /* Stalest first, with a soft deadline — see refreshStandings. */
       const deadline = Date.now() + 80_000;
@@ -4157,12 +4161,36 @@ export const Actions = {
         const st = offSeasonState.get(key);
         return !st?.offSeason || Date.now() - st.fetchedAtMs >= OFF_SEASON_GRACE_MS;
       });
+      /* The three API-Football leagues (A-League Men, A-League
+         Women, Scottish Premiership) go first, stalest first
+         among themselves (fixed 2026-12-08): in any environment
+         where their API-Sports calls fail they depend entirely
+         on the shared TheSportsDB pacer, and their partial
+         merges kept re-stamping their caches as fresh — so
+         stalest-first alone queued them BEHIND the football-data
+         leagues' sweeps, the 80s deadline expired before a lane
+         ever reached them, and their fixture sets never updated
+         (every sandbox run listed alm / alw as "deadline reached
+         before this fixture set was fetched"). First claim on
+         the pacer, plus the sweep's missing-rounds-first order,
+         lets their seasons complete before the wider sweeps
+         start. Every other set follows in stalest-first order
+         exactly as before. */
+      const afFirst = active.filter((k) => {
+        const def = (FOOTBALL_LEAGUE_DEFS as Record<string, { afId?: number }>)[k];
+        return def?.afId !== undefined;
+      });
+      const prioritised = [...afFirst, ...active.filter((k) => !afFirst.includes(k))];
       sweepDeadlineAt = deadline;
-      const results = await mapPool(active, 3, async (key) => ({
+      const results = await mapPool(prioritised, 3, async (key) => ({
         key,
         result:
           Date.now() > deadline
-            ? ({ status: "failed", total: 0 } as const)
+            ? ({
+                status: "failed",
+                total: 0,
+                error: "Refresh deadline reached before this fixture set was fetched",
+              } as const)
             : await refreshOneFixtureSet(ctx, key, keys),
       })).finally(() => {
         sweepDeadlineAt = 0;
@@ -4171,16 +4199,19 @@ export const Actions = {
         if (result.status === "updated") {
           updated.push(key);
           counts[key] = result.total;
-        } else failed.push(key);
+        } else {
+          failed.push(key);
+          if (result.error) errors[key] = result.error;
+        }
       }
       if (updated.length > 0) ctx.invalidateQueries();
-      return { updated, failed, counts };
+      return { updated, failed, counts, errors };
     },
   }),
 
   getNews: defineAction({
     description:
-      "Returns the cached external news for every league in the app (AFL, AFLW, BBL, BBLW, the eleven football leagues, NBL and NBA) — each story tagged to exactly one league on ingest, so a filtered feed never leaks another sport — per sport, the latest free-to-read stories from the two allowlist tiers (Tier 1: ESPN, AFL.com.au, ESPNcricinfo, BBC Sport, The Guardian, aleagues.com.au, Sky Sports; Tier 2 independents: Footyology, The Footy Almanac, The Roar, Zero Hanger, Rookie Me Central, AFLRATINGS, Wisden, The Football Faithful, Football365, TEAMtalk, CaughtOffside, Planet Football, EPL Index, Football Whispers, Empire of the Kop, Arseblog, The Peoples Person, Spurs Web, Birmingham Live, Liverpool Echo, Manchester Evening News, plus The Mongrel Punt and The Cricketer while their bot walls drop them automatically), each with the publisher's headline and a snippet capped at 160 characters (cards are text-only — no thumbnails, headline + snippet + source + time + link only) and the link to the original article. Stories are fetched server-side on an hourly schedule and filtered for paywalls and readability, then deduped on normalised title and canonical URL against the last 6 hours (earliest version wins) before saving; any sport whose cache is missing or older than an hour is refreshed inline first. A sport with no cached stories comes back with an empty list rather than failing the call.",
+      "Returns the cached external news for every league in the app (AFL, AFLW, BBL, BBLW, the eleven football leagues) — each story tagged to exactly one league on ingest, so a filtered feed never leaks another sport — per sport, the latest free-to-read stories from the two allowlist tiers (Tier 1: ESPN, AFL.com.au, cricket.com.au, ESPNcricinfo, BBC Sport, The Guardian, aleagues.com.au, Sky Sports; Tier 2 independents: Footyology, The Footy Almanac, The Roar, Zero Hanger, Rookie Me Central, AFLRATINGS, Wisden, The Football Faithful, Football365, TEAMtalk, CaughtOffside, Planet Football, EPL Index, Football Whispers, Empire of the Kop, Arseblog, The Peoples Person, Spurs Web, Birmingham Live, Liverpool Echo, Manchester Evening News, plus The Mongrel Punt while its bot wall drops it automatically), each with the publisher's headline and a snippet capped at 160 characters (cards are text-only — no thumbnails, headline + snippet + source + time + link only) and the link to the original article. Stories are fetched server-side on an hourly schedule and filtered for paywalls and readability, then deduped on normalised title and canonical URL against the last 6 hours (earliest version wins) before saving; any sport whose cache is missing or older than an hour is refreshed inline first. A sport with no cached stories comes back with an empty list rather than failing the call.",
     request: z.object({}),
     response: z.object({ sports: z.array(newsSportShape) }),
     async handler(ctx) {
@@ -4192,7 +4223,7 @@ export const Actions = {
         const items = all.filter((r) => r.sportKey === key);
         const newestFetch = items.reduce((m, r) => Math.max(m, r.fetchedAt.getTime()), 0);
         if (items.length === 0 || newestFetch < staleBefore) {
-          if ((await refreshOneNewsSport(ctx, key)) === "updated") refreshed = true;
+          if ((await refreshOneNewsSport(ctx, key)).status === "updated") refreshed = true;
         }
       }
       if (refreshed) all = await db.select().from(schema.newsItems);
@@ -4219,6 +4250,7 @@ export const Actions = {
             publishedAt: r.publishedAt,
             imageUrl: null,
             categories: "",
+            skipReadabilityCheck: false,
           });
           return k === "alm" || k === "alw" ? k : r.sportKey;
         }
@@ -4270,7 +4302,7 @@ export const Actions = {
 
   getHighlights: defineAction({
     description:
-      "Returns the official highlights links for the Listen tab's Watch row, per league — link-out only (the publisher's headline, source name and link; no hosted or embedded video, no thumbnails). Items are fetched on demand from the allowlisted publishers' own RSS feeds (afl.com.au for AFL/AFLW, the BBC cricket feed for BBL/BBLW — cricket.com.au publishes no RSS — and BBC Sport, Sky Sports and aleagues.com.au for football), kept only when the item is plainly a highlights / video item, and tagged to exactly one league with the same rules as news. Cached in-process for 20 minutes. A league with no current highlights comes back with an empty list — the client shows 'No highlights right now' — rather than failing the call.",
+      "Returns the official highlights links for the Listen tab's Watch row, per league — link-out only (the publisher's headline, source name and link; no hosted or embedded video, no thumbnails). Items are fetched on demand from the allowlisted publishers' own RSS feeds (afl.com.au for AFL/AFLW, the BBC cricket feed for BBL/BBLW (cricket.com.au's RSS carries text news, not highlights items) and BBC Sport, Sky Sports and aleagues.com.au for football), kept only when the item is plainly a highlights / video item, and tagged to exactly one league with the same rules as news. Cached in-process for 20 minutes. A league with no current highlights comes back with an empty list — the client shows 'No highlights right now' — rather than failing the call.",
     request: z.object({}),
     response: z.object({ sports: z.array(highlightSportShape) }),
     async handler() {
@@ -4280,19 +4312,29 @@ export const Actions = {
 
   refreshNews: defineAction({
     description:
-      "Re-fetches the external news for every league from both allowlist tiers (Tier 1: ESPN and AFL.com.au for AFL/AFLW, ESPNcricinfo and BBC Sport cricket for BBL/BBLW, BBC Sport, The Guardian, ESPN and aleagues.com.au for football; Tier 2 independents: The Mongrel Punt, Footyology, The Footy Almanac, The Roar, Zero Hanger, Rookie Me Central and AFLRATINGS for AFL/AFLW, Wisden, The Cricketer and The Roar cricket for BBL/BBLW, The Football Faithful, Football365, TEAMtalk, CaughtOffside, Planet Football, EPL Index, Football Whispers, Empire of the Kop, Arseblog, The Peoples Person, Spurs Web, Birmingham Live, Liverpool Echo and Manchester Evening News for football — football stories are then tagged to a single league by league keywords and club names, and untaggable stories are dropped), runs every candidate through the same allowlist, paywall and readability filters, dedupes on normalised title and canonical URL against the last 6 hours (earliest version wins), and replaces each sport's cached stories. Scheduled hourly (chipkickmedia-news-hourly); also available on demand. A sport whose refresh finds nothing keeps its last cached stories. Returns which sports updated and which failed.",
+      "Re-fetches the external news for every league from both allowlist tiers (Tier 1: ESPN and AFL.com.au for AFL/AFLW, cricket.com.au, ESPNcricinfo and BBC Sport cricket for BBL/BBLW, BBC Sport, The Guardian, ESPN and aleagues.com.au for football; Tier 2 independents: The Mongrel Punt, Footyology, The Footy Almanac, The Roar, Zero Hanger, Rookie Me Central and AFLRATINGS for AFL/AFLW, Wisden for BBL/BBLW, The Football Faithful, Football365, TEAMtalk, CaughtOffside, Planet Football, EPL Index, Football Whispers, Empire of the Kop, Arseblog, The Peoples Person, Spurs Web, Birmingham Live, Liverpool Echo and Manchester Evening News for football — football stories are then tagged to a single league by league keywords and club names, and untaggable stories are dropped), runs every candidate through the same allowlist, paywall and readability filters, dedupes on normalised title and canonical URL against the last 6 hours (earliest version wins), and replaces each sport's cached stories (a story whose URL still sits under another league from an older filing is moved, not duplicated — the save deletes its URL from every league's rows first). Scheduled hourly (chipkickmedia-news-hourly); also available on demand. A sport whose refresh finds nothing keeps its last cached stories. Returns which sports updated and which failed, with the reason for each failure. Serie A has a dedicated feed (Football Italia) and the Primeira Liga one (Notícias ao Minuto) since 2026-12-08 — both leagues previously failed scans for having no dedicated feed at all, and Serie A / Scottish Premiership were additionally failing on the URL-collision fixed by the move semantics above.",
     request: z.object({}),
-    response: z.object({ updated: z.array(z.string()), failed: z.array(z.string()) }),
+    response: z.object({
+      updated: z.array(z.string()),
+      failed: z.array(z.string()),
+      /* Why each failed sport failed (sanitised, secret-free) —
+         mirrors refreshStandings / refreshFixtures. */
+      errors: z.record(z.string(), z.string()),
+    }),
     async handler(ctx) {
       const updated: string[] = [];
       const failed: string[] = [];
+      const errors: Record<string, string> = {};
       for (const key of NEWS_KEYS) {
         const result = await refreshOneNewsSport(ctx, key);
-        if (result === "updated") updated.push(key);
-        else failed.push(key);
+        if (result.status === "updated") updated.push(key);
+        else {
+          failed.push(key);
+          if (result.error) errors[key] = result.error;
+        }
       }
       if (updated.length > 0) ctx.invalidateQueries();
-      return { updated, failed };
+      return { updated, failed, errors };
     },
   }),
 
@@ -4360,11 +4402,18 @@ export const Actions = {
     description:
       "Automatic combined refresh only — no longer scheduled and no longer behind any button (every manual Refresh now button was removed; the UI has no manual refresh trigger). Re-fetches every server-side cache in one pass — every ladder (standings), every fixture set (fixtures) and the external news for every league — and stamps every row it writes with one shared time for that pass. It runs automatically on first load when the caches have never been fetched, so a new site populates itself. The scheduled split is separate: fixtures Tue & Fri 6am (chipkickmedia-fixtures-tue-fri → refreshFixtures), ladder daily 6am (chipkickmedia-standings-daily → refreshStandings), news hourly (chipkickmedia-news-hourly → refreshNews), all Adelaide time, each cache keeping its own last-updated time. Also usable as a post-submit action so a newly published build populates every cache (including the EPL ladder and fixture list) in the production database, not just the sandbox. A fetch that fails keeps that cache's last good rows (and its older timestamp, so a partial failure is visible rather than hidden). Returns which caches updated and which failed, prefixed by cache (standings:afl, fixtures:epl, news:bbl, …).",
     request: z.object({}),
-    response: z.object({ updated: z.array(z.string()), failed: z.array(z.string()) }),
+    response: z.object({
+      updated: z.array(z.string()),
+      failed: z.array(z.string()),
+      /* Why each failed standings / fixtures entry failed
+         (sanitised, secret-free), keyed like `failed`. */
+      errors: z.record(z.string(), z.string()),
+    }),
     privileged: [contracts.getFootballDataKey, contracts.getApiFootballKey],
     async handler(ctx) {
       const updated: string[] = [];
       const failed: string[] = [];
+      const errors: Record<string, string> = {};
       /* One timestamp for a combined pass only: the scheduled
          split refreshes stamp each cache with its own time, so
          Home, Ladder and Fixtures each show when that specific
@@ -4389,14 +4438,21 @@ export const Actions = {
         key,
         result:
           Date.now() > ladderDeadline
-            ? ({ status: "failed", rows: 0 } as const)
+            ? ({
+                status: "failed",
+                rows: 0,
+                error: "Refresh deadline reached before this ladder was fetched",
+              } as const)
             : await refreshOneLadder(ctx, key, keys, cycleAt),
       })).finally(() => {
         sweepDeadlineAt = 0;
       });
       for (const { key, result } of ladderResults) {
         if (result.status === "updated") updated.push(`standings:${key}`);
-        else failed.push(`standings:${key}`);
+        else {
+          failed.push(`standings:${key}`);
+          if (result.error) errors[`standings:${key}`] = result.error;
+        }
       }
       const fixtureDeadline = Date.now() + 80_000;
       const orderedFixtures = (await stalestFirstKeys(ctx, "fixtures", FIXTURE_KEYS)) as FixtureKey[];
@@ -4404,27 +4460,46 @@ export const Actions = {
         const st = offSeasonState.get(key);
         return !st?.offSeason || Date.now() - st.fetchedAtMs >= OFF_SEASON_GRACE_MS;
       });
+      /* Same API-Football-leagues-first order as refreshFixtures
+         (see there): the fallback-only leagues get first claim
+         on the shared TheSportsDB pacer in the combined pass
+         too. */
+      const afFirstFx = activeFixtures.filter((k) => {
+        const def = (FOOTBALL_LEAGUE_DEFS as Record<string, { afId?: number }>)[k];
+        return def?.afId !== undefined;
+      });
+      const prioritisedFixtures = [...afFirstFx, ...activeFixtures.filter((k) => !afFirstFx.includes(k))];
       sweepDeadlineAt = fixtureDeadline;
-      const fixtureResults = await mapPool(activeFixtures, 3, async (key) => ({
+      const fixtureResults = await mapPool(prioritisedFixtures, 3, async (key) => ({
         key,
         result:
           Date.now() > fixtureDeadline
-            ? ({ status: "failed", total: 0 } as const)
+            ? ({
+                status: "failed",
+                total: 0,
+                error: "Refresh deadline reached before this fixture set was fetched",
+              } as const)
             : await refreshOneFixtureSet(ctx, key, keys, cycleAt),
       })).finally(() => {
         sweepDeadlineAt = 0;
       });
       for (const { key, result } of fixtureResults) {
         if (result.status === "updated") updated.push(`fixtures:${key}`);
-        else failed.push(`fixtures:${key}`);
+        else {
+          failed.push(`fixtures:${key}`);
+          if (result.error) errors[`fixtures:${key}`] = result.error;
+        }
       }
       for (const key of NEWS_KEYS) {
         const result = await refreshOneNewsSport(ctx, key, cycleAt);
-        if (result === "updated") updated.push(`news:${key}`);
-        else failed.push(`news:${key}`);
+        if (result.status === "updated") updated.push(`news:${key}`);
+        else {
+          failed.push(`news:${key}`);
+          if (result.error) errors[`news:${key}`] = result.error;
+        }
       }
       if (updated.length > 0) ctx.invalidateQueries();
-      return { updated, failed };
+      return { updated, failed, errors };
     },
   }),
   requestInvoice: defineAction({
@@ -4487,9 +4562,10 @@ export const Actions = {
     },
   }),
 
-  /* The 2026-12-07 scrapLeagueData cleanup action was removed
-     2026-12-08: the NBA it deleted is back, this time via the
-     licensed API-Sports API-Basketball (never the ESPN unofficial
-     site API), so a cleanup that deletes 'nba' cache rows must
-     not exist anymore. */
+  /* NBL and NBA were removed entirely on 2026-12-08 at Rik's
+     call: current-season API-Basketball data needs the paid Pro
+     plan and nothing is being paid for yet. Their cached
+     standings / fixtures / news rows are deleted by the
+     0008_remove_nbl_nba migration; the leagues return only when
+     Rik asks for them back. */
 } satisfies ActionsModule;

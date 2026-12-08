@@ -3,6 +3,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiRequest, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { actionFields } from "@hatch/space-sdk/fields";
+/* Rik's ChipKickMedia badge (the same artwork as the installed
+   app icon in client/public/) — shown on the first-load loading
+   state. The asset is the badge on transparency, so it sits
+   cleanly on the dark card. */
+import logoBadge from "./assets/logo-badge.png";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -122,7 +127,7 @@ function loadStoredView(): string {
 /* league-tagged news only.                                         */
 /* ------------------------------------------------------------------ */
 
-type SportGroupId = "all" | "afl" | "cricket" | "football" | "basketball";
+type SportGroupId = "all" | "afl" | "cricket" | "football";
 type LeagueDef = { key: string; label: string };
 const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label);
 
@@ -143,7 +148,9 @@ const CRICKET_LEAGUES: LeagueDef[] = [
    under E everywhere leagues are listed. (Eredivisie,
    Brasileirao, World Cup, European Championship, Saudi Pro
    League and MLS were cut on 2026-12-08, with Super Rugby
-   Pacific, NHL and MLB — 17 leagues remain in the app.) */
+   Pacific, NHL and MLB; NBL and NBA were cut later the same
+   day (current-season API-Basketball needs a paid plan) —
+   15 leagues remain in the app.) */
 const FOOTBALL_LEAGUES: LeagueDef[] = [
   { key: "pl", label: "English Premier League" },
   { key: "pd", label: "LaLiga" },
@@ -158,14 +165,6 @@ const FOOTBALL_LEAGUES: LeagueDef[] = [
   { key: "scot", label: "Scottish Premiership" },
 ].sort(byLabel);
 
-/* Basketball — two leagues (2026-12-08, via API-Sports
-   API-Basketball, a licensed provider — not the ESPN unofficial
-   API that forced the NBA out in the 2026-12-07 legal audit). */
-const BASKETBALL_LEAGUES: LeagueDef[] = [
-  { key: "nbl", label: "NBL" },
-  { key: "nba", label: "NBA" },
-].sort(byLabel);
-
 const SPORT_GROUPS_DEFS: Array<{
   id: Exclude<SportGroupId, "all">;
   label: string;
@@ -175,7 +174,6 @@ const SPORT_GROUPS_DEFS: Array<{
   { id: "afl", label: "AFL", leagues: AFL_LEAGUES, primaryKey: "afl" },
   { id: "cricket", label: "Cricket", leagues: CRICKET_LEAGUES, primaryKey: "bbl" },
   { id: "football", label: "Football", leagues: FOOTBALL_LEAGUES, primaryKey: "pl" },
-  { id: "basketball", label: "Basketball", leagues: BASKETBALL_LEAGUES, primaryKey: "nbl" },
 ];
 const SPORT_GROUPS = [...SPORT_GROUPS_DEFS].sort(byLabel);
 
@@ -3470,6 +3468,7 @@ export function App() {
                 </div>
               ) : firstLoadLoading ? (
                 <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center" role="status">
+                  <img src={logoBadge} alt="ChipKickMedia" className="mx-auto mb-4 h-24 w-24" />
                   <p className="text-lg font-black tracking-wide uppercase">Loading the latest</p>
                   <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
                     Fetching the newest stories, ladders and fixtures — a first load takes a few seconds.
@@ -4751,16 +4750,12 @@ function TermsView() {
 type Ladder = ApiResponse<typeof api, "getStandings">["ladders"][number];
 
 /* One league's full ladder table (Pos, Team, P, W, L, Pts, then
-   % for AFL / AFLW, NRR for BBL / BBLW, GD for football;
-   basketball hides Pts and ends on Win %). Shared by the
-   Standings detail view and the Teams tab's Standings pill, so
-   both render the identical table. */
+   % for AFL / AFLW, NRR for BBL / BBLW, GD for football). Shared
+   by the Standings detail view and the Teams tab's Standings
+   pill, so both render the identical table. */
 function LadderTable({ ladder }: { ladder: Ladder }) {
   const isBbl = ladder.key === "bbl" || ladder.key === "bblw";
   const isFootball = FOOTBALL_LEAGUES.some((l) => l.key === ladder.key);
-  /* Basketball ladders have no points column — they rank on win
-     percentage, so Pts is hidden and the last column is Win %. */
-  const isBasketball = ladder.key === "nbl" || ladder.key === "nba";
   const showDraws = ladder.rows.some((r) => r.draws > 0);
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
@@ -4775,10 +4770,8 @@ function LadderTable({ ladder }: { ladder: Ladder }) {
             {showDraws && (
               <th scope="col" className="px-1 py-2.5 text-right font-black">{isBbl ? "NR" : "D"}</th>
             )}
-            {!isBasketball && (
-              <th scope="col" className="px-1 py-2.5 text-right font-black">Pts</th>
-            )}
-            <th scope="col" className="px-2.5 py-2.5 text-right font-black">{isBbl ? "NRR" : isFootball ? "GD" : isBasketball ? "Win %" : "%"}</th>
+            <th scope="col" className="px-1 py-2.5 text-right font-black">Pts</th>
+            <th scope="col" className="px-2.5 py-2.5 text-right font-black">{isBbl ? "NRR" : isFootball ? "GD" : "%"}</th>
           </tr>
         </thead>
         <tbody>
@@ -4792,7 +4785,7 @@ function LadderTable({ ladder }: { ladder: Ladder }) {
             if (r.group && r.group !== prevGroup) {
               nodes.push(
                 <tr key={`group-${r.group}`} className="border-b border-[var(--border)] bg-[var(--surface-alt)]">
-                  <td colSpan={(showDraws ? 8 : 7) - (isBasketball ? 1 : 0)} className="px-2.5 py-1.5 text-[11px] font-black tracking-[0.14em] text-[var(--accent)] uppercase">
+                  <td colSpan={showDraws ? 8 : 7} className="px-2.5 py-1.5 text-[11px] font-black tracking-[0.14em] text-[var(--accent)] uppercase">
                     {r.group}
                   </td>
                 </tr>,
@@ -4806,9 +4799,7 @@ function LadderTable({ ladder }: { ladder: Ladder }) {
                 <td className="px-1 py-2 text-right tabular-nums">{r.wins}</td>
                 <td className="px-1 py-2 text-right tabular-nums">{r.losses}</td>
                 {showDraws && <td className="px-1 py-2 text-right tabular-nums">{r.draws}</td>}
-                {!isBasketball && (
-                  <td className="px-1 py-2 text-right font-black tabular-nums">{r.points}</td>
-                )}
+                <td className="px-1 py-2 text-right font-black tabular-nums">{r.points}</td>
                 <td className="px-2.5 py-2 text-right tabular-nums">
                   {isBbl
                     ? r.nrr !== null
@@ -4820,13 +4811,9 @@ function LadderTable({ ladder }: { ladder: Ladder }) {
                           ? `+${r.gd}`
                           : `${r.gd}`
                         : "—"
-                      : isBasketball
-                        ? r.winPct !== null
-                          ? `${(r.winPct * 100).toFixed(1)}%`
-                          : "—"
-                        : r.pct !== null
-                          ? r.pct.toFixed(1)
-                          : "—"}
+                      : r.pct !== null
+                        ? r.pct.toFixed(1)
+                        : "—"}
                 </td>
               </tr>,
             );
@@ -5455,21 +5442,6 @@ const FALLBACK_TEAMS: Record<string, string[]> = {
   scot: [
     "Aberdeen", "Celtic", "Dundee", "Dundee United", "Falkirk", "Heart of Midlothian",
     "Hibernian", "Kilmarnock", "Livingston", "Motherwell", "Rangers", "St Mirren",
-  ],
-  nbl: [
-    "Adelaide 36ers", "Brisbane Bullets", "Cairns Taipans", "Illawarra Hawks",
-    "Melbourne United", "New Zealand Breakers", "Perth Wildcats",
-    "South East Melbourne Phoenix", "Sydney Kings", "Tasmania JackJumpers",
-  ],
-  nba: [
-    "Atlanta Hawks", "Boston Celtics", "Brooklyn Nets", "Charlotte Hornets",
-    "Chicago Bulls", "Cleveland Cavaliers", "Dallas Mavericks", "Denver Nuggets",
-    "Detroit Pistons", "Golden State Warriors", "Houston Rockets", "Indiana Pacers",
-    "Los Angeles Clippers", "Los Angeles Lakers", "Memphis Grizzlies", "Miami Heat",
-    "Milwaukee Bucks", "Minnesota Timberwolves", "New Orleans Pelicans",
-    "New York Knicks", "Oklahoma City Thunder", "Orlando Magic", "Philadelphia 76ers",
-    "Phoenix Suns", "Portland Trail Blazers", "Sacramento Kings", "San Antonio Spurs",
-    "Toronto Raptors", "Utah Jazz", "Washington Wizards",
   ],
 };
 
