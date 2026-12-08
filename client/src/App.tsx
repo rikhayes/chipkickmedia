@@ -63,25 +63,6 @@ function sportTheme(article: Article): SportTheme {
   return { ...DEFAULT_SPORT_THEME, label: article.sport };
 }
 
-/* ------------------------------------------------------------------ */
-/* Sport pills — AFL / AFLW / BBL / EPL, in one non-scrolling    */
-/* under the header, shared by Home and Play. AFL is the default;     */
-/* the last pill picked is remembered on this device (localStorage)   */
-/* so the app reopens on the same sport. Articles store AFL and AFLW  */
-/* under the one "afl" slug, so the pills filter on the article's     */
-/* sport name; BBL stories carry their own "bbl" slug. The EPL has    */
-/* no ChipKickMedia articles of its own — its Home feed is the        */
-/* external EPL news. Home is news only: pills, a slim Ladder row, a  */
-/* slim Fixtures row, then that sport's news, newest first. The fun   */
-/* content (poll, trivia, throwbacks) lives in the Play tab, behind   */
-/* the same pills. A sport with no news on Home shows a "You are      */
-/* caught up" panel with a button through to Play — no other sport's  */
-/* stories are ever injected to fill the gap.                         */
-/* ------------------------------------------------------------------ */
-
-const FEED_PILL_STORAGE_KEY = "chipkickmedia-feed-pill-v1";
-const EVERGREEN_POLL_STORAGE_KEY = "chipkickmedia-evergreen-polls-v1";
-
 /* The active tab (view) + selected league (feed pill), saved on this
    device on every tab change and restored on load / refresh — a
    refresh keeps the reader on the tab they were on (News stays on
@@ -89,10 +70,10 @@ const EVERGREEN_POLL_STORAGE_KEY = "chipkickmedia-evergreen-polls-v1";
    are stored; an open article is not restored. */
 const TAB_STORAGE_KEY = "chipkickmedia-active-tab-v1";
 const KNOWN_VIEWS: ReadonlySet<string> = new Set([
-  "home",
+  "sports",
   "top-news",
+  "schedule",
   "podcasts",
-  "play",
   "archives",
   "standings",
   "fixtures",
@@ -109,145 +90,130 @@ function loadStoredView(): string {
     const parsed: unknown = raw ? JSON.parse(raw) : null;
     if (parsed && typeof parsed === "object") {
       const v = (parsed as { view?: unknown }).view;
+      /* The old Home tab is gone — a stored "home" lands on News,
+         the new landing tab. */
+      if (v === "home") return "top-news";
       if (typeof v === "string" && (KNOWN_VIEWS.has(v) || sportBySlug(v))) return v;
     }
   } catch {
-    /* fall through to Home */
+    /* fall through to News */
   }
-  return "home";
+  return "top-news";
 }
 
-const FEED_PILLS = [
-  { id: "afl", label: "AFL", feedTitle: "AFL" },
-  { id: "aflw", label: "AFLW", feedTitle: "AFLW" },
-  { id: "bbl", label: "BBL", feedTitle: "BBL — Summer Cover" },
-  { id: "epl", label: "EPL", feedTitle: "EPL" },
-] as const;
+/* ------------------------------------------------------------------ */
+/* Sports selection — the filter that drives News and Schedule.     */
+/* The Sports tab is a menu of league toggles, grouped by family    */
+/* (AFL / Cricket / Football): every league is independently on or  */
+/* off (multi-select) — men's and women's leagues are separate      */
+/* toggles and separate news (AFL is not AFLW, BBL is not BBLW,      */
+/* A-League Men is not A-League Women) — and the selection is the   */
+/* ONLY filter News and Schedule read, so a league that is off      */
+/* contributes nothing to either tab and nothing leaks across       */
+/* sports. "All" is its own switch: on (no stored selection) means  */
+/* every league; tapping it off clears the selection so individual  */
+/* leagues can be picked, and News / Schedule then honestly show    */
+/* that nothing is selected until the reader picks. The selection   */
+/* persists on this device until the reader changes it. Groups and leagues are sorted       */
+/* alphabetically by label (computed here, never hand-ordered), so  */
+/* a league added later slots into its alphabetical place           */
+/* automatically. In-house ChipKickMedia articles exist only for    */
+/* the AFL family (and BBL); the other feeds are the external       */
+/* league-tagged news only.                                         */
+/* ------------------------------------------------------------------ */
 
-type FeedPillId = (typeof FEED_PILLS)[number]["id"];
+type SportGroupId = "all" | "afl" | "cricket" | "football" | "rugby" | "basketball" | "icehockey" | "baseball";
+type LeagueDef = { key: string; label: string };
+const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label);
 
-function articleMatchesPill(article: Article, pill: FeedPillId): boolean {
-  if (pill === "afl") return article.sport === "AFL";
-  if (pill === "aflw") return article.sport === "AFLW";
-  if (pill === "epl") return false;
-  return article.sport === "BBL" || article.sportSlug === "bbl";
+const AFL_LEAGUES: LeagueDef[] = [
+  { key: "afl", label: "AFL" },
+  { key: "aflw", label: "AFLW" },
+].sort(byLabel);
+const CRICKET_LEAGUES: LeagueDef[] = [
+  { key: "bbl", label: "BBL" },
+  { key: "bblw", label: "BBLW" },
+].sort(byLabel);
+/* Football leagues — fourteen (2026-12-08 layout patch): twelve
+   from football-data.org (English Premier League, LaLiga, Serie A,
+   Bundesliga, Ligue 1, Eredivisie, Primeira Liga, Brasileirao,
+   Championship, Champions League, World Cup, European
+   Championship) and A-League Men / A-League Women from
+   API-Football. Sorted alphabetically by label below — the
+   Premier League is titled "English Premier League" (2026-12-08)
+   so it files under E everywhere leagues are listed. */
+const FOOTBALL_LEAGUES: LeagueDef[] = [
+  { key: "pl", label: "English Premier League" },
+  { key: "pd", label: "LaLiga" },
+  { key: "sa", label: "Serie A" },
+  { key: "bl1", label: "Bundesliga" },
+  { key: "fl1", label: "Ligue 1" },
+  { key: "ded", label: "Eredivisie" },
+  { key: "ppl", label: "Primeira Liga" },
+  { key: "bsa", label: "Brasileirao" },
+  { key: "elc", label: "Championship" },
+  { key: "cl", label: "Champions League" },
+  { key: "wc", label: "World Cup" },
+  { key: "ec", label: "European Championship" },
+  { key: "alm", label: "A-League Men" },
+  { key: "alw", label: "A-League Women" },
+  /* Added 2026-12-08 via API-Sports (same API-Football bucket as
+     the A-Leagues): Scottish Premiership, Saudi Pro League, MLS.
+     Sorted alphabetically by label below, like every league. */
+  { key: "scot", label: "Scottish Premiership" },
+  { key: "saudi", label: "Saudi Pro League" },
+  { key: "mls", label: "MLS" },
+].sort(byLabel);
+
+/* Rugby — one league (2026-12-08, via API-Sports API-Rugby). */
+const RUGBY_LEAGUES: LeagueDef[] = [{ key: "srp", label: "Super Rugby Pacific" }].sort(byLabel);
+/* Basketball — two leagues (2026-12-08, via API-Sports
+   API-Basketball, a licensed provider — not the ESPN unofficial
+   API that forced the NBA out in the 2026-12-07 legal audit). */
+const BASKETBALL_LEAGUES: LeagueDef[] = [
+  { key: "nbl", label: "NBL" },
+  { key: "nba", label: "NBA" },
+].sort(byLabel);
+
+/* Ice Hockey and Baseball — one league each (added 2026-12-08,
+   via API-Sports API-Hockey / API-Baseball on the same single
+   API-Sports key, each sport on its own daily quota). */
+const ICE_HOCKEY_LEAGUES: LeagueDef[] = [{ key: "nhl", label: "NHL" }].sort(byLabel);
+const BASEBALL_LEAGUES: LeagueDef[] = [{ key: "mlb", label: "MLB" }].sort(byLabel);
+
+const SPORT_GROUPS_DEFS: Array<{
+  id: Exclude<SportGroupId, "all">;
+  label: string;
+  leagues: LeagueDef[];
+  primaryKey: string;
+}> = [
+  { id: "afl", label: "AFL", leagues: AFL_LEAGUES, primaryKey: "afl" },
+  { id: "cricket", label: "Cricket", leagues: CRICKET_LEAGUES, primaryKey: "bbl" },
+  { id: "football", label: "Football", leagues: FOOTBALL_LEAGUES, primaryKey: "pl" },
+  { id: "rugby", label: "Rugby", leagues: RUGBY_LEAGUES, primaryKey: "srp" },
+  { id: "basketball", label: "Basketball", leagues: BASKETBALL_LEAGUES, primaryKey: "nbl" },
+  { id: "icehockey", label: "Ice Hockey", leagues: ICE_HOCKEY_LEAGUES, primaryKey: "nhl" },
+  { id: "baseball", label: "Baseball", leagues: BASEBALL_LEAGUES, primaryKey: "mlb" },
+];
+const SPORT_GROUPS = [...SPORT_GROUPS_DEFS].sort(byLabel);
+
+const ALL_LEAGUE_KEYS: string[] = SPORT_GROUPS.flatMap((g) => g.leagues.map((l) => l.key));
+const LEAGUE_LABELS: Record<string, string> = Object.fromEntries(
+  SPORT_GROUPS.flatMap((g) => g.leagues.map((l) => [l.key, l.label] as const)),
+);
+/* Competitions that are empty out of season by design — their
+   empty states say so instead of looking broken. */
+const OUT_OF_SEASON_KEYS: ReadonlySet<string> = new Set(["wc", "ec"]);
+
+/* The league an in-house ChipKickMedia article belongs to.
+   In-house articles exist only for the AFL family and the BBL;
+   anything else returns null and never renders in the feed. */
+function articleLeagueKey(article: Article): string | null {
+  if (article.sport === "AFL") return "afl";
+  if (article.sport === "AFLW") return "aflw";
+  if (article.sport === "BBL" || article.sportSlug === "bbl") return "bbl";
+  return null;
 }
-
-/* The Play tab's content per sport — one poll, one trivia question
-   and the current throwback, plus an archive of older throwbacks.
-   Every fact comes from stories and ladders already verified in
-   this app. Scores appear only here (behind the Play tab) and in
-   article detail behind the Reveal scores toggle — never on Home. */
-type EvergreenSet = {
-  throwbackTag: string;
-  throwbackTitle: string;
-  throwbackBody: string;
-  /* Older throwbacks, filed under the month they were archived —
-     the Play archive renders them collapsed, grouped by month. */
-  throwbackArchive: Array<{ tag: string; title: string; body: string; month: string }>;
-  pollQuestion: string;
-  pollOptions: string[];
-  triviaQuestion: string;
-  triviaAnswer: string;
-};
-
-const EVERGREEN: Record<FeedPillId, EvergreenSet> = {
-  afl: {
-    throwbackTag: "Throwback",
-    throwbackTitle: "Cochrane goes No.1 — the 2026 draft's big night",
-    throwbackBody:
-      "The 2026 Telstra AFL Draft ran over two nights at Marvel Stadium, 19–20 November. Port Adelaide matched Essendon's bid to make Dougie Cochrane the No.1 pick — the first No.1 selection in Power history — and Sydney pinched Brisbane Academy prospect Caylen Murray at pick 9 when the Lions couldn't match.",
-    throwbackArchive: [
-      {
-        tag: "Throwback",
-        title: "Walker follows his father — pick 3, 2026 draft",
-        month: "November 2026",
-        body: "Carlton landed Cody Walker at pick 3 in the 2026 draft, matching Richmond's bid for the father-son prospect. Walker is the son of Andrew Walker, who played 202 games for the Blues.",
-      },
-      {
-        tag: "Throwback",
-        title: "Essendon's big draft night — Drever at pick 2",
-        month: "November 2026",
-        body: "Essendon took Ethan Drever at pick 2 in the 2026 AFL Draft and added Archie Elliott at pick 17 — two first-round selections on a night when 65 players found AFL homes.",
-      },
-    ],
-    pollQuestion: "Who takes out the 2027 AFL premiership?",
-    pollOptions: ["Fremantle", "Sydney", "Brisbane Lions", "Hawthorn"],
-    triviaQuestion: "Who was taken with pick No.1 in the 2026 AFL Draft?",
-    triviaAnswer: "Dougie Cochrane — Port Adelaide matched Essendon's bid to land the Central District utility at No.1.",
-  },
-  aflw: {
-    throwbackTag: "Throwback",
-    throwbackTitle: "Three-peat in the rain — the 2026 AFLW Grand Final",
-    throwbackBody:
-      "Friday 27 November 2026, Ikon Park: North Melbourne held off Melbourne 6.8 (44) to 2.6 (18) to become the first team in AFLW history to win three premierships in a row. Jas Garner was best on ground, and Blaithin Bogue goaled twice in the final 70 seconds to blow a six-point nail-biter out to 26.",
-    throwbackArchive: [
-      {
-        tag: "Throwback",
-        title: "Essendon's trade haul — King in, Cain out",
-        month: "December 2026",
-        body: "Essendon were the 2026 trade period's busiest club: Emma King arrived from North Melbourne, former skipper Steph Cain went the other way, and Lilly Baker, Brooke Barwick, Piper Window and Jas Sowden also landed at the Hangar.",
-      },
-      {
-        tag: "Throwback",
-        title: "Zippy Fish goes west",
-        month: "December 2026",
-        body: "Sydney's Zippy Fish — the No.5 pick in the 2024 draft and the 2025 Rising Star — joined Fremantle on a five-year deal through a four-club trade, tying her to the Dockers until the end of 2031.",
-      },
-    ],
-    pollQuestion: "Who wins the 2027 AFLW premiership?",
-    pollOptions: ["North Melbourne", "Melbourne", "Brisbane Lions", "Adelaide Crows"],
-    triviaQuestion: "Which club completed the first three-peat in AFLW history in 2026?",
-    triviaAnswer: "North Melbourne — premiers in 2024, 2025 and 2026, sealed with a 26-point win over Melbourne in the Grand Final.",
-  },
-  bbl: {
-    throwbackTag: "Season preview",
-    throwbackTitle: "BBL|16 is set — eight teams, all level",
-    throwbackBody:
-      "The Big Bash League's 16th season is about to get underway, and the ladder starts dead level: all eight clubs on zero points and a net run rate of 0.000 until the first ball is bowled. Perth Scorchers finished on top last season — the race to knock them off starts now.",
-    throwbackArchive: [
-      {
-        tag: "Throwback",
-        title: "Scorchers set the standard",
-        month: "December 2026",
-        body: "Perth Scorchers finished on top of the ladder in BBL|15 — the team everyone has to chase when BBL|16 gets underway.",
-      },
-      {
-        tag: "Throwback",
-        title: "44 games to a champion",
-        month: "December 2026",
-        body: "BBL|16 runs from 12 December 2026 to 26 January 2027: 40 home-and-away matches, then The Qualifier, The Knockout, The Challenger and The Final.",
-      },
-    ],
-    pollQuestion: "Who lifts the BBL|16 trophy?",
-    pollOptions: ["Perth Scorchers", "Sydney Sixers", "Hobart Hurricanes", "Melbourne Stars"],
-    triviaQuestion: "How many teams play in the Big Bash League?",
-    triviaAnswer: "Eight — the Strikers, Heat, Hurricanes, Renegades, Stars, Scorchers, Sixers and Thunder.",
-  },
-  epl: {
-    throwbackTag: "Throwback",
-    throwbackTitle: "United 3-1 Coventry — a first win for Pochettino",
-    throwbackBody:
-      "From the ChipKickMedia weekend wrap: Manchester United beat Coventry City 3-1 — Matheus Cunha scored twice and Bruno Fernandes added the third — in a match held up for 95 minutes, giving Mauricio Pochettino his first win in charge. On the same weekend Chelsea beat Liverpool 3-0 and Aston Villa came from 3-0 down to draw 3-3 with Crystal Palace.",
-    throwbackArchive: [
-      {
-        tag: "Throwback",
-        title: "Chelsea 3-0 Liverpool",
-        month: "December 2026",
-        body: "From the ChipKickMedia weekend wrap: Chelsea beat Liverpool 3-0, with goals from Moises Caicedo, Emanuel Emegha and Estevao.",
-      },
-      {
-        tag: "Throwback",
-        title: "Villa's great escape — 3-3 with Palace",
-        month: "December 2026",
-        body: "From the ChipKickMedia weekend wrap: Aston Villa came from 3-0 down to draw 3-3 with Crystal Palace, levelled by a 95th-minute goal in one of the weekend's wildest finishes.",
-      },
-    ],
-    pollQuestion: "Who wins the 2026/27 Premier League?",
-    pollOptions: ["Arsenal", "Manchester City", "Liverpool", "Chelsea"],
-    triviaQuestion: "How many teams play in the Premier League?",
-    triviaAnswer: "Twenty — and every one of them is on the EPL ladder in Standings.",
-  },};
 
 /* "Last updated …" for a ladder: minutes, then hours, then days. */
 function updatedAgoLabel(iso: string | null): string {
@@ -320,8 +286,7 @@ function newsAgoLabel(iso: string): string {
    carries a scoreline or a winner hint (stuns, upset, thrashes,
    holds on / off, celebrates…) never renders on Home: the story is
    simply left out of the Home list rather than shown with its
-   result given away. Scores live only behind a tap — in Play
-   throwbacks and in article detail behind Reveal scores. */
+   result given away. Scores live only behind a tap — in article detail behind Reveal scores. */
 const SPOILER_HINT_PATTERN =
   /\b(stun|stuns|stunned|stunning|upset|upsets|thrash|thrashes|thrashed|thrashing|holds on|holds off|held on|held off|celebrate|celebrates|celebrated|celebrating)\b/i;
 const SCORELINE_PATTERN = /\b\d{1,3}\s*[-–—]\s*\d{1,3}\b|\b\d+\.\d+\s*\(\d+\)|\b\d+\s*\(\d+\)/;
@@ -425,10 +390,11 @@ const PODCAST_GROUPS = [
   { id: "fantasy", label: "Fantasy, draft & trades" },
 ] as const;
 
+/* Alphabetical by label, like every other sport list in the app. */
 const PODCAST_SPORT_TABS = [
   { id: "afl", label: "AFL" },
   { id: "bbl", label: "BBL" },
-  { id: "epl", label: "EPL" },
+  { id: "football", label: "Football" },
 ] as const;
 
 type PodcastSportId = (typeof PODCAST_SPORT_TABS)[number]["id"];
@@ -753,7 +719,7 @@ const PODCAST_SHOWS: PodcastShow[] = [
   {
     id: "epl-weekly",
     group: "general",
-    sport: "epl",
+    sport: "football",
     name: "EPL Weekly",
     category: "Premier League · Independent fan show",
     creator: "JC Productions",
@@ -764,7 +730,7 @@ const PODCAST_SHOWS: PodcastShow[] = [
   {
     id: "epl-index",
     group: "general",
-    sport: "epl",
+    sport: "football",
     name: "The EPL Index Podcast",
     category: "Premier League · Independent",
     creator: "EPLIndex.com",
@@ -775,7 +741,7 @@ const PODCAST_SHOWS: PodcastShow[] = [
   {
     id: "average-aussies",
     group: "general",
-    sport: "epl",
+    sport: "football",
     name: "Average Aussies - Premier League Podcast",
     category: "Premier League · Independent Australian",
     creator: "Average Aussies",
@@ -786,7 +752,7 @@ const PODCAST_SHOWS: PodcastShow[] = [
   {
     id: "football-social-daily",
     group: "general",
-    sport: "epl",
+    sport: "football",
     name: "Football Social Daily",
     category: "Premier League · Independent",
     creator: "FSD Partners",
@@ -797,7 +763,7 @@ const PODCAST_SHOWS: PodcastShow[] = [
   {
     id: "back-post",
     group: "general",
-    sport: "epl",
+    sport: "football",
     name: "Back Post - Premier League Football Podcast",
     category: "Premier League · Independent",
     creator: "Lucky Studios",
@@ -808,7 +774,7 @@ const PODCAST_SHOWS: PodcastShow[] = [
   {
     id: "anfield-wrap",
     group: "club",
-    sport: "epl",
+    sport: "football",
     name: "The Anfield Wrap",
     category: "Liverpool FC · Fan-made",
     creator: "The Anfield Wrap",
@@ -872,7 +838,7 @@ function toHttpsStreamUrl(url: string): string {
    lands at the bottom of the new sport if they were at the bottom
    of the old one). This helper scrolls with an instant behaviour
    and pins both scroll roots, and callers pair it with a
-   post-render scroll (see the feedSport effect in App) so the top
+   post-render scroll (see the feed-selection effect in App) so the top
    is where the reader ends up no matter what the layout does. */
 function scrollWindowToTop() {
   try {
@@ -923,12 +889,35 @@ type BeforeInstallPromptEvent = Event & {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 };
 
+/* Loading watchdog — a pending query must never hold a screen
+   forever. A stalled request (a hung function invocation, a dead
+   connection on flaky mobile data) never resolves and never
+   rejects, so React Query's isPending — and every "Loading…"
+   state keyed off it — would otherwise spin indefinitely with no
+   error and no way out. This hook flips true once `pending` has
+   stayed true for `ms`; every loading state in the app pairs its
+   isPending with this timeout and falls back to whatever data it
+   already has, or to its error state with a Try again. It resets
+   the moment the query settles, so a retry gets a fresh window. */
+function usePendingTimeout(pending: boolean, ms: number): boolean {
+  const [timedOut, setTimedOut] = useState(false);
+  useEffect(() => {
+    if (!pending) {
+      setTimedOut(false);
+      return;
+    }
+    const t = window.setTimeout(() => setTimedOut(true), ms);
+    return () => window.clearTimeout(t);
+  }, [pending, ms]);
+  return timedOut;
+}
+
 export function App() {
   /* The app reopens on the tab the reader was last on (saved
      on-device on every tab change — see TAB_STORAGE_KEY), so a
-     refresh or a relaunch keeps them on News / Fixtures / Podcasts
-     rather than resetting to Home. First ever visit opens on Home
-     (the team picker). */
+     refresh or a relaunch keeps them on Sports / News / Schedule /
+     Podcasts rather than resetting. First ever visit opens on
+     News, the landing tab. */
   const [view, setView] = useState<string>(loadStoredView);
   const [openSlug, setOpenSlug] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -991,26 +980,102 @@ export function App() {
      the post-unlock effect below performs the scroll itself. */
   const skipScrollRestoreRef = useRef(false);
   const pendingNavTopRef = useRef(false);
-  /* Set by a sport pill pick so the feedSport effect below scrolls
-     to the top AFTER React has rendered the new sport — the
-     post-render half of the sport-switch scroll override. */
-  const pendingSportTopRef = useRef(false);
   /* True while the podcast search is focused (keyboard open). The
      floating footer pill and mini player slide out of the way so
      they never sit over the podcast cards while the reader types. */
   const [searchActive, setSearchActive] = useState(false);
-  /* Home feed sport pill — AFL by default; the last pill picked is
-     remembered on this device so the feed reopens on that sport,
-     on whichever tab was open last (see TAB_STORAGE_KEY). */
-  const [feedSport, setFeedSport] = useState<FeedPillId>(() => {
+  /* Sports selection — the league toggles from the Sports tab.
+     null means All (every league): the first-visit default. A
+     stored list holds only the leagues that are ON — and an
+     empty stored list is All switched OFF (see the three-state
+     note below), not a missing choice. The selection is
+     remembered on this device and restored on load / refresh,
+     and it drives the News feed, the Schedule tab and the Standings tab —
+     nothing outside it appears in either. */
+  const SPORTS_SELECTION_KEY = "chipkickmedia-sports-selection-v1";
+  /* The selection has THREE states, kept distinct: null = All
+     sports (every league on — also the no-stored-choice default);
+     a non-empty array = exactly those leagues; and [] = All
+     deliberately switched OFF, with no league picked yet. The
+     empty array is a real stored state, not "missing": collapsing
+     it back into All was the bug that left the All Sports toggle
+     stuck on — tapping it off (or clearing the last league) just
+     re-selected everything. */
+  const loadSportsSelection = (): string[] | null => {
     try {
-      const raw = window.localStorage.getItem(FEED_PILL_STORAGE_KEY);
-      if (raw === "afl" || raw === "aflw" || raw === "bbl" || raw === "epl") return raw;
+      const raw = window.localStorage.getItem(SPORTS_SELECTION_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (k): k is string => typeof k === "string" && ALL_LEAGUE_KEYS.includes(k),
+          );
+        }
+      }
     } catch {
-      /* fall through to the AFL default */
+      /* fall through to All */
     }
-    return "afl";
-  });
+    return null;
+  };
+  const [selectedLeagues, setSelectedLeagues] = useState<string[] | null>(loadSportsSelection);
+  const persistSportsSelection = (next: string[] | null) => {
+    try {
+      if (next === null) window.localStorage.removeItem(SPORTS_SELECTION_KEY);
+      else window.localStorage.setItem(SPORTS_SELECTION_KEY, JSON.stringify(next));
+    } catch {
+      /* private mode etc. — the selection just won't persist */
+    }
+  };
+  const activeLeagueKeys = selectedLeagues ?? ALL_LEAGUE_KEYS;
+  const toggleLeague = (key: string) => {
+    setSelectedLeagues((prev) => {
+      const base = prev ?? ALL_LEAGUE_KEYS;
+      const next = base.includes(key) ? base.filter((k) => k !== key) : [...base, key];
+      /* Every league is independent — AFL and AFLW are different
+         leagues, so toggling one never touches the other (nor
+         BBL/BBLW, A-League Men/Women, or any other pair). An
+         empty result stays empty ([] = All switched off): it
+         must NOT snap back to All, or the toggles feel stuck. */
+      persistSportsSelection(next);
+      return next;
+    });
+  };
+  /* The All Sports switch itself: ON selects every league (the
+     null state); OFF clears the selection to [] so the reader can
+     pick individual leagues. It is a real toggle — tapping it
+     while on must turn it off. */
+  const toggleAllLeagues = () => {
+    setSelectedLeagues((prev) => {
+      const next = prev === null ? [] : null;
+      persistSportsSelection(next);
+      return next;
+    });
+  };
+  /* My Teams Only (News) — one toggle, persisted on-device. When
+     ON, the News feed is driven by the Schedule team picks alone
+     (the same saved picks My Teams reads — no second picker, and
+     no Sports league selection needed); when OFF, the feed follows
+     the Sports selection above. The picks themselves live in the
+     Schedule view's store, so App re-reads them every time the
+     News tab comes into view — picks saved in Schedule are picked
+     up the moment the reader switches back to News. */
+  const [myTeamsOnly, setMyTeamsOnly] = useState<boolean>(loadMyTeamsOnly);
+  const toggleMyTeamsOnly = () => {
+    setMyTeamsOnly((prev) => {
+      const next = !prev;
+      persistMyTeamsOnly(next);
+      return next;
+    });
+  };
+  const [newsTeamPicks, setNewsTeamPicks] = useState<TeamPicks>(loadTeamPicks);
+  useEffect(() => {
+    if (view === "top-news") setNewsTeamPicks(loadTeamPicks());
+  }, [view]);
+  const pickedTeamMatchers = useMemo(
+    () => buildPickedTeamMatchers(newsTeamPicks),
+    [newsTeamPicks],
+  );
+  const hasTeamPicks = pickedTeamMatchers.length > 0;
   /* Expanded story tiles on Home, lifted to the App so they survive
      a trip into a detail view and back (Back restores them exactly),
      and so a sport switch can collapse them all (nav override). */
@@ -1023,67 +1088,17 @@ export function App() {
       return next;
     });
   };
-  /* Pill unread dots — the last time each sport was visited, on this
-     device. A pill carries a gold dot while its sport has a story
-     newer than that visit; visiting the sport clears it. */
-  const PILL_VISITS_KEY = "chipkickmedia-pill-visits-v1";
-  const [pillVisits, setPillVisits] = useState<Record<string, number>>(() => {
-    try {
-      const raw = window.localStorage.getItem(PILL_VISITS_KEY);
-      const parsed: unknown = raw ? JSON.parse(raw) : null;
-      if (parsed && typeof parsed === "object") return parsed as Record<string, number>;
-    } catch {
-      /* fall through to no visits recorded */
-    }
-    return {};
-  });
-  const markPillVisited = (pill: FeedPillId) => {
-    const now = Date.now();
-    setPillVisits((prev) => {
-      const next = { ...prev, [pill]: now };
-      try {
-        window.localStorage.setItem(PILL_VISITS_KEY, JSON.stringify(next));
-      } catch {
-        /* private mode etc. — the dot just won't persist */
-      }
-      return next;
-    });
-  };
-  const pickFeedSport = (pill: FeedPillId) => {
-    /* Nav override: switching sport always goes to the top of the
-       new sport and collapses any expanded tiles — the previous
-       sport's scroll position is never kept, restored or carried
-       over. The scroll happens twice by design: immediately here,
-       and again from the feedSport effect once React has rendered
-       the new sport's feed, because a scroll issued only before
-       the render can be carried back by the layout settling. A
-       pending Back-restore is also cancelled so it can never put
-       the old position back after a sport switch. */
-    pendingRestoreScrollRef.current = null;
-    if (pill !== feedSport) {
-      setExpandedIds(new Set());
-    }
-    pendingSportTopRef.current = true;
-    scrollWindowToTop();
-    setFeedSport(pill);
-    markPillVisited(pill);
-    try {
-      window.localStorage.setItem(FEED_PILL_STORAGE_KEY, pill);
-    } catch {
-      /* private mode etc. — the pill just won't persist */
-    }
-  };
-  /* Save the active tab + selected league on every change, so a
-     page load / browser refresh restores exactly this tab and
-     re-reads that tab's data — the reader never lands back on
-     Home by accident. */
+  /* Save the active tab on every change, so a page load / browser
+     refresh restores exactly this tab — the reader never lands
+     back on the wrong tab by accident. The Sports selection has
+     its own key (persistSportsSelection above). */
   useEffect(() => {
     try {
-      window.localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify({ view, feedSport }));
+      window.localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify({ view }));
     } catch {
       /* private mode etc. — the tab just won't persist */
     }
-  }, [view, feedSport]);
+  }, [view]);
   /* Gentle crossfade for tab / pill switches: the current view
      fades out briefly (~120ms) before the switch commits, then the
      new view fades in via .view-fade — a true fade-out + fade-in,
@@ -1114,9 +1129,6 @@ export function App() {
       if (run) run();
     }, 120);
   };
-  /* Which ladder the Standings view opens on — set by the feed's
-     standings shortcut cards; null shows the ladder list. */
-  const [ladderFocus, setLadderFocus] = useState<string | null>(null);
   /* Which sport the Fixtures view opens on — set by the feed's
      Up Next cards; null shows the fixtures list. */
   const [fixtureFocus, setFixtureFocus] = useState<string | null>(null);
@@ -1358,6 +1370,18 @@ export function App() {
 
   const newsSports = newsQuery.data?.sports ?? [];
 
+  /* Loading watchdogs (see usePendingTimeout): each of these
+     flips true when its query has been pending for 10 seconds —
+     long past any healthy read of the app's own caches — so the
+     matching view drops its loading state and shows its cached
+     data or its error / Try again state instead of spinning
+     forever on a stalled request. */
+  const articlesStuck = usePendingTimeout(allQuery.isPending, 10000);
+  const archivesStuck = usePendingTimeout(archiveQuery.isPending, 10000);
+  const standingsStuck = usePendingTimeout(standingsQuery.isPending, 10000);
+  const fixturesStuck = usePendingTimeout(fixturesQuery.isPending, 10000);
+  const newsStuck = usePendingTimeout(newsQuery.isPending, 10000);
+
   /* The one live-radio station (ABC Sport), resolved server-side through
      the Radio Browser API and cached there for a day. Falls back to
      the build-time-verified station if the call fails, so the radio
@@ -1370,19 +1394,20 @@ export function App() {
 
   const radioStations = radioQuery.data?.stations ?? RADIO_FALLBACK_STATIONS;
 
-  /* Manual refresh — the "Refresh now" button on Home (team
-     picker), Fixtures and Standings. It runs the combined cache
-     refresh (refreshAllCaches: every ladder, fixture set and news
-     sport) and then re-reads the caches, so a site whose caches
-     are still empty before the first scheduled scan can be filled
-     on demand instead of sitting on "Not fetched yet". A failure
-     is surfaced as an error line in those views — never a silent
-     stuck state. On the Netlify export the same action is served
-     by netlify/functions/data.js, which runs the three refresh
+  /* Automatic refresh ONLY — there is no manual refresh button
+     anywhere in the app (every "Refresh now" button and its code
+     path was removed; the app relies on the scan rule: news
+     hourly, ladders daily 6am Adelaide, fixtures Tue & Fri 6am
+     Adelaide). This mutation is the first-load self-population:
+     when a cache has never been fetched (a brand-new site with
+     empty Blobs), the app runs the combined refresh itself and
+     re-reads the caches — see the first-load effect below. On the
+     Netlify export the same action is served by
+     netlify/functions/data.js, which runs the three refresh
      functions and their Blobs writes. */
   const queryClient = useQueryClient();
   const [refreshError, setRefreshError] = useState<string | null>(null);
-  const refreshMutation = useMutation({
+  const autoRefreshMutation = useMutation({
     mutationFn: async () => await api.refreshAllCaches({}),
     onSuccess: (res) => {
       if (res.updated.length === 0 && res.failed.length > 0) {
@@ -1402,15 +1427,14 @@ export function App() {
       );
     },
   });
-  const refreshData = () => {
+  const runAutoRefresh = () => {
     setRefreshError(null);
-    refreshMutation.mutate();
+    autoRefreshMutation.mutate();
   };
 
   /* First-load self-population — a brand-new site (empty Blobs,
      no cache written yet) must not sit on an empty feed until the
-     first scheduled scan or until someone finds the Refresh now
-     button. Once the three cache reads have settled, if any cache
+     first scheduled scan. Once the three cache reads have settled, if any cache
      has NEVER been fetched (every entry still carries a null
      updatedAt), the app runs the same combined refresh itself,
      exactly once per page load, and the invalidations in the
@@ -1434,34 +1458,44 @@ export function App() {
   const allCachesNeverFetched =
     standingsNeverFetched && fixturesNeverFetched && newsNeverFetched;
   const [autoRefreshState, setAutoRefreshState] = useState<"idle" | "running" | "done">("idle");
-  const autoRefreshSawPendingRef = useRef(false);
   useEffect(() => {
     if (!cachesSettled || !anyCacheNeverFetched || autoRefreshState !== "idle") return;
-    autoRefreshSawPendingRef.current = false;
     setAutoRefreshState("running");
-    refreshData();
+    runAutoRefresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cachesSettled, anyCacheNeverFetched, autoRefreshState]);
+  /* "Running" ends when the mutation itself settles — success OR
+     error. (The previous version only finished after an effect
+     had first *observed* the mutation pending and the cache reads
+     settled; a fast-settling mutation, or a cache read that never
+     settles, could leave the state on "running" forever and the
+     feed on its loading card indefinitely.) */
   useEffect(() => {
     if (autoRefreshState !== "running") return;
-    if (refreshMutation.isPending) {
-      autoRefreshSawPendingRef.current = true;
-      return;
-    }
-    if (autoRefreshSawPendingRef.current && cachesSettled) {
+    if (autoRefreshMutation.isSuccess || autoRefreshMutation.isError) {
       setAutoRefreshState("done");
     }
-  }, [autoRefreshState, refreshMutation.isPending, cachesSettled]);
+  }, [autoRefreshState, autoRefreshMutation.isSuccess, autoRefreshMutation.isError]);
+  /* Hard watchdog: even a mutation whose promise never settles
+     (a stalled connection, a hung function) cannot keep the feed
+     on "Loading the latest" forever — after 45 seconds the state
+     machine gives up and the first-load error state with its
+     Try again takes over. If the refresh does land later, the
+     invalidations still re-read the caches and the feed fills in. */
+  useEffect(() => {
+    if (autoRefreshState !== "running") return;
+    const t = window.setTimeout(() => setAutoRefreshState("done"), 45000);
+    return () => window.clearTimeout(t);
+  }, [autoRefreshState]);
   /* The first-load states only apply while there is genuinely
      nothing to show anywhere — once any cache has data, the normal
      per-view states take over. */
   const firstLoadLoading = allCachesNeverFetched && autoRefreshState !== "done";
   const firstLoadFailed =
-    allCachesNeverFetched && autoRefreshState === "done" && !refreshMutation.isPending;
+    allCachesNeverFetched && autoRefreshState === "done";
   const retryFirstLoad = () => {
-    autoRefreshSawPendingRef.current = false;
     setAutoRefreshState("running");
-    refreshData();
+    runAutoRefresh();
   };
 
   /* Player state that survives closing the app: the mute setting and,
@@ -2055,55 +2089,111 @@ export function App() {
     return articles.filter((a) => a.sportSlug === view);
   }, [articles, view]);
 
-  /* The Home feed, filtered by the selected sport pill — that
-     sport's ChipKickMedia stories plus its external news, and
-     nothing else. The external items pass the spoiler filter:
-     a headline carrying a scoreline or a winner hint never shows
-     on Home. */
+  /* The News feed. Normally it is filtered by the Sports
+     selection — isolation: only the ticked leagues' stories and
+     news appear; a league that is off contributes nothing. All
+     (no stored selection) is every league.
+     With My Teams Only ON, the Sports selection is ignored
+     entirely (feedKeys becomes every league, so even a reader
+     with NO leagues selected still gets a feed) and the picks do
+     the filtering instead: a story shows only when it names one
+     of the reader's picked teams, matched on headline + snippet
+     (see storyMatchesPickedTeams). With no picks saved, the feed
+     is empty and News shows the pick-your-teams prompt.
+     Either way the external items pass the spoiler filter: a
+     headline carrying a scoreline or a winner hint never shows
+     on the feed. */
+  const feedKeys = myTeamsOnly ? ALL_LEAGUE_KEYS : activeLeagueKeys;
+  /* A single-league selection names the feed's empty state. */
+  const feedTitle =
+    selectedLeagues === null
+      ? "All Sports"
+      : selectedLeagues.length === 1
+        ? (LEAGUE_LABELS[selectedLeagues[0] ?? ""] ?? "News")
+        : "Your Sports";
   const feedArticles = useMemo(
-    () => articles.filter((a) => articleMatchesPill(a, feedSport)),
-    [articles, feedSport],
+    () =>
+      myTeamsOnly
+        ? hasTeamPicks
+          ? articles.filter((a) => {
+              const k = articleLeagueKey(a);
+              return (
+                k !== null &&
+                storyMatchesPickedTeams(a.headline, a.standfirst, k, pickedTeamMatchers)
+              );
+            })
+          : []
+        : articles.filter((a) => {
+            const k = articleLeagueKey(a);
+            return k !== null && feedKeys.includes(k);
+          }),
+    [articles, feedKeys, myTeamsOnly, hasTeamPicks, pickedTeamMatchers],
   );
-  const feedPill = FEED_PILLS.find((p) => p.id === feedSport) ?? FEED_PILLS[0];
-  const feedLadder = ladders.find((l) => l.key === feedSport);
-  const feedFixtures = fixtureSets.find((s) => s.key === feedSport);
-  const feedNewsRaw = newsSports.find((s) => s.key === feedSport);
-  const feedNewsItems = useMemo(
-    () => (feedNewsRaw?.items ?? []).filter((item) => isSpoilerFreeHeadline(item.headline)),
-    [feedNewsRaw],
-  );
-  const feedNews = feedNewsRaw ? { ...feedNewsRaw, items: feedNewsItems } : undefined;
-
-  /* Sports with stories newer than the reader's last visit to that
-     pill — drives the gold unread dot on the sport pills. The sport
-     currently on screen never carries a dot. */
-  const unreadPills = useMemo(() => {
-    const latestByPill = new Map<FeedPillId, number>();
-    for (const sport of newsSports) {
-      for (const item of sport.items) {
-        const t = new Date(item.publishedAt).getTime();
-        if (Number.isNaN(t)) continue;
-        const key = sport.key as FeedPillId;
-        if (t > (latestByPill.get(key) ?? 0)) latestByPill.set(key, t);
-      }
+  const feedNewsItems = useMemo(() => {
+    if (myTeamsOnly) {
+      if (!hasTeamPicks) return [];
+      /* Deduped by URL: a story naming two picked teams (or
+         filed where two scopes meet) still shows exactly once. */
+      const seen = new Set<string>();
+      return newsSports
+        .flatMap((s) => s.items.map((item) => ({ key: s.key, item })))
+        .filter(({ key, item }) =>
+          storyMatchesPickedTeams(item.headline, item.excerpt, key, pickedTeamMatchers),
+        )
+        .filter(({ item }) => isSpoilerFreeHeadline(item.headline))
+        .filter(({ item }) => {
+          if (seen.has(item.url)) return false;
+          seen.add(item.url);
+          return true;
+        })
+        .map(({ item }) => item)
+        .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
+        .slice(0, 40);
     }
-    for (const a of articles) {
-      const t = new Date(a.publishedAt).getTime();
-      if (Number.isNaN(t)) continue;
-      for (const pill of FEED_PILLS) {
-        if (articleMatchesPill(a, pill.id) && t > (latestByPill.get(pill.id) ?? 0)) {
-          latestByPill.set(pill.id, t);
+    return newsSports
+      .filter((s) => feedKeys.includes(s.key))
+      .flatMap((s) => s.items)
+      .filter((item) => isSpoilerFreeHeadline(item.headline))
+      .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime())
+      .slice(0, 40);
+  }, [newsSports, feedKeys, myTeamsOnly, hasTeamPicks, pickedTeamMatchers]);
+  const feedUpdatedAt = useMemo(() => {
+    let latest: string | null = null;
+    for (const s of newsSports) {
+      if (!feedKeys.includes(s.key) || !s.updatedAt) continue;
+      if (!latest || s.updatedAt > latest) latest = s.updatedAt;
+    }
+    return latest;
+  }, [newsSports, feedKeys]);
+  const feedNews = { updatedAt: feedUpdatedAt, items: feedNewsItems };
+
+  /* The Listen tab's Live card: the next fixture across the reader's
+     selected sports, from the fixtures cache — "BBL — Strikers v
+     Heat, Fri 12 Dec, 7:15 pm". The league label is kept separate
+     so the card can render it in gold, like every other fixture
+     line. It is a fixture line only; the card says plainly it is
+     not a confirmed ABC broadcast. */
+  const nextFixtureLine = useMemo(() => {
+    const nowMs = Date.now();
+    let best: { key: string; game: FixtureGame } | null = null;
+    for (const set of fixtureSets) {
+      if (!activeLeagueKeys.includes(set.key)) continue;
+      for (const g of set.upcoming) {
+        if (g.played) continue;
+        const t = new Date(g.startUtc).getTime();
+        if (Number.isNaN(t) || t < nowMs) continue;
+        if (!best || t < new Date(best.game.startUtc).getTime()) {
+          best = { key: set.key, game: g };
         }
       }
     }
-    const unread = new Set<FeedPillId>();
-    for (const pill of FEED_PILLS) {
-      if (pill.id === feedSport) continue;
-      const latest = latestByPill.get(pill.id) ?? 0;
-      if (latest > (pillVisits[pill.id] ?? 0)) unread.add(pill.id);
-    }
-    return unread;
-  }, [newsSports, articles, pillVisits, feedSport]);
+    if (!best) return null;
+    const label = LEAGUE_LABELS[best.key] ?? best.key.toUpperCase();
+    return {
+      leagueLabel: label,
+      rest: `${best.game.homeTeam} v ${best.game.awayTeam}, ${homeGameWhenLabel(best.game.startUtc)}`,
+    };
+  }, [fixtureSets, activeLeagueKeys]);
 
   const openArticle = openSlug
     ? articles.find((a) => a.slug === openSlug) ?? archivedArticles.find((a) => a.slug === openSlug) ?? null
@@ -2113,14 +2203,13 @@ export function App() {
      archives, an article) first snapshots exactly where the reader
      was: view, open article, ladder / fixture focus and scroll
      position. Back pops the snapshot and restores all of it — same
-     sport (feedSport never changes on these trips), same scroll,
+     sport (the feed selection never changes on these trips), same scroll,
      same expanded tiles (expandedIds lives in App state and is only
      cleared by a sport switch). Browser back / swipe back arrives
      as popstate and takes the same path. */
   type NavSnapshot = {
     view: string;
     openSlug: string | null;
-    ladderFocus: string | null;
     fixtureFocus: string | null;
     scrollY: number;
   };
@@ -2130,7 +2219,6 @@ export function App() {
     backStackRef.current.push({
       view,
       openSlug,
-      ladderFocus,
       fixtureFocus,
       scrollY: window.scrollY,
     });
@@ -2146,12 +2234,11 @@ export function App() {
     pendingRestoreScrollRef.current = snap.scrollY;
     setView(snap.view);
     setOpenSlug(snap.openSlug);
-    setLadderFocus(snap.ladderFocus);
     setFixtureFocus(snap.fixtureFocus);
     return true;
   };
   const handleBack = () => {
-    if (!restoreSnapshot()) goHome();
+    if (!restoreSnapshot()) goNews();
   };
 
   /* Scroll to the top for a navigation. When the drawer is open,
@@ -2174,9 +2261,16 @@ export function App() {
     scrollTopSoon();
   };
 
-  const goHome = () => goSport("home");
+  const goSports = () => goSport("sports");
 
   const goNews = () => goSport("top-news");
+
+  const goSchedule = () => goSport("schedule");
+
+  /* Standings is its own footer tab (Sports | News | Schedule |
+     Standings) — no longer a menu entry or a pill inside another
+     tab. */
+  const goStandingsTab = () => goSport("standings");
 
   const goArchives = () => {
     if (view !== "archives") saveSnapshot();
@@ -2186,26 +2280,10 @@ export function App() {
     scrollTopSoon();
   };
 
-  const goStandings = (ladderKey?: string) => {
-    if (view !== "standings" || openSlug) saveSnapshot();
-    setLadderFocus(ladderKey ?? null);
-    setView("standings");
-    setOpenSlug(null);
-    setMenuOpen(false);
-    scrollTopSoon();
-  };
-
   const goFixtures = (fixtureKey?: string) => {
     if (view !== "fixtures" || openSlug) saveSnapshot();
     setFixtureFocus(fixtureKey ?? null);
     setView("fixtures");
-    setOpenSlug(null);
-    setMenuOpen(false);
-    scrollTopSoon();
-  };
-
-  const goPlay = () => {
-    setView("play");
     setOpenSlug(null);
     setMenuOpen(false);
     scrollTopSoon();
@@ -2370,7 +2448,7 @@ export function App() {
     pendingRestoreScrollRef.current = null;
     const raf = window.requestAnimationFrame(() => window.scrollTo(0, y));
     return () => window.cancelAnimationFrame(raf);
-  }, [view, openSlug, ladderFocus, fixtureFocus]);
+  }, [view, openSlug, fixtureFocus]);
 
   /* The browser's own scroll restoration is off for this app: the
      only scroll restoration allowed is the Back stack above (same
@@ -2386,26 +2464,6 @@ export function App() {
       window.history.scrollRestoration = prev;
     };
   }, []);
-
-  /* Sport switch = top, always — the post-render half of the
-     override. pickFeedSport scrolls immediately on the tap; this
-     effect runs after React has rendered the new sport's feed and
-     scrolls again (immediately, next frame, and once more shortly
-     after, in case late layout growth — thumbnails, cached news —
-     moved things), so the reader always lands at scroll position
-     0 on the new sport, never where the previous sport left off.
-     Runs on Home and Play alike: both key off feedSport. */
-  useEffect(() => {
-    if (!pendingSportTopRef.current) return;
-    pendingSportTopRef.current = false;
-    scrollWindowToTop();
-    const raf = window.requestAnimationFrame(() => scrollWindowToTop());
-    const timer = window.setTimeout(scrollWindowToTop, 80);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
-    };
-  }, [feedSport]);
 
   /* Browser back / swipe back — a detail view pushed a history
      entry when it opened (see saveSnapshot); popping it restores
@@ -2427,13 +2485,13 @@ export function App() {
     // restoreSnapshot only touches refs and stable setters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const isPlay = view === "play";
   const isSupport = view === "support";
   const isAbout = view === "about";
   const isDisclosures = view === "disclosures";
   const isPrivacy = view === "privacy";
   const isTerms = view === "terms";
-  const isHome = view === "home";
+  const isSports = view === "sports";
+  const isSchedule = view === "schedule";
   const isNews = view === "top-news" || view === "afl";
   /* The ONE shared mini player (podcast + radio) shows whichever
      medium was started most recently and is still loaded — the
@@ -2455,8 +2513,8 @@ export function App() {
     !isArchives &&
     !isStandings &&
     !isFixtures &&
-    !isPlay &&
-    !isHome &&
+    !isSports &&
+    !isSchedule &&
     !isSupport &&
     !isAbout &&
     !isDisclosures &&
@@ -2473,9 +2531,7 @@ export function App() {
         ? "Fixtures"
         : isPodcasts
       ? "Podcasts"
-      : isPlay
-        ? "Play"
-        : isSupport
+      : isSupport
           ? "Support the App"
           : isAbout
             ? "About the App"
@@ -2485,11 +2541,13 @@ export function App() {
                 ? "Privacy Policy"
                 : isTerms
                   ? "Terms"
-                  : isHome
-                    ? "Home"
-                    : view === "top-news"
-                      ? "Top News"
-                      : viewSport?.name ?? "Sport";
+                  : isSports
+                    ? "Sports"
+                    : isSchedule
+                      ? "Schedule"
+                      : view === "top-news"
+                        ? "Top News"
+                        : viewSport?.name ?? "Sport";
   /* Gentle crossfade key — whenever the tab (view), the open story,
      or the sport pill changes, the main content remounts under this
      key and fades in softly (see .view-fade in theme.css, ~260ms),
@@ -2497,7 +2555,7 @@ export function App() {
      a bit smoother than instant, never a long wait. Expanded
      tiles, scroll restores and other in-view state live outside
      this key, so they don't retrigger the fade. */
-  const viewFadeKey = `${view}::${openSlug ?? ""}::${feedSport}`;
+  const viewFadeKey = `${view}::${openSlug ?? ""}::${selectedLeagues ? selectedLeagues.join(",") : "all"}`;
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]" style={{ fontFamily: "var(--font-sans)" }}>
@@ -2515,20 +2573,20 @@ export function App() {
             </button>
             <button
               type="button"
-              aria-label="ChipKickMedia — Home"
+              aria-label="ChipKickMedia — News"
               onClick={() => {
-                /* Header tap = scroll to top, same as a sport
-                   switch. From another view it goes Home first,
-                   through the gentle crossfade. */
-                if (isHome && !openArticle) scrollWindowToTop();
-                else withFade(goHome);
+                /* Header tap = scroll to top. From another view it
+                   goes to News (the landing tab) first, through
+                   the gentle crossfade. */
+                if (isNews && !openArticle) scrollWindowToTop();
+                else withFade(goNews);
               }}
               className="min-w-0 flex-1 px-2 text-center"
             >
-              {(isHome || isNews) && !openArticle ? (
-                /* The full badge wordmark lives in the header on Home
-                   only; everywhere else the header carries just the
-                   small ball mark. */
+              {isNews && !openArticle ? (
+                /* The full badge wordmark lives in the header on
+                   News only; everywhere else the header carries
+                   just the small ball mark. */
                 <span className="block truncate text-[21px] leading-tight font-black tracking-tight text-[var(--accent)]">
                   ChipKickMedia
                 </span>
@@ -2540,26 +2598,30 @@ export function App() {
                 </span>
               )}
             </button>
+            {/* Listen lives in the header now (Rik, 2026-12-08):
+                the headphones button opens the full Listen view —
+                ABC Sport Live card, Podcasts, Watch highlights —
+                exactly as the old footer tab did. It sits beside
+                the Add to Home Screen button. */}
             <button
               type="button"
               aria-label={
-                radioStation
-                  ? radioPlaying
-                    ? `Live radio — ${radioStation.name} is playing. Open the radio`
-                    : `Live radio — ${radioStation.name} paused. Open the radio`
-                  : "Open live radio"
+                hasNewEpisodes
+                  ? "Listen — live radio, podcasts and highlights, new podcast episodes available"
+                  : "Listen — live radio, podcasts and highlights"
               }
-              onClick={() => setRadioSheetOpen(true)}
-              className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)] text-[var(--accent)]"
+              aria-current={isPodcasts ? "page" : undefined}
+              onClick={() => {
+                if (!isPodcasts) withFade(() => goPodcasts());
+              }}
+              className={`relative mr-1.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-alt)] ${
+                isPodcasts ? "text-[var(--accent)]" : "text-[var(--dim)]"
+              }`}
             >
-              <RadioIcon />
-              {radioPlaying ? (
-                <span className="absolute -top-1 -right-1 flex h-4 items-center justify-center rounded-full bg-[var(--surface)] px-0.5">
-                  <RadioEqBars />
-                </span>
-              ) : radioStation ? (
-                <span aria-hidden className="absolute top-0.5 right-0.5 h-2 w-2 rounded-full bg-red-500" />
-              ) : null}
+              <ListenIcon />
+              {hasNewEpisodes && (
+                <span aria-hidden className="absolute top-1 right-1 h-2 w-2 rounded-full bg-[var(--accent)]" />
+              )}
             </button>
             {standalone ? (
               <span aria-hidden className="w-10 shrink-0" />
@@ -3030,31 +3092,13 @@ export function App() {
                 </span>
               </button>
 
-              {/* Standings — the AFL, AFLW, BBL and EPL ladders,
-                  cached server-side and refreshed hourly. */}
+              {/* Full Schedule — every league's complete fixtures
+                  live ONLY here in the menu; the Schedule tab is
+                  just the team picker and My Teams. This entry
+                  opens the full fixtures list for all leagues. */}
               <button
                 type="button"
-                aria-label="Go to Standings — the AFL, AFLW, BBL and EPL ladders"
-                onClick={() => goStandings()}
-                className={`mt-1 flex w-full items-center justify-between rounded-lg px-3 py-3 text-left font-bold ${
-                  view === "standings" ? "bg-[var(--surface-alt)]" : ""
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4 text-[var(--accent)]">
-                    <path d="M4 20V10M9.5 20V4M15 20v-8M20.5 20V7" strokeLinecap="round" />
-                  </svg>
-                  Standings
-                </span>
-                <span className="text-xs font-semibold text-[var(--dim)]">AFL · AFLW · BBL · EPL</span>
-              </button>
-
-              {/* Fixtures — the AFL, AFLW, BBL and EPL games
-                  (upcoming first, then results), cached server-side
-                  and refreshed hourly, same as the ladders. */}
-              <button
-                type="button"
-                aria-label="Go to Fixtures — AFL, AFLW, BBL and EPL games and results"
+                aria-label="Go to Full Schedule — fixtures for every league"
                 onClick={() => goFixtures()}
                 className={`mt-1 flex w-full items-center justify-between rounded-lg px-3 py-3 text-left font-bold ${
                   view === "fixtures" ? "bg-[var(--surface-alt)]" : ""
@@ -3062,12 +3106,12 @@ export function App() {
               >
                 <span className="flex items-center gap-2">
                   <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-4 w-4 text-[var(--accent)]">
-                    <rect x="4" y="5.5" width="16" height="15" rx="2" />
-                    <path d="M4 10h16M8.5 3.5v4M15.5 3.5v4" strokeLinecap="round" />
+                    <path d="M5 5.5h14M5 10h14M5 14.5h9" strokeLinecap="round" />
+                    <path d="M4 3.8v16.4M20 3.8v16.4" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
-                  Fixtures
+                  Full Schedule
                 </span>
-                <span className="text-xs font-semibold text-[var(--dim)]">AFL · AFLW · BBL · EPL</span>
+                <span className="text-xs font-semibold text-[var(--dim)]">All fixtures</span>
               </button>
 
               {/* Support — voluntary PayID support. Opens the
@@ -3097,7 +3141,8 @@ export function App() {
 
               {/* Settings — the menu's quiet end: Support the App
                   (never pushed anywhere else), About the App and
-                  Disclosures. Podcasts live in the footer nav now,
+                  Disclosures. Podcasts live behind the header's
+                  Listen button now,
                   not in this menu. */}
               <div className="mt-4 border-t border-[var(--border)] pt-3">
                 <p className="px-3 text-[10px] font-black tracking-[0.18em] text-[var(--dim)] uppercase">Settings</p>
@@ -3188,9 +3233,9 @@ export function App() {
         className={`mx-auto max-w-3xl px-4 ${playerMedium ? "pb-64" : "pb-40"}`}
       >
         <div key={viewFadeKey} className={isFadingOut ? "view-fade-out" : "view-fade"}>
-        {allQuery.isPending ? (
+        {allQuery.isPending && !articlesStuck ? (
           <p className="py-16 text-center text-[var(--dim)]">Loading AFL news…</p>
-        ) : allQuery.isError ? (
+        ) : (allQuery.isError || articlesStuck) && !allQuery.data ? (
           <div className="py-16 text-center">
             <p className="font-semibold">The feed didn't load.</p>
             <button
@@ -3215,63 +3260,69 @@ export function App() {
             }
             stickyTop={headerHeight}
           />
-        ) : isHome ? (
-          <HomeView
+        ) : isSports ? (
+          <SportsView
+            selected={selectedLeagues}
+            onToggle={toggleLeague}
+            onToggleAll={toggleAllLeagues}
+            stickyTop={headerHeight}
+          />
+        ) : isSchedule ? (
+          <ScheduleView
             ladders={ladders}
             fixtureSets={fixtureSets}
-            onRefresh={refreshData}
-            refreshing={refreshMutation.isPending}
-            refreshError={refreshError}
+            fetchingLatest={autoRefreshState === "running"}
+            stickyTop={headerHeight}
           />
         ) : isPodcasts ? (
-          <PodcastsView
+          <ListenView
+            station={radioStations[0] ?? null}
+            radioPlaying={radioPlaying}
+            radioError={!!radioError && radioError.stationId === (radioStations[0]?.id ?? "")}
+            onPlayRadio={(station) => {
+              if (radioStation?.id === station.id) toggleRadio();
+              else playRadioStation(station);
+            }}
+            nextFixture={nextFixtureLine}
             player={player}
             highlightNew={highlightNew}
             focusShowId={podcastFocus}
             onSearchFocusChange={setSearchActive}
             stickyTop={headerHeight}
+            selectedKeys={activeLeagueKeys}
           />
         ) : isArchives ? (
           <ArchivesView
             articles={archivedArticles}
-            loading={archiveQuery.isPending}
+            loading={archiveQuery.isPending && !archivesStuck}
+            error={archiveQuery.isError || archivesStuck}
+            onRetry={() => archiveQuery.refetch()}
             onOpen={openStory}
             onBack={handleBack}
-            backLabel={`Back to ${feedPill.label} News`}
+            backLabel={`Back to ${feedTitle} News`}
             stickyTop={headerHeight}
           />
         ) : isStandings ? (
           <StandingsView
             ladders={ladders}
-            loading={standingsQuery.isPending}
-            error={standingsQuery.isError}
+            loading={standingsQuery.isPending && !standingsStuck}
+            error={standingsQuery.isError || standingsStuck}
             onRetry={() => standingsQuery.refetch()}
-            onRefresh={refreshData}
-            refreshing={refreshMutation.isPending}
-            refreshError={refreshError}
-            focusKey={ladderFocus}
-            onFocus={setLadderFocus}
-            onBack={handleBack}
-            backLabel={`Back to ${feedPill.label} News`}
-            stickyTop={headerHeight}
+            selectedKeys={activeLeagueKeys}
+            onGoSports={() => withFade(goSports)}
           />
         ) : isFixtures ? (
           <FixturesView
             sets={fixtureSets}
-            loading={fixturesQuery.isPending}
-            error={fixturesQuery.isError}
+            loading={fixturesQuery.isPending && !fixturesStuck}
+            error={fixturesQuery.isError || fixturesStuck}
             onRetry={() => fixturesQuery.refetch()}
-            onRefresh={refreshData}
-            refreshing={refreshMutation.isPending}
-            refreshError={refreshError}
             focusKey={fixtureFocus}
             onFocus={setFixtureFocus}
             onBack={handleBack}
-            backLabel={`Back to ${feedPill.label} News`}
+            backLabel="Back"
             stickyTop={headerHeight}
           />
-        ) : isPlay ? (
-          <PlayView key={feedSport} pill={feedSport} onPickPill={(pill) => { if (pill === feedSport) pickFeedSport(pill); else withFade(() => pickFeedSport(pill)); }} stickyTop={headerHeight} unread={unreadPills} />
         ) : isSupport ? (
           <SupportView onSupport={() => setSupportSheetOpen(true)} />
         ) : isAbout ? (
@@ -3284,78 +3335,90 @@ export function App() {
           <TermsView />
         ) : view === "top-news" ? (
           <>
-            {/* Sport pills — one row, no scrolling: AFL / AFLW / BBL /
-                EPL. Sticky directly under the header pill. Dark pills
-                with grey text; the active pill gets gold text and a
-                thin gold border. */}
-            <SportPills active={feedSport} onPick={(pill) => { if (pill === feedSport) pickFeedSport(pill); else withFade(() => pickFeedSport(pill)); }} stickyTop={headerHeight} unread={unreadPills} />
-
-            <div className="pt-1 pb-1">
-              <h1 className="text-2xl font-black tracking-wide uppercase">{feedPill.feedTitle}</h1>
+            {/* News is news only: no team picker, no sport pills,
+                no ladder or fixtures rows, and NO filter chips —
+                the leagues are selected on the Sports tab and the
+                feed simply follows that selection (Rik, 2026-12-08:
+                the selected-league pills in News were messy
+                duplicate filter UI). Up here there is a slim link
+                across to the Schedule tab and ONE toggle: My Teams
+                Only, which swaps the feed to just the reader's
+                picked teams (the Schedule picks) and ignores the
+                Sports selection while it is on. */}
+            <div className="flex items-center pt-3 pb-1">
+              <h1 className="text-2xl font-black tracking-wide uppercase">News</h1>
+              <button
+                type="button"
+                aria-label="See the Schedule — fixtures and ladders for your sports"
+                onClick={() => withFade(goSchedule)}
+                className="ml-auto px-1 py-1.5 text-[13px] font-bold text-[var(--accent)]"
+              >
+                See Schedule →
+              </button>
             </div>
 
-            {/* Slim Ladder row — one tappable line opening the full
-                ladder for this sport, with a preview of who's on
-                top. No large standings card. */}
-            <button
-              type="button"
-              aria-label={`Open the ladder — ${feedLadder?.label ?? `${feedPill.label} ladder`}`}
-              onClick={() => goStandings(feedSport)}
-              className="mt-1 flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-left"
-            >
-              <span className="min-w-0 truncate text-sm">
-                <span className="font-black tracking-[0.14em] text-[var(--accent)] uppercase">Ladder</span>
-                <span className="font-bold"> — {feedLadder?.label ?? `${feedPill.label} ladder`}</span>
-                {feedLadder?.rows[0] && (
-                  <span className="text-[var(--dim)]">
-                    {" "}
-                    · 1. {feedLadder.rows[0].team}{" "}
-                    {`${feedLadder.rows[0].points} pts`}
-                  </span>
-                )}
-                <span className="text-[var(--dim)]">
-                  {" "}
-                  · {standingsQuery.isPending ? "Loading…" : updatedAgoLabel(feedLadder?.updatedAt ?? null)}
+            {/* My Teams Only — the one News toggle. It reads the
+                Schedule team picks directly (no separate picker
+                here); its state persists on-device. */}
+            <div className="flex items-center pb-1">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={myTeamsOnly}
+                aria-label="My Teams Only — show only news about the teams you picked in Schedule"
+                onClick={toggleMyTeamsOnly}
+                className="flex items-center gap-2.5 py-1.5"
+              >
+                <span
+                  aria-hidden
+                  className={`relative h-6 w-11 shrink-0 rounded-full border transition-colors ${
+                    myTeamsOnly
+                      ? "border-[var(--accent)] bg-[var(--accent)]"
+                      : "border-[var(--border)] bg-[var(--surface-alt)]"
+                  }`}
+                >
+                  <span
+                    className={`absolute top-1/2 -translate-y-1/2 rounded-full ${
+                      myTeamsOnly ? "right-1 bg-[var(--accent-ink)]" : "left-1 bg-[var(--dim)]"
+                    }`}
+                    style={{ height: 18, width: 18 }}
+                  />
                 </span>
-              </span>
-              <span aria-hidden className="shrink-0 text-[var(--accent)]">
-                →
-              </span>
-            </button>
+                <span className="text-sm font-bold">My Teams Only</span>
+              </button>
+              {myTeamsOnly && hasTeamPicks && (
+                <span className="ml-2 text-xs font-semibold text-[var(--dim)]">
+                  {pickedTeamMatchers.length}{" "}
+                  {pickedTeamMatchers.length === 1 ? "team" : "teams"} picked in Schedule
+                </span>
+              )}
+            </div>
 
-            {/* Slim Fixtures row — one tappable line opening the full
-                fixtures for this sport. No scores on Home: the row
-                names the next game only. */}
-            <button
-              type="button"
-              aria-label={`Open Fixtures — ${feedPill.label} upcoming games and results`}
-              onClick={() => goFixtures(feedSport)}
-              className="mt-2 flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-left"
-            >
-              <span className="min-w-0 truncate text-sm">
-                <span className="font-black tracking-[0.14em] text-[var(--accent)] uppercase">Fixtures</span>
-                {fixturesQuery.isPending ? (
-                  <span className="text-[var(--dim)]"> · Loading…</span>
-                ) : feedFixtures && feedFixtures.upcoming.length > 0 && feedFixtures.upcoming[0] ? (
-                  <span className="text-[var(--dim)]">
-                    {" "}
-                    · Next: {feedFixtures.upcoming[0].homeTeam} v {feedFixtures.upcoming[0].awayTeam} ·{" "}
-                    {fixtureWhenLabel(feedFixtures.upcoming[0].startUtc)}
-                  </span>
-                ) : (
-                  <span className="text-[var(--dim)]"> · Games and results</span>
-                )}
-              </span>
-              <span aria-hidden className="shrink-0 text-[var(--accent)]">
-                →
-              </span>
-            </button>
+            {/* My Teams Only with nothing picked yet: a clear
+                prompt, never a blank feed and never all news. The
+                picks are local, so this shows immediately — it
+                does not wait on the news read. */}
+            {myTeamsOnly && !hasTeamPicks && (
+              <div className="mt-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
+                <p className="text-lg font-black tracking-wide uppercase">My Teams Only</p>
+                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                  Pick your teams in Schedule to see news for your teams.
+                </p>
+                <button
+                  type="button"
+                  aria-label="Go to Schedule to pick your teams"
+                  onClick={() => withFade(goSchedule)}
+                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--accent-ink)]"
+                >
+                  Pick teams in Schedule
+                </button>
+              </div>
+            )}
 
-            {/* News only from here — this sport's ChipKickMedia
-                stories, then its external Latest news, newest first.
-                No standings or Up Next cards, no poll / trivia /
-                throwback cards (they live in Play), and no other
-                sport's stories are ever injected. */}
+            {/* News only from here — the selected leagues'
+                ChipKickMedia stories, then their external Latest
+                news, newest first. No standings or fixtures, and
+                no unselected league's stories are ever injected. */}
             {feedArticles.length > 0 && feedArticles[0] ? (
               <>
                 <LeadCard
@@ -3368,7 +3431,7 @@ export function App() {
                   }}
                 />
                 {feedArticles.length > 1 && (
-                  <section aria-label={`${feedPill.label} stories`} className="mt-3 flex flex-col gap-3">
+                  <section aria-label="Top stories" className="mt-3 flex flex-col gap-3">
                     {feedArticles.slice(1).map((a) => (
                       <StoryRow
                         key={a.id}
@@ -3384,16 +3447,19 @@ export function App() {
             ) : null}
 
             {feedNews && feedNews.items.length > 0 && (
-              <section aria-label={`Latest ${feedPill.label} news from around the web`} className="mt-5">
+              <section aria-label="Latest news from around the web" className="mt-5">
                 <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--text)] uppercase">
-                  Latest {feedPill.label} news
+                  Latest news
                 </h2>
                 {feedNews.updatedAt && (
                   <p className="mt-1 text-[11px] text-[var(--dim)]">{updatedAgoLabel(feedNews.updatedAt)}</p>
                 )}
                 <div className="mt-2 flex flex-col gap-3">
                   {feedNews.items.map((item) => (
-                    <NewsCard key={item.id} item={item} />
+                    /* The story URL is the render key: item ids are
+                       only unique within a league's list, and this
+                       feed can merge several leagues. */
+                    <NewsCard key={item.url} item={item} />
                   ))}
                 </div>
                 <SponsoredCard />
@@ -3403,13 +3469,28 @@ export function App() {
             {/* Nothing for this sport right now. Three states:
                 while the first-load refresh is still running (the
                 caches have never been fetched at all) this is a
-                loading state, never "caught up"; if that refresh
-                finished and the caches are still completely empty
-                it is an error state with a Retry; only once the
-                caches hold data is the reader genuinely caught up,
-                with a way through to Play. */}
-            {feedArticles.length === 0 && !newsQuery.isPending && (!feedNews || feedNews.items.length === 0) && (
-              firstLoadLoading ? (
+                loading state; if that refresh finished and the
+                caches are still completely empty it is an error
+                state with a Retry; once the caches hold data it
+                is a simple "No fresh stories right now" message
+                — nothing else, no button. */}
+            {feedArticles.length === 0 && (!newsQuery.isPending || newsStuck) && (!feedNews || feedNews.items.length === 0) && !(myTeamsOnly && !hasTeamPicks) && (
+              (newsQuery.isError || newsStuck) && !newsQuery.data && !firstLoadLoading && !firstLoadFailed ? (
+                <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
+                  <p className="text-lg font-black tracking-wide uppercase">The latest didn't load</p>
+                  <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                    The news read didn't come back. Check your connection and try again.
+                  </p>
+                  <button
+                    type="button"
+                    aria-label="Retry loading the news"
+                    onClick={() => newsQuery.refetch()}
+                    className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--accent-ink)]"
+                  >
+                    Try again
+                  </button>
+                </div>
+              ) : firstLoadLoading ? (
                 <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center" role="status">
                   <p className="text-lg font-black tracking-wide uppercase">Loading the latest</p>
                   <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
@@ -3426,10 +3507,9 @@ export function App() {
                     type="button"
                     aria-label="Retry loading the latest news, ladders and fixtures"
                     onClick={retryFirstLoad}
-                    disabled={refreshMutation.isPending}
-                    className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--accent-ink)] disabled:opacity-60"
+                    className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--accent-ink)]"
                   >
-                    {refreshMutation.isPending ? "Refreshing…" : "Try again"}
+                    {autoRefreshMutation.isPending ? "Refreshing…" : "Try again"}
                   </button>
                   {refreshError && (
                     <p role="alert" className="mx-auto mt-3 max-w-sm text-[13px] font-semibold text-red-300">
@@ -3438,20 +3518,15 @@ export function App() {
                   )}
                 </div>
               ) : (
-              <div className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
-                <p className="text-lg font-black tracking-wide uppercase">You are caught up</p>
-                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
-                  No fresh {feedPill.label} stories right now. The poll, trivia and throwbacks are waiting in Play.
-                </p>
-                <button
-                  type="button"
-                  aria-label="Go to Play — polls, trivia and throwbacks"
-                  onClick={() => withFade(goPlay)}
-                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-bold text-[var(--accent-ink)]"
-                >
-                  Go to Play
-                </button>
-              </div>
+              <p className="mt-4 px-5 py-10 text-center text-base font-semibold text-[var(--dim)]">
+                {myTeamsOnly
+                  ? "No fresh stories for your teams right now."
+                  : selectedLeagues !== null && selectedLeagues.length === 0
+                    ? "No leagues selected — pick your leagues in Sports to see their news."
+                    : selectedLeagues !== null && selectedLeagues.length === 1
+                      ? `No fresh ${feedTitle} stories right now.`
+                      : "No fresh stories right now."}
+              </p>
               )
             )}
           </>
@@ -3520,7 +3595,7 @@ export function App() {
                   <div className="flex items-start gap-2">
                     <button
                       type="button"
-                      aria-label="Open Podcasts"
+                      aria-label="Open Listen"
                       onClick={() => goPodcasts()}
                       className="min-w-0 flex-1 text-left"
                     >
@@ -3678,9 +3753,11 @@ export function App() {
           </div>
         </div>
       )}
-      {/* Footer nav — News ~ Home ~ Podcasts on a dark bar. The
-          active tab is gold with no coloured background behind it;
-          inactive tabs are grey. Podcasts keeps its new-episode dot. */}
+      {/* Footer nav — Sports | News | Schedule | Standings on a
+          dark pill bar. All four buttons are EVEN: equal width,
+          same size, no larger centre button. The active tab is
+          gold; inactive tabs are muted. Listen is not here any
+          more — it lives in the header (headphones button). */}
       <nav
         aria-label="Main navigation"
         aria-hidden={searchActive || undefined}
@@ -3689,7 +3766,22 @@ export function App() {
         }`}
       >
         <div className="mx-auto max-w-3xl px-3 pb-3">
-          <div className="grid grid-cols-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1.5">
+          <div className="grid grid-cols-4 rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-1.5">
+            <button
+              type="button"
+              aria-label="Sports — choose your leagues"
+              aria-current={isSports && !openArticle ? "page" : undefined}
+              onClick={() => {
+                if (isSports && !openArticle) scrollWindowToTop();
+                else withFade(goSports);
+              }}
+              className={`flex flex-col items-center gap-0.5 rounded-full px-2 py-1.5 text-[11px] font-bold ${
+                isSports && !openArticle ? "text-[var(--accent)]" : "text-[var(--dim)]"
+              }`}
+            >
+              <SportsIcon />
+              Sports
+            </button>
             <button
               type="button"
               aria-label="News — the news feed"
@@ -3710,43 +3802,33 @@ export function App() {
             </button>
             <button
               type="button"
-              aria-label="Home — your teams' next games"
-              aria-current={isHome && !openArticle ? "page" : undefined}
+              aria-label="Schedule — your teams and their next games"
+              aria-current={isSchedule && !openArticle ? "page" : undefined}
               onClick={() => {
-                /* Tapping Home while already on Home scrolls to
-                   the top; from anywhere else it goes Home
-                   (through the gentle crossfade). Home is the
-                   centre, larger button. */
-                if (isHome && !openArticle) scrollWindowToTop();
-                else withFade(goHome);
+                if (isSchedule && !openArticle) scrollWindowToTop();
+                else withFade(goSchedule);
               }}
-              className={`flex flex-col items-center gap-0.5 rounded-full px-2 py-2 text-[12px] font-black ${
-                isHome && !openArticle ? "text-[var(--accent)]" : "text-[var(--dim)]"
+              className={`flex flex-col items-center gap-0.5 rounded-full px-2 py-1.5 text-[11px] font-bold ${
+                isSchedule && !openArticle ? "text-[var(--accent)]" : "text-[var(--dim)]"
               }`}
             >
-              <span aria-hidden className="scale-125">
-                <HomeIcon />
-              </span>
-              Home
+              <ScheduleIcon />
+              Schedule
             </button>
             <button
               type="button"
-              aria-label={
-                hasNewEpisodes
-                  ? "Podcasts — free AFL podcasts, new episodes available"
-                  : "Podcasts — free AFL podcasts"
-              }
-              aria-current={isPodcasts ? "page" : undefined}
-              onClick={() => { if (!isPodcasts) withFade(() => goPodcasts()); }}
-              className={`relative flex flex-col items-center gap-0.5 rounded-full px-2 py-1.5 text-[11px] font-bold ${
-                isPodcasts ? "text-[var(--accent)]" : "text-[var(--dim)]"
+              aria-label="Standings — ladders for your leagues"
+              aria-current={isStandings && !openArticle ? "page" : undefined}
+              onClick={() => {
+                if (isStandings && !openArticle) scrollWindowToTop();
+                else withFade(goStandingsTab);
+              }}
+              className={`flex flex-col items-center gap-0.5 rounded-full px-2 py-1.5 text-[11px] font-bold ${
+                isStandings && !openArticle ? "text-[var(--accent)]" : "text-[var(--dim)]"
               }`}
             >
-              <PodcastIcon />
-              Podcasts
-              {hasNewEpisodes && (
-                <span aria-hidden className="absolute top-1.5 right-[calc(50%-20px)] h-2 w-2 rounded-full bg-[var(--accent)]" />
-              )}
+              <StandingsIcon />
+              Standings
             </button>
           </div>
         </div>
@@ -4147,10 +4229,21 @@ function VolumeOffIcon() {
   );
 }
 
-function HomeIcon() {
+function SportsIcon() {
   return (
     <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-5 w-5">
-      <path d="M3.5 11 12 3.5 20.5 11M5.5 9.5V20h13V9.5" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M7 4h10v5a5 5 0 0 1-10 0z" strokeLinejoin="round" />
+      <path d="M7 5.5H4a3 3 0 0 0 3 4M17 5.5h3a3 3 0 0 1-3 4M12 14v3M8.5 20.5h7M12 17l-1.8 3.5h3.6z" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function ScheduleIcon() {
+  return (
+    <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-5 w-5">
+      <rect x="3.5" y="5" width="17" height="15.5" rx="2" />
+      <path d="M3.5 9.8h17M8 3v4M16 3v4" strokeLinecap="round" />
+      <path d="M7.5 13.5h3M13.5 13.5h3M7.5 17h3" strokeLinecap="round" />
     </svg>
   );
 }
@@ -4165,20 +4258,20 @@ function NewsIcon() {
   );
 }
 
-function PodcastIcon() {
+function StandingsIcon() {
   return (
     <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-5 w-5">
-      <path d="M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3Z" />
-      <path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" strokeLinecap="round" />
+      <path d="M4 20.5h16" strokeLinecap="round" />
+      <path d="M6.5 20.5v-6M12 20.5V5M17.5 20.5v-9" strokeLinecap="round" />
     </svg>
   );
 }
-
-function RadioIcon() {
+function ListenIcon() {
   return (
     <svg aria-hidden viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-5 w-5">
-      <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
-      <path d="M7.5 7.5a6.4 6.4 0 0 0 0 9M16.5 7.5a6.4 6.4 0 0 1 0 9M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2" strokeLinecap="round" />
+      <path d="M4 15v-2a8 8 0 0 1 16 0v2" strokeLinecap="round" />
+      <rect x="3" y="14" width="4" height="6.5" rx="1.8" />
+      <rect x="17" y="14" width="4" height="6.5" rx="1.8" />
     </svg>
   );
 }
@@ -4214,6 +4307,8 @@ function RadioEqBars() {
 function ArchivesView({
   articles,
   loading,
+  error,
+  onRetry,
   onOpen,
   onBack,
   backLabel,
@@ -4221,6 +4316,8 @@ function ArchivesView({
 }: {
   articles: Article[];
   loading: boolean;
+  error?: boolean;
+  onRetry?: () => void;
   onOpen: (slug: string) => void;
   onBack?: () => void;
   backLabel?: string;
@@ -4267,6 +4364,18 @@ function ArchivesView({
       </h1>
       {loading && articles.length === 0 ? (
         <p className="py-16 text-center text-[var(--dim)]">Loading the archives…</p>
+      ) : error && articles.length === 0 ? (
+        <div className="py-16 text-center">
+          <p className="font-semibold">The archives didn't load.</p>
+          <button
+            type="button"
+            aria-label="Retry loading the archives"
+            onClick={onRetry}
+            className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
+          >
+            Try again
+          </button>
+        </div>
       ) : articles.length === 0 ? (
         <div className="mt-6 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
           <p className="text-lg font-black tracking-wide uppercase">
@@ -4366,7 +4475,7 @@ function AboutView() {
       <div className="mt-5 max-w-xl space-y-5 text-[15px] leading-relaxed text-[var(--dim)]">
         <section>
           <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--text)] uppercase">About ChipKickMedia</h2>
-          <p className="mt-1.5">ChipKickMedia is a free Australian sports app. Home shows your picked teams' next game. News shows headlines with links to the publishers who wrote them. Podcasts shows independent podcasts, played from the creators' own feeds. Radio plays ABC Sport — the ABC's own live stream, direct from the broadcaster to your phone.</p>
+          <p className="mt-1.5">ChipKickMedia is a free Australian sports app. News is the front page — headlines with links to the publishers who wrote them, for the leagues you pick on the Sports tab. Schedule shows your picked teams' next games, Standings shows the ladders for your leagues, and the full fixtures live in the menu. Listen — from the headphones button in the header — shows independent podcasts, played from the creators' own feeds. Radio plays ABC Sport — the ABC's own live stream, direct from the broadcaster to your phone.</p>
         </section>
         <section>
           <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--text)] uppercase">Owner</h2>
@@ -4478,8 +4587,12 @@ function PrivacyView() {
             A few things are saved on this device only, so the app works the way you left it:
           </p>
           <ul className="mt-2 list-disc space-y-1.5 pl-5">
-            <li>Your sport pill pick and your Play poll votes.</li>
-            <li>Your Home team picks — one team per league, or Skip.</li>
+            <li>Your Sports picks — the leagues you have switched on.</li>
+            <li>Whether My Teams Only is switched on in News.</li>
+            <li>The tab you were last on.</li>
+            <li>Your Schedule team picks — as many teams per league as you like, saved only when you tap Save.</li>
+            <li>The order you have put your My Teams leagues in.</li>
+            <li>Which ladders you have hidden in Standings.</li>
             <li>Whether the podcast player is muted.</li>
             <li>Which podcast episode you were listening to, and where you got up to.</li>
             <li>Which podcast episodes you have already seen, so the app can show you when a new one lands.</li>
@@ -4563,7 +4676,7 @@ function TermsView() {
           <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--text)] uppercase">What this is</h2>
           <p className="mt-1.5">
             ChipKickMedia is an independent Australian sports app covering AFL and AFLW, with BBL
-            summer coverage and the EPL alongside, plus a Podcasts section featuring free shows from
+            and BBLW summer coverage and world football alongside, plus a Podcasts section featuring free shows from
             independent creators. It is free to use and needs no account.
             ChipKickMedia is owned and run by Heat Street Productions.
           </p>
@@ -4657,205 +4770,381 @@ function TermsView() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Standings view — the AFL, AFLW, BBL and EPL ladders, reached    */
-/* the hamburger menu and from the standings shortcut card at the top  */
-/* of each sport's feed. Opens on the ladder list (each with its last- */
-/* updated time and a link to the official ladder); tapping one opens  */
-/* the full ladder (Pos, Team, P, W, L, Pts, then % for AFL / AFLW,     */
-/* NRR for BBL, GD for EPL.         */
-/* Data    */
-/* comes from the server's standings cache, so a ladder is never       */
-/* blank: worst case it shows the last cached version with its age.    */
-/* ------------------------------------------------------------------ */
-
 type Ladder = ApiResponse<typeof api, "getStandings">["ladders"][number];
+
+/* One league's full ladder table (Pos, Team, P, W, L, Pts, then
+   % for AFL / AFLW, NRR for BBL / BBLW, GD for football and ice
+   hockey, PD for rugby; basketball and baseball hide Pts and end
+   on Win %). Shared by the Standings detail view and the Teams
+   tab's Standings pill, so both render the identical table. */
+function LadderTable({ ladder }: { ladder: Ladder }) {
+  const isBbl = ladder.key === "bbl" || ladder.key === "bblw";
+  const isFootball = FOOTBALL_LEAGUES.some((l) => l.key === ladder.key);
+  /* Basketball ladders have no points column — they rank on win
+     percentage, so Pts is hidden and the last column is Win %.
+     Baseball (MLB) ranks the same way. Rugby's last column is
+     points difference (PD); ice hockey's is goal difference. */
+  const isBasketball = ladder.key === "nbl" || ladder.key === "nba" || ladder.key === "mlb";
+  const isRugby = ladder.key === "srp";
+  const isHockey = ladder.key === "nhl";
+  const showDraws = ladder.rows.some((r) => r.draws > 0);
+  return (
+    <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+      <table className="w-full border-collapse text-[13px]">
+        <thead>
+          <tr className="border-b border-[var(--border)] text-left text-[10px] tracking-[0.14em] text-[var(--dim)] uppercase">
+            <th scope="col" className="px-2.5 py-2.5 font-black">Pos</th>
+            <th scope="col" className="px-1 py-2.5 font-black">Team</th>
+            <th scope="col" className="px-1 py-2.5 text-right font-black">P</th>
+            <th scope="col" className="px-1 py-2.5 text-right font-black">W</th>
+            <th scope="col" className="px-1 py-2.5 text-right font-black">L</th>
+            {showDraws && (
+              <th scope="col" className="px-1 py-2.5 text-right font-black">{isBbl ? "NR" : "D"}</th>
+            )}
+            {!isBasketball && (
+              <th scope="col" className="px-1 py-2.5 text-right font-black">Pts</th>
+            )}
+            <th scope="col" className="px-2.5 py-2.5 text-right font-black">{isBbl ? "NRR" : isFootball || isHockey ? "GD" : isRugby ? "PD" : isBasketball ? "Win %" : "%"}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {ladder.rows.flatMap((r, i) => {
+            /* Grouped competitions (the Champions League) carry a
+               group per row — a header row opens each group.
+               League ladders have no group and render exactly as
+               before. */
+            const prevGroup = i > 0 ? ladder.rows[i - 1]?.group : null;
+            const nodes = [];
+            if (r.group && r.group !== prevGroup) {
+              nodes.push(
+                <tr key={`group-${r.group}`} className="border-b border-[var(--border)] bg-[var(--surface-alt)]">
+                  <td colSpan={(showDraws ? 8 : 7) - (isBasketball ? 1 : 0)} className="px-2.5 py-1.5 text-[11px] font-black tracking-[0.14em] text-[var(--accent)] uppercase">
+                    {r.group}
+                  </td>
+                </tr>,
+              );
+            }
+            nodes.push(
+              <tr key={`${r.group ?? ""}-${r.pos}-${r.team}`} className="border-b border-[var(--border)] last:border-b-0">
+                <td className="px-2.5 py-2 font-black text-[var(--accent)] tabular-nums">{r.pos}</td>
+                <td className="px-1 py-2 font-bold">{r.team}</td>
+                <td className="px-1 py-2 text-right tabular-nums">{r.played}</td>
+                <td className="px-1 py-2 text-right tabular-nums">{r.wins}</td>
+                <td className="px-1 py-2 text-right tabular-nums">{r.losses}</td>
+                {showDraws && <td className="px-1 py-2 text-right tabular-nums">{r.draws}</td>}
+                {!isBasketball && (
+                  <td className="px-1 py-2 text-right font-black tabular-nums">{r.points}</td>
+                )}
+                <td className="px-2.5 py-2 text-right tabular-nums">
+                  {isBbl
+                    ? r.nrr !== null
+                      ? r.nrr.toFixed(3)
+                      : "—"
+                    : isFootball || isRugby || isHockey
+                      ? r.gd !== null
+                        ? r.gd > 0
+                          ? `+${r.gd}`
+                          : `${r.gd}`
+                        : "—"
+                      : isBasketball
+                        ? r.winPct !== null
+                          ? `${(r.winPct * 100).toFixed(1)}%`
+                          : "—"
+                        : r.pct !== null
+                          ? r.pct.toFixed(1)
+                          : "—"}
+                </td>
+              </tr>,
+            );
+            return nodes;
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Standings tab — its own footer tab (Sports | News | Schedule |  */
+/* Standings), no longer a hamburger entry. Like the Schedule tab, */
+/* every league is a collapsed pill by default: tap a league to    */
+/* open its ladder, tap again to fold it closed, so nobody scrolls */
+/* through miles of ladders. Which leagues appear is the reader's  */
+/* Sports selection — the same league toggles that drive News and  */
+/* Schedule — so a league switched off in Sports shows no ladder   */
+/* here, and an empty selection shows the pick-your-leagues        */
+/* prompt instead. The expanded set lives only in this component's */
+/* state, which unmounts when the tab is left — the reset rule:    */
+/* Standings always reopens with every league collapsed. Data      */
+/* comes from the server's standings cache, so a ladder is never   */
+/* blank: worst case it shows the last cached version with its age.*/
+/* ------------------------------------------------------------------ */
 
 function StandingsView({
   ladders,
   loading,
   error,
   onRetry,
-  onRefresh,
-  refreshing,
-  refreshError,
-  focusKey,
-  onFocus,
-  onBack,
-  backLabel,
-  stickyTop,
+  selectedKeys,
+  onGoSports,
 }: {
   ladders: Ladder[];
   loading: boolean;
   error: boolean;
   onRetry: () => void;
-  /* Manual refresh — the real cache refresh, so a ladder that has
-     never been fetched can be fetched on demand. */
-  onRefresh: () => void;
-  refreshing: boolean;
-  refreshError: string | null;
-  focusKey: string | null;
-  onFocus: (key: string | null) => void;
-  onBack?: () => void;
-  backLabel?: string;
-  stickyTop?: number;
+  /* The reader's Sports selection (league keys) — the ladders
+     shown here are exactly these leagues. */
+  selectedKeys: string[];
+  onGoSports: () => void;
 }) {
-  const selected = focusKey ? ladders.find((l) => l.key === focusKey) : undefined;
-
-  if (selected) {
-    const isBbl = selected.key === "bbl";
-    const isEpl = selected.key === "epl";
-    const showDraws = selected.rows.some((r) => r.draws > 0);
-    const selectedSportLabel =
-      FEED_PILLS.find((p) => p.id === selected.key)?.label ?? backLabel ?? "Back to News";
+  const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(new Set());
+  const toggleLeague = (key: string) => {
+    setExpandedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+  /* Ladder search — filters which league pills are shown (by
+     league or group name). Searching never changes the Sports
+     selection or the hidden set by itself. */
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  /* Hidden ladders — a persisted preference (see
+     loadStandingsHidden). The Hidden SECTION's open state is
+     not persisted: it starts closed every visit (reset rule). */
+  const [hiddenKeys, setHiddenKeys] = useState<string[]>(loadStandingsHidden);
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+  /* The reader's preferred ladder order (league keys, most
+     enjoyed first), set with each pill's up / down buttons and
+     persisted on-device — the same pattern as the My Teams
+     league boxes in Schedule. */
+  const [standingsOrder, setStandingsOrder] = useState<string[]>(loadStandingsOrder);
+  const setHidden = (key: string, hidden: boolean) => {
+    setHiddenKeys((prev) => {
+      const next = hidden ? [...prev, key] : prev.filter((k) => k !== key);
+      persistStandingsHidden(next);
+      return next;
+    });
+    /* A ladder that changes lists folds shut — it reopens only
+       where the reader taps it open in its new home. */
+    setExpandedKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  };
+  const matches = (league: LeagueDef, groupLabel: string) =>
+    !q || league.label.toLowerCase().includes(q) || groupLabel.toLowerCase().includes(q);
+  /* One league's collapsed pill — used by the main list and by
+     the Hidden section alike; `hidden` swaps the Hide control
+     for Unhide. */
+  const renderPill = (
+    league: LeagueDef,
+    hidden: boolean,
+    reorder?: { index: number; count: number },
+  ) => {
+    const ladder = ladders.find((x) => x.key === league.key);
+    const expanded = expandedKeys.has(league.key);
     return (
-      <div>
-        {onBack && (
-          <StickyBackBar label={`Back to ${selectedSportLabel} News`} onBack={onBack} stickyTop={stickyTop} />
-        )}
-        <button
-          type="button"
-          aria-label="Back to all ladders"
-          onClick={() => onFocus(null)}
-          className="mt-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-semibold"
+      <div
+        key={league.key}
+        className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+      >
+        {/* Contained header box at the top of the card — the
+            league name, its last-updated line and the controls
+            row all sit inside this tinted, separated header
+            compartment, with the ladder table in its own box
+            below it. The Schedule My Teams boxes and the team
+            picker boxes use this exact same header-box
+            treatment (Rik, 2026-12-08). */}
+        <div
+          className={`bg-[var(--surface-alt)] px-4 py-3.5 ${
+            expanded ? "border-b border-[var(--border)]" : ""
+          }`}
         >
-          ← All ladders
-        </button>
-        <h1 className="mt-4 text-2xl font-black tracking-wide uppercase">
-          {selected.label}
-        </h1>
-        <p className="mt-1 flex flex-wrap items-center gap-x-3 text-[13px] text-[var(--dim)]">
-          <span>{updatedAgoLabel(selected.updatedAt)}</span>
-          <a
-            href={selected.officialUrl}
-            target="_blank"
-            rel="noreferrer"
-            aria-label={`View the official ladder for ${selected.label} (opens in a new tab)`}
-            className="font-bold text-[var(--accent)] underline underline-offset-4"
+          {/* League name gets its own full-width row and is NEVER
+              truncated — a long name (English Premier League,
+              European Championship, Champions League vs
+              Championship) wraps to a second line so it is always
+              readable in full. */}
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={
+              expanded
+                ? `Close the ${league.label} ladder`
+                : `Open the ${league.label} ladder`
+            }
+            onClick={() => toggleLeague(league.key)}
+            className="w-full text-left"
           >
-            Official ladder ↗
-          </a>
-        </p>
-
-        {selected.rows.length === 0 ? (
-          <div className="mt-6 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
-            {selected.updatedAt === null ? (
-              <>
-                <p className="text-lg font-black tracking-wide uppercase">
-                  Ladder not fetched yet
-                </p>
-                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
-                  Waiting for the first scan — or fetch it right now.
-                </p>
-                <button
-                  type="button"
-                  aria-label="Refresh now — fetch the latest ladders"
-                  onClick={onRefresh}
-                  disabled={refreshing}
-                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)] disabled:opacity-60"
-                >
-                  {refreshing ? "Refreshing…" : "Refresh now"}
-                </button>
-                {refreshError && (
-                  <p role="alert" className="mt-3 text-sm font-semibold text-red-300">
-                    {refreshError}
-                  </p>
-                )}
-              </>
+            <span className="block text-[16px] leading-snug font-black tracking-wide break-words text-[var(--accent)] uppercase">
+              {league.label}
+            </span>
+            <span className="mt-0.5 block text-[12px] text-[var(--dim)]">
+              {ladder ? updatedAgoLabel(ladder.updatedAt) : "Not fetched yet"}
+            </span>
+          </button>
+          {/* Controls on their own row so nothing squeezes or
+              overlaps: Show / Close is the ONLY collapse control
+              (never called "Hide"), Hide / Unhide is the only
+              control that tucks the ladder away, and the reorder
+              arrows sit between them — every label is
+              whitespace-nowrap and shrink-0 so it is always fully
+              visible. The whole row is ONE tidy control bar
+              (Rik, 2026-12-08): every control is exactly the
+              same height (h-9 / 36px — also the global button
+              min-height, so the up / down buttons stay true
+              circles instead of stretching into tall ovals),
+              aligned on one centre line with even 8px spacing. */}
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              type="button"
+              aria-expanded={expanded}
+              aria-label={
+                expanded
+                  ? `Close the ${league.label} ladder`
+                  : `Show the ${league.label} ladder`
+              }
+              onClick={() => toggleLeague(league.key)}
+              className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 text-[12px] font-bold whitespace-nowrap text-[var(--text)]"
+            >
+              {expanded ? "Close ⌃" : "Show ⌄"}
+            </button>
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {reorder && (
+                <>
+                  <button
+                    type="button"
+                    aria-label={`Move ${league.label} up in Standings`}
+                    disabled={reorder.index === 0}
+                    onClick={() => moveLeague(league.key, -1)}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#1e9e4a] text-[14px] font-black text-white disabled:opacity-35"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Move ${league.label} down in Standings`}
+                    disabled={reorder.index === reorder.count - 1}
+                    onClick={() => moveLeague(league.key, 1)}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d63a2f] text-[14px] font-black text-white disabled:opacity-35"
+                  >
+                    ↓
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                aria-label={
+                  hidden
+                    ? `Unhide the ${league.label} ladder`
+                    : `Hide the ${league.label} ladder`
+                }
+                onClick={() => setHidden(league.key, !hidden)}
+                className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 text-[12px] font-bold whitespace-nowrap text-[var(--dim)]"
+              >
+                {hidden ? "Unhide" : "Hide"}
+              </button>
+            </div>
+          </div>
+        </div>
+        {expanded && (
+          <div className="expand-fade px-3 py-3">
+            {!ladder || ladder.rows.length === 0 ? (
+              <p className="py-2 text-sm leading-relaxed text-[var(--dim)]">
+                {!ladder || ladder.updatedAt === null
+                  ? "Ladder not fetched yet — waiting for the first scan. Ladders update daily at 6am Adelaide."
+                  : OUT_OF_SEASON_KEYS.has(league.key)
+                    ? "No ladder right now — this competition is out of season."
+                    : "This ladder hasn't loaded yet."}
+              </p>
             ) : (
               <>
-                <p className="text-lg font-black tracking-wide uppercase">
-                  This ladder hasn't loaded yet
+                <LadderTable ladder={ladder} />
+                <p className="mt-2.5 flex flex-wrap items-center gap-x-3 text-[12px] text-[var(--dim)]">
+                  <span>{updatedAgoLabel(ladder.updatedAt)}</span>
+                  <a
+                    href={ladder.officialUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={`View the official ladder for ${ladder.label} (opens in a new tab)`}
+                    className="font-bold text-[var(--accent)] underline underline-offset-4"
+                  >
+                    Official ladder ↗
+                  </a>
                 </p>
-                <button
-                  type="button"
-                  aria-label="Retry loading the standings"
-                  onClick={onRetry}
-                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
-                >
-                  Try again
-                </button>
               </>
             )}
-          </div>
-        ) : (
-          <div className="mt-4 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-            <table className="w-full border-collapse text-[13px]">
-              <thead>
-                <tr className="border-b border-[var(--border)] text-left text-[10px] tracking-[0.14em] text-[var(--dim)] uppercase">
-                  <th scope="col" className="px-2.5 py-2.5 font-black">Pos</th>
-                  <th scope="col" className="px-1 py-2.5 font-black">Team</th>
-                  <th scope="col" className="px-1 py-2.5 text-right font-black">P</th>
-                  <th scope="col" className="px-1 py-2.5 text-right font-black">W</th>
-                  <th scope="col" className="px-1 py-2.5 text-right font-black">L</th>
-                  {showDraws && (
-                    <th scope="col" className="px-1 py-2.5 text-right font-black">{isBbl ? "NR" : "D"}</th>
-                  )}
-                  <th scope="col" className="px-1 py-2.5 text-right font-black">Pts</th>
-                  <th scope="col" className="px-2.5 py-2.5 text-right font-black">{isBbl ? "NRR" : isEpl ? "GD" : "%"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {selected.rows.map((r) => (
-                  <tr key={r.pos} className="border-b border-[var(--border)] last:border-b-0">
-                    <td className="px-2.5 py-2 font-black text-[var(--accent)] tabular-nums">{r.pos}</td>
-                    <td className="px-1 py-2 font-bold">{r.team}</td>
-                    <td className="px-1 py-2 text-right tabular-nums">{r.played}</td>
-                    <td className="px-1 py-2 text-right tabular-nums">{r.wins}</td>
-                    <td className="px-1 py-2 text-right tabular-nums">{r.losses}</td>
-                    {showDraws && <td className="px-1 py-2 text-right tabular-nums">{r.draws}</td>}
-                    <td className="px-1 py-2 text-right font-black tabular-nums">{r.points}</td>
-                    <td className="px-2.5 py-2 text-right tabular-nums">
-                      {isBbl
-                        ? r.nrr !== null
-                          ? r.nrr.toFixed(3)
-                          : "—"
-                        : isEpl
-                          ? r.gd !== null
-                            ? r.gd > 0
-                              ? `+${r.gd}`
-                              : `${r.gd}`
-                            : "—"
-                          : r.pct !== null
-                            ? r.pct.toFixed(1)
-                            : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
           </div>
         )}
       </div>
     );
-  }
-
+  };
+  /* The main list: selected and not hidden, in the reader's
+     preferred order — leagues named in the saved order come
+     first, in that order (most-enjoyed first); any league not
+     named yet (picked in Sports after the order was last set)
+     follows in the DEFAULT order, which is plain alphabetical
+     by league name across every sport (Rik, 2026-12-08:
+     "Ladders need to be in alphabetical order to start too") —
+     so a fresh, never-reordered list starts A–Z (A-League Men,
+     A-League Women, AFL, AFLW, BBL, …), not grouped by sport.
+     Alphabetical is only the starting order: once the reader
+     shuffles with the arrows, their saved order overrides it.
+     The search then filters that list. */
+  const defaultMainLeagues = SPORT_GROUPS.flatMap((g) =>
+    g.leagues
+      .filter((l) => selectedKeys.includes(l.key) && !hiddenKeys.includes(l.key))
+      .map((l) => ({ league: l, groupLabel: g.label })),
+  ).sort((a, b) => a.league.label.localeCompare(b.league.label));
+  const orderedMainLeagues = [
+    ...standingsOrder
+      .map((k) => defaultMainLeagues.find((x) => x.league.key === k))
+      .filter((x): x is { league: LeagueDef; groupLabel: string } => !!x),
+    ...defaultMainLeagues.filter((x) => !standingsOrder.includes(x.league.key)),
+  ];
+  const visibleLeagues = orderedMainLeagues.filter((x) => matches(x.league, x.groupLabel));
+  const visibleCount = visibleLeagues.length;
+  /* Move one ladder up or down. The FULL displayed order is
+     what gets saved, so the arrangement the reader sees is
+     exactly the arrangement that comes back on the next visit. */
+  const moveLeague = (key: string, dir: -1 | 1) => {
+    const keys = orderedMainLeagues.map((x) => x.league.key);
+    const idx = keys.indexOf(key);
+    const swap = idx + dir;
+    if (idx < 0 || swap < 0 || swap >= keys.length) return;
+    const next = [...keys];
+    const [moved] = next.splice(idx, 1);
+    if (moved === undefined) return;
+    next.splice(swap, 0, moved);
+    setStandingsOrder(next);
+    persistStandingsOrder(next);
+  };
+  /* Hidden ladders list alphabetically by league name too —
+     the same starting order as the main list. */
+  const hiddenLeagues = SPORT_GROUPS.flatMap((g) =>
+    g.leagues.filter(
+      (l) => selectedKeys.includes(l.key) && hiddenKeys.includes(l.key) && matches(l, g.label),
+    ),
+  ).sort(byLabel);
+  const allHidden =
+    selectedKeys.length > 0 && selectedKeys.every((k) => hiddenKeys.includes(k));
   return (
-    <div>
-      {onBack && <StickyBackBar label={backLabel ?? "Back to News"} onBack={onBack} stickyTop={stickyTop} />}
-      <div className="flex items-start justify-between gap-3">
-        <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
-          Standings
-        </h1>
-        <button
-          type="button"
-          aria-label="Refresh now — fetch the latest ladders"
-          onClick={onRefresh}
-          disabled={refreshing}
-          className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-60"
-        >
-          {refreshing ? "Refreshing…" : "Refresh now"}
-        </button>
-      </div>
-      {refreshError && (
-        <p role="alert" className="mt-2 text-sm font-semibold text-red-300">
-          {refreshError}
-        </p>
-      )}
+    <div className="pt-2">
+      <h1 className="text-2xl font-black tracking-wide uppercase">Standings</h1>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Ladders for the leagues you&rsquo;ve picked in Sports — tap a league to open it, tap
+        again to close it. Hide tucks a ladder away at the bottom.
+      </p>
       {loading && ladders.length === 0 ? (
         <p className="py-16 text-center text-[var(--dim)]">Loading the ladders…</p>
       ) : error && ladders.length === 0 ? (
         <div className="py-16 text-center">
-          <p className="font-semibold">The ladders didn't load.</p>
+          <p className="font-semibold">The ladders didn&rsquo;t load.</p>
           <button
             type="button"
             aria-label="Retry loading the standings"
@@ -4865,40 +5154,132 @@ function StandingsView({
             Try again
           </button>
         </div>
+      ) : selectedKeys.length === 0 ? (
+        <div className="mt-6 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
+          <p className="text-lg font-black tracking-wide uppercase">No leagues selected</p>
+          <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+            Standings shows the ladders for the leagues you&rsquo;ve picked. Head to Sports
+            and switch on the leagues you want here.
+          </p>
+          <button
+            type="button"
+            aria-label="Go to Sports to pick your leagues"
+            onClick={onGoSports}
+            className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
+          >
+            Pick leagues in Sports
+          </button>
+        </div>
       ) : (
-        <div className="mt-4 flex flex-col gap-3">
-          {ladders.map((ladder) => (
-            <div key={ladder.key} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5">
+        <>
+          {/* Search — filters the ladder list only. */}
+          <div className="relative mt-4">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              aria-hidden
+              className="pointer-events-none absolute top-1/2 left-3.5 h-4.5 w-4.5 -translate-y-1/2 text-[var(--dim)]"
+            >
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.8-3.8" strokeLinecap="round" />
+            </svg>
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search ladders — try Premier, AFL…"
+              aria-label="Search ladders by league"
+              className="w-full rounded-full border border-[var(--border)] bg-[var(--surface)] py-2.5 pr-10 pl-10 text-sm text-[var(--text)] placeholder:text-[var(--dim)]"
+            />
+            {query !== "" && (
               <button
                 type="button"
-                aria-label={`Open the full ladder: ${ladder.label}`}
-                onClick={() => onFocus(ladder.key)}
-                className="block w-full text-left"
+                aria-label="Clear ladder search"
+                onClick={() => setQuery("")}
+                className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[var(--dim)]"
               >
-                <span className="flex items-center justify-between gap-3">
-                  <span className="text-[16px] font-black tracking-wide uppercase">
-                    {ladder.label}
-                  </span>
-                  <span aria-hidden className="shrink-0 text-[var(--accent)]">
-                    →
-                  </span>
+                ✕
+              </button>
+            )}
+          </div>
+
+          {q && visibleCount === 0 && hiddenLeagues.length === 0 ? (
+            <div className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-5 text-center">
+              <p className="text-sm font-bold">No ladders match &ldquo;{query.trim()}&rdquo;</p>
+              <button
+                type="button"
+                onClick={() => setQuery("")}
+                className="mt-3 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-bold text-[var(--accent-ink)]"
+              >
+                Clear search
+              </button>
+            </div>
+          ) : visibleCount === 0 && !q ? (
+            <p className="mt-6 px-1 text-sm font-semibold text-[var(--dim)]">
+              All your ladders are hidden — they&rsquo;re tucked away under Hidden at the
+              bottom.
+            </p>
+          ) : (
+            <>
+              {visibleCount > 1 && !q && (
+                <p className="mt-3 px-1 text-[12px] font-semibold text-[var(--dim)]">
+                  Your order — use the arrows on a ladder to put what you enjoy most first.
+                </p>
+              )}
+              <div className="mt-3 flex flex-col gap-2.5">
+                {visibleLeagues.map((x, i) =>
+                  renderPill(
+                    x.league,
+                    false,
+                    /* Reorder controls ride the full ordered
+                       list, so they hide while a search is
+                       filtering it. */
+                    q ? undefined : { index: i, count: visibleCount },
+                  ),
+                )}
+              </div>
+            </>
+          )}
+
+          {/* Hidden — the ladders the reader tucked away, behind
+              one collapsed section at the very bottom of the
+              list. It starts closed on every visit (reset rule);
+              unhide from here to bring a ladder back. */}
+          {hiddenLeagues.length > 0 && (
+            <section aria-label="Hidden ladders" className="mt-8">
+              <button
+                type="button"
+                aria-expanded={hiddenOpen}
+                aria-label={
+                  hiddenOpen
+                    ? "Close the hidden ladders section"
+                    : `Open the hidden ladders section — ${hiddenLeagues.length} hidden`
+                }
+                onClick={() => setHiddenOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left"
+              >
+                <span className="text-[13px] font-black tracking-[0.16em] text-[var(--dim)] uppercase">
+                  Hidden ({hiddenLeagues.length})
+                </span>
+                <span className="shrink-0 text-[12px] font-bold whitespace-nowrap text-[var(--dim)]">
+                  {hiddenOpen ? "Close ⌃" : "Show ⌄"}
                 </span>
               </button>
-              <p className="mt-1 flex flex-wrap items-center gap-x-3 text-[12px] text-[var(--dim)]">
-                <span>{updatedAgoLabel(ladder.updatedAt)}</span>
-                <a
-                  href={ladder.officialUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={`View the official ladder for ${ladder.label} (opens in a new tab)`}
-                  className="font-bold text-[var(--accent)] underline underline-offset-4"
-                >
-                  Official ladder ↗
-                </a>
-              </p>
-            </div>
-          ))}
-        </div>
+              {hiddenOpen && (
+                <div className="expand-fade mt-2.5 flex flex-col gap-2.5">
+                  {hiddenLeagues.map((league) => renderPill(league, true))}
+                </div>
+              )}
+            </section>
+          )}
+          {allHidden && hiddenLeagues.length === 0 && q && (
+            <p className="mt-6 px-1 text-sm font-semibold text-[var(--dim)]">
+              Your hidden ladders don&rsquo;t match that search.
+            </p>
+          )}
+        </>
       )}
     </div>
   );
@@ -4954,7 +5335,7 @@ function groupFixtureGames(games: FixtureGame[]): Array<{ label: string; games: 
 /* Full team lists per league, in the exact names each league's own
    source uses (Squiggle for the AFL, the AFL API for the AFLW,
    Cricket Australia for the BBL, TheSportsDB / football-data.org
-   for the EPL — the picker's name matching strips a trailing "FC",
+   for football — the picker's name matching strips a trailing "FC",
    so "Arsenal" still matches football-data's "Arsenal FC"). The
    picker reads its teams from the cached ladders first; these
    lists are the fallback so the picker works before the first
@@ -5011,7 +5392,17 @@ const FALLBACK_TEAMS: Record<string, string[]> = {
     "Sydney Sixers",
     "Sydney Thunder",
   ],
-  epl: [
+  bblw: [
+    "Adelaide Strikers",
+    "Brisbane Heat",
+    "Hobart Hurricanes",
+    "Melbourne Renegades",
+    "Melbourne Stars",
+    "Perth Scorchers",
+    "Sydney Sixers",
+    "Sydney Thunder",
+  ],
+  pl: [
     "Arsenal",
     "Aston Villa",
     "Bournemouth",
@@ -5033,27 +5424,364 @@ const FALLBACK_TEAMS: Record<string, string[]> = {
     "Sunderland",
     "Tottenham Hotspur",
   ],
+  cl: [
+    "Arsenal", "Aston Villa", "Atalanta", "Athletic Club", "Atlético Madrid", "Barcelona",
+    "Bayer Leverkusen", "Bayern Munich", "Benfica", "Borussia Dortmund", "Chelsea", "Club Brugge",
+    "FC Copenhagen", "Eintracht Frankfurt", "Galatasaray", "Inter", "Juventus", "Liverpool",
+    "Manchester City", "Marseille", "Monaco", "Napoli", "Newcastle United", "Olympiacos",
+    "Paris Saint-Germain", "Porto", "Real Madrid", "Sporting CP", "Tottenham Hotspur",
+    "Union Saint-Gilloise", "Villarreal",
+  ],
+  alm: [
+    "Adelaide United", "Auckland FC", "Brisbane Roar", "Central Coast Mariners", "Macarthur FC",
+    "Melbourne City", "Melbourne Victory", "Newcastle Jets", "Perth Glory", "Sydney FC",
+    "Wellington Phoenix", "Western Sydney Wanderers", "Western United",
+  ],
+  alw: [
+    "Adelaide United", "Brisbane Roar", "Canberra United", "Central Coast Mariners", "Melbourne City",
+    "Melbourne Victory", "Newcastle Jets", "Perth Glory", "Sydney FC", "Wellington Phoenix",
+    "Western Sydney Wanderers", "Western United",
+  ],
+  pd: [
+    "Alavés", "Athletic Club", "Atlético Madrid", "Barcelona", "Celta Vigo", "Elche", "Espanyol",
+    "Getafe", "Girona", "Levante", "Mallorca", "Osasuna", "Rayo Vallecano", "Real Betis",
+    "Real Madrid", "Real Oviedo", "Real Sociedad", "Sevilla", "Valencia", "Villarreal",
+  ],
+  sa: [
+    "Atalanta", "Bologna", "Cagliari", "Como", "Cremonese", "Fiorentina", "Genoa", "Hellas Verona",
+    "Inter", "Juventus", "Lazio", "Lecce", "Milan", "Napoli", "Parma", "Pisa", "Roma", "Sassuolo",
+    "Torino", "Udinese",
+  ],
+  bl1: [
+    "Augsburg", "Bayer Leverkusen", "Bayern Munich", "Borussia Dortmund", "Borussia Mönchengladbach",
+    "Eintracht Frankfurt", "Freiburg", "Hamburg", "Heidenheim", "Hoffenheim", "Köln", "Mainz 05",
+    "RB Leipzig", "St. Pauli", "Stuttgart", "Union Berlin", "Werder Bremen", "Wolfsburg",
+  ],
+  fl1: [
+    "Angers", "Auxerre", "Brest", "Le Havre", "Lens", "Lille", "Lorient", "Lyon", "Marseille",
+    "Metz", "Monaco", "Nantes", "Nice", "Paris FC", "Paris Saint-Germain", "Rennes", "Strasbourg",
+    "Toulouse",
+  ],
+  ded: [
+    "Ajax", "AZ Alkmaar", "Excelsior", "Feyenoord", "Fortuna Sittard", "Go Ahead Eagles",
+    "Groningen", "Heerenveen", "Heracles Almelo", "NAC Breda", "NEC Nijmegen", "PEC Zwolle",
+    "PSV Eindhoven", "Sparta Rotterdam", "Telstar", "Twente", "Utrecht", "Volendam",
+  ],
+  ppl: [
+    "Alverca", "Arouca", "AVS", "Benfica", "Braga", "Casa Pia", "Estoril", "Estrela Amadora",
+    "Famalicão", "Gil Vicente", "Moreirense", "Nacional", "Porto", "Rio Ave", "Santa Clara",
+    "Sporting CP", "Tondela", "Vitória Guimarães",
+  ],
+  bsa: [
+    "Atlético Mineiro", "Bahia", "Botafogo", "Ceará", "Corinthians", "Cruzeiro", "Flamengo",
+    "Fluminense", "Fortaleza", "Grêmio", "Internacional", "Juventude", "Mirassol", "Palmeiras",
+    "Red Bull Bragantino", "Santos", "São Paulo", "Sport Recife", "Vasco da Gama", "Vitória",
+  ],
+  elc: [
+    "Birmingham City", "Blackburn Rovers", "Bristol City", "Charlton Athletic", "Coventry City",
+    "Derby County", "Hull City", "Ipswich Town", "Leicester City", "Middlesbrough", "Millwall",
+    "Norwich City", "Oxford United", "Portsmouth", "Preston North End", "Queens Park Rangers",
+    "Sheffield United", "Sheffield Wednesday", "Southampton", "Stoke City", "Swansea City",
+    "Watford", "West Bromwich Albion", "Wrexham",
+  ],
+  wc: [
+    "Argentina", "Australia", "Belgium", "Brazil", "Canada", "Croatia", "Denmark", "England",
+    "France", "Germany", "Italy", "Japan", "Mexico", "Morocco", "Netherlands", "Norway",
+    "Portugal", "Spain", "Switzerland", "United States", "Uruguay",
+  ],
+  ec: [
+    "Austria", "Belgium", "Croatia", "Czechia", "Denmark", "England", "France", "Germany",
+    "Hungary", "Italy", "Netherlands", "Norway", "Poland", "Portugal", "Scotland", "Spain",
+    "Sweden", "Switzerland", "Türkiye", "Ukraine", "Wales",
+  ],
+  scot: [
+    "Aberdeen", "Celtic", "Dundee", "Dundee United", "Falkirk", "Heart of Midlothian",
+    "Hibernian", "Kilmarnock", "Livingston", "Motherwell", "Rangers", "St Mirren",
+  ],
+  saudi: [
+    "Al-Ahli", "Al-Ettifaq", "Al-Fateh", "Al-Fayha", "Al-Hazem", "Al-Hilal", "Al-Ittihad",
+    "Al-Khaleej", "Al-Kholood", "Al-Najma", "Al-Nassr", "Al-Okhdood", "Al-Qadsiah",
+    "Al-Riyadh", "Al-Shabab", "Al-Taawoun", "Damac", "Neom SC",
+  ],
+  mls: [
+    "Atlanta United", "Austin FC", "Charlotte FC", "Chicago Fire", "FC Cincinnati",
+    "Colorado Rapids", "Columbus Crew", "D.C. United", "FC Dallas", "Houston Dynamo",
+    "Inter Miami", "LA Galaxy", "Los Angeles FC", "Minnesota United", "CF Montréal",
+    "Nashville SC", "New England Revolution", "New York City FC", "New York Red Bulls",
+    "Orlando City", "Philadelphia Union", "Portland Timbers", "Real Salt Lake",
+    "San Diego FC", "San Jose Earthquakes", "Seattle Sounders", "Sporting Kansas City",
+    "St. Louis City", "Toronto FC", "Vancouver Whitecaps",
+  ],
+  srp: [
+    "Blues", "Brumbies", "Chiefs", "Crusaders", "Fijian Drua", "Highlanders", "Hurricanes",
+    "Moana Pasifika", "Reds", "Waratahs", "Western Force",
+  ],
+  nbl: [
+    "Adelaide 36ers", "Brisbane Bullets", "Cairns Taipans", "Illawarra Hawks",
+    "Melbourne United", "New Zealand Breakers", "Perth Wildcats",
+    "South East Melbourne Phoenix", "Sydney Kings", "Tasmania JackJumpers",
+  ],
+  nba: [
+    "Atlanta Hawks", "Boston Celtics", "Brooklyn Nets", "Charlotte Hornets",
+    "Chicago Bulls", "Cleveland Cavaliers", "Dallas Mavericks", "Denver Nuggets",
+    "Detroit Pistons", "Golden State Warriors", "Houston Rockets", "Indiana Pacers",
+    "Los Angeles Clippers", "Los Angeles Lakers", "Memphis Grizzlies", "Miami Heat",
+    "Milwaukee Bucks", "Minnesota Timberwolves", "New Orleans Pelicans",
+    "New York Knicks", "Oklahoma City Thunder", "Orlando Magic", "Philadelphia 76ers",
+    "Phoenix Suns", "Portland Trail Blazers", "Sacramento Kings", "San Antonio Spurs",
+    "Toronto Raptors", "Utah Jazz", "Washington Wizards",
+  ],
+  nhl: [
+    "Anaheim Ducks", "Boston Bruins", "Buffalo Sabres", "Calgary Flames",
+    "Carolina Hurricanes", "Chicago Blackhawks", "Colorado Avalanche",
+    "Columbus Blue Jackets", "Dallas Stars", "Detroit Red Wings", "Edmonton Oilers",
+    "Florida Panthers", "Los Angeles Kings", "Minnesota Wild", "Montreal Canadiens",
+    "Nashville Predators", "New Jersey Devils", "New York Islanders", "New York Rangers",
+    "Ottawa Senators", "Philadelphia Flyers", "Pittsburgh Penguins", "San Jose Sharks",
+    "Seattle Kraken", "St. Louis Blues", "Tampa Bay Lightning", "Toronto Maple Leafs",
+    "Utah Mammoth", "Vancouver Canucks", "Vegas Golden Knights", "Washington Capitals",
+    "Winnipeg Jets",
+  ],
+  mlb: [
+    "Arizona Diamondbacks", "Athletics", "Atlanta Braves", "Baltimore Orioles",
+    "Boston Red Sox", "Chicago Cubs", "Chicago White Sox", "Cincinnati Reds",
+    "Cleveland Guardians", "Colorado Rockies", "Detroit Tigers", "Houston Astros",
+    "Kansas City Royals", "Los Angeles Angels", "Los Angeles Dodgers", "Miami Marlins",
+    "Milwaukee Brewers", "Minnesota Twins", "New York Mets", "New York Yankees",
+    "Philadelphia Phillies", "Pittsburgh Pirates", "San Diego Padres",
+    "San Francisco Giants", "Seattle Mariners", "St. Louis Cardinals", "Tampa Bay Rays",
+    "Texas Rangers", "Toronto Blue Jays", "Washington Nationals",
+  ],
 };
 
 /* ------------------------------------------------------------------ */
-/* Home — a simple team picker and one next-game line per picked     */
-/* team. Pick one team per league (AFL, AFLW, BBL, EPL) or       */
-/* Skip; picks save on this device and stay on reload. No news, no    */
-/* standings, no cards on Home — just the lines. Team lists come      */
-/* from the cached ladders, with FALLBACK_TEAMS standing in until a    */
-/* league's ladder has been fetched once; next games come from the    */
-/* cached fixtures, all times in Melbourne time (Australia/Melbourne). */
+/* Sports view — a filter menu only: every league as a toggle,      */
+/* grouped by family. No news, no fixtures, no ladder here. The     */
+/* selection drives News, Schedule and Standings. The All Sports    */
+/* at the top is a real toggle: on selects every league, off        */
+/* clears the selection so individual leagues can be picked. (The   */
+/* per-league in-season / off-season markers were removed           */
+/* 2026-12-08 at Rik's request — they proved inaccurate; league     */
+/* rows are just the league name and its toggle again.)             */
 /* ------------------------------------------------------------------ */
 
-const HOME_PICK_LEAGUES = [
-  { key: "afl", label: "AFL" },
-  { key: "aflw", label: "AFLW" },
-  { key: "bbl", label: "BBL" },
-  { key: "epl", label: "EPL" },
-] as const;
+function SportsView({
+  selected,
+  onToggle,
+  onToggleAll,
+  stickyTop,
+}: {
+  /* null = All (every league on); [] = All switched off, no
+     league picked yet. */
+  selected: string[] | null;
+  onToggle: (key: string) => void;
+  onToggleAll: () => void;
+  /* The header pill's height — the search bar sticks flush
+     underneath it, like the Podcasts search. */
+  stickyTop: number;
+}) {
+  const isOn = (key: string) => selected === null || selected.includes(key);
+  /* Directory search: filters which league toggles are shown (and
+     their section with them). Searching never changes the News /
+     Schedule selection by itself — tapping a toggle still does. */
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const visibleGroups = SPORT_GROUPS.map((g) => ({
+    ...g,
+    leagues: g.leagues.filter(
+      (l) => !q || l.label.toLowerCase().includes(q) || g.label.toLowerCase().includes(q),
+    ),
+  })).filter((g) => g.leagues.length > 0);
+  const matchCount = visibleGroups.reduce((n, g) => n + g.leagues.length, 0);
+  const toggleRow = (on: boolean) => (
+    <span
+      aria-hidden
+      className={`relative h-6 w-11 shrink-0 rounded-full border transition-colors ${
+        on ? "border-[var(--accent)] bg-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface-alt)]"
+      }`}
+    >
+      <span
+        className={`absolute top-1/2 h-4.5 w-4.5 -translate-y-1/2 rounded-full ${
+          on ? "right-1 bg-[var(--accent-ink)]" : "left-1 bg-[var(--dim)]"
+        }`}
+        style={{ height: 18, width: 18 }}
+      />
+    </span>
+  );
+  return (
+    <div className="pt-3">
+      <h1 className="text-2xl font-black tracking-wide uppercase">Sports</h1>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Pick your leagues — News, Schedule and Standings follow your picks.
+      </p>
+
+      <div
+        className="sticky z-20 -mx-4 bg-[var(--bg)] px-4 pt-3 pb-2"
+        style={{ top: stickyTop }}
+      >
+        <div className="relative">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            aria-hidden
+            className="pointer-events-none absolute top-1/2 left-3.5 h-4.5 w-4.5 -translate-y-1/2 text-[var(--dim)]"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.8-3.8" strokeLinecap="round" />
+          </svg>
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search leagues — try LaLiga, AFLW, BBL…"
+            aria-label="Search leagues"
+            className="w-full rounded-full border border-[var(--border)] bg-[var(--surface)] py-2.5 pr-10 pl-10 text-sm text-[var(--text)] placeholder:text-[var(--dim)]"
+          />
+          {query !== "" && (
+            <button
+              type="button"
+              aria-label="Clear league search"
+              onClick={() => setQuery("")}
+              className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[var(--dim)]"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!q && (
+        <>
+          <button
+            type="button"
+            aria-label={
+              selected === null
+                ? "All sports — on. Tap to turn all sports off and pick leagues individually"
+                : "All sports — off. Tap to turn all sports on"
+            }
+            aria-pressed={selected === null}
+            onClick={onToggleAll}
+            className="mt-2 flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left"
+          >
+            <span className="text-[15px] font-black tracking-wide uppercase">All sports</span>
+            {toggleRow(selected === null)}
+          </button>
+          {selected !== null && selected.length === 0 && (
+            <p className="mt-2 px-1 text-sm text-[var(--dim)]">
+              All sports is off — turn on the leagues you want below. News, Schedule and Standings follow
+              your picks.
+            </p>
+          )}
+        </>
+      )}
+
+      {q && matchCount === 0 ? (
+        <div className="mt-6 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-5 text-center">
+          <p className="text-sm font-bold">No leagues match &ldquo;{query.trim()}&rdquo;</p>
+          <button
+            type="button"
+            onClick={() => setQuery("")}
+            className="mt-3 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-bold text-[var(--accent-ink)]"
+          >
+            Clear search
+          </button>
+        </div>
+      ) : (
+        <div className="mt-6 flex flex-col gap-6">
+          {visibleGroups.map((g) => (
+            <section key={g.id} aria-label={`${g.label} leagues`}>
+              <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--accent)] uppercase">
+                {g.label}
+              </h2>
+              <div className="mt-2 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+                {g.leagues.map((l) => (
+                  <button
+                    key={l.key}
+                    type="button"
+                    aria-label={`${l.label} — ${isOn(l.key) ? "on" : "off"}`}
+                    aria-pressed={isOn(l.key)}
+                    onClick={() => onToggle(l.key)}
+                    className="flex w-full items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-3 text-left last:border-b-0"
+                  >
+                    <span
+                      className={`min-w-0 flex-1 text-[15px] leading-snug font-bold break-words ${isOn(l.key) ? "" : "text-[var(--dim)]"}`}
+                    >
+                      {l.label}
+                    </span>
+                    {toggleRow(isOn(l.key))}
+                  </button>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Schedule view — the team picker and My Teams ONLY. Pick as     */
+/* many teams per league as you like in the picker's per-league   */
+/* boxes (Select all picks a whole league in one tap). Every      */
+/* league box starts COLLAPSED to its title bar — the reader taps */
+/* a league to open it, picks teams, and can collapse it again    */
+/* with the labelled Close control (the same Show / Close layout  */
+/* as the Standings ladders: league name on its own row, the      */
+/* control on its own row below); which leagues are open is NOT   */
+/* persisted — the reset rule collapses them all on leaving. A    */
+/* search */
+/* bar at the top of the picker filters leagues and teams (a      */
+/* match shows that league open with its matching teams);         */
+/* searching never changes picks by itself. The picker edits a    */
+/* draft: every tap autosaves the draft on-device, and only the   */
+/* Save button commits it — the Save / Cancel row is sticky at    */
+/* the TOP of the picker, pinned under the header while the       */
+/* league boxes scroll, so saving never means scrolling to the    */
+/* bottom first. Save writes the picks, reads them straight back  */
+/* and only reports success when the read-back matches, so a      */
+/* failed write can never look saved. Cancel discards the draft.  */
+/* Saved picks stay on reload, and My Teams shows each picked     */
+/* team's NEXT match, whatever date it is, grouped in a titled    */
+/* box per league — unless EVERY team in a league is picked, when */
+/* that box shows just the league's NEXT round (the next          */
+/* matchday's games, who v who) instead of a line per team —      */
+/* never the whole season. My Teams league boxes can be reordered */
+/* with their up / down buttons (most-enjoyed first); the order   */
+/* persists on-device. There is nothing else in this tab: full    */
+/* schedules live only in the hamburger menu (Full Schedule) and  */
+/* ladders live in the footer's Standings tab. Team lists come   */
+/* from the cached ladders, with FALLBACK_TEAMS standing in until */
+/* a league's ladder has been fetched once; games come from the   */
+/* cached fixtures, all times in Melbourne time                   */
+/* (Australia/Melbourne).                                         */
+/* ------------------------------------------------------------------ */
 
 const HOME_PICKS_KEY = "chipkickmedia-home-picks-v1";
-const HOME_PICKER_OPEN_KEY = "chipkickmedia-home-picker-open-v1";
+/* The picker's in-progress draft, written on EVERY tap (not just
+   on Save): if the page reloads or the view remounts mid-edit —
+   an aggressive mobile webview refresh, a tab switch during the
+   first-load population — the reader's taps are still there when
+   the picker comes back, instead of silently reverting to the
+   last saved picks. Save commits the draft to HOME_PICKS_KEY and
+   clears this key; Cancel clears it too. */
+const HOME_PICKS_DRAFT_KEY = "chipkickmedia-home-picks-draft-v1";
+/* Leagues the reader has OPENED in the team picker are NOT
+   persisted (Rik, 2026-12-08 reset rule): every league starts
+   collapsed to its title bar each time the Schedule tab is
+   opened — "have these hidden as default — I'll open a league
+   I'm interested in" — and leaving the page collapses them all
+   back, so the picker never reopens where it was left. The
+   opened set lives only in ScheduleView state. (The old
+   persisted key chipkickmedia-picker-expanded-v1 is simply no
+   longer read.) */
+/* The reader's own order for the My Teams league boxes — most
+   enjoyed first, set with each box's up / down buttons. Stored
+   as league keys; boxes not in the list (a league picked after
+   the order was last set) follow in the default order. */
+const MY_TEAMS_ORDER_KEY = "chipkickmedia-my-teams-order-v1";
 
 /* Whether the user has ever saved team picks (including Skip for
    every league) — the picks key only exists once a pick is made. */
@@ -5065,48 +5793,193 @@ function hasSavedHomePicks(): boolean {
   }
 }
 
-/* Picker visibility: a stored flag wins (the user opened or hid it
-   themselves); otherwise the picker starts open only when no picks
-   have ever been saved, and closed once picks exist — so it never
-   reopens on its own across reloads. */
+/* Picker visibility is NOT persisted (the 2026-12-08 reset
+   rule): the picker is in its original state every time the
+   Schedule pill is opened — open only when no picks have ever
+   been saved, closed once picks exist — never wherever it was
+   left. (The old persisted key chipkickmedia-home-picker-open-v1
+   is simply no longer read.) */
 function loadPickerOpen(): boolean {
-  try {
-    const raw = window.localStorage.getItem(HOME_PICKER_OPEN_KEY);
-    if (raw === "1") return true;
-    if (raw === "0") return false;
-  } catch {
-    /* fall through to the picks-based default */
-  }
   return !hasSavedHomePicks();
 }
 
-function savePickerOpen(open: boolean) {
+/* No cap on teams per league: a reader can pick one team, a few,
+   or every team in a league (Select all). Picking every team is
+   what turns that league's My Teams box into its condensed full
+   schedule instead of a line per team. */
+type TeamPicks = Record<string, string[]>;
+
+/* Parse a stored picks value (the saved picks or the autosaved
+   draft — same shape, same migration) into a full TeamPicks
+   record, or null when there is nothing usable stored. The old
+   single-team picker's format migrates on read: a stored string
+   becomes a one-element array, and the older legacy football pick
+   ("footballLeague" + "football" / "epl") lands as that league's
+   first pick — existing picks carry over, nothing is wiped. */
+function parseTeamPicks(raw: string | null): TeamPicks | null {
+  if (!raw) return null;
+  let parsed: unknown;
   try {
-    window.localStorage.setItem(HOME_PICKER_OPEN_KEY, open ? "1" : "0");
+    parsed = JSON.parse(raw);
   } catch {
-    /* private mode etc. — visibility just won't persist */
+    return null;
   }
+  if (!parsed || typeof parsed !== "object") return null;
+  const rec = parsed as Record<string, unknown>;
+  const out: TeamPicks = {};
+  for (const key of ALL_LEAGUE_KEYS) {
+    const v = rec[key];
+    if (Array.isArray(v)) {
+      out[key] = v.filter((t): t is string => typeof t === "string" && !!t);
+    } else if (typeof v === "string" && v) {
+      out[key] = [v];
+    } else {
+      out[key] = [];
+    }
+  }
+  /* Legacy picks: the old picker kept ONE football pick, stored
+     as a league key ("footballLeague") plus a team ("football",
+     or "epl" before that). It becomes that league's pick here. */
+  if (!FOOTBALL_LEAGUES.some((l) => (out[l.key] ?? []).length > 0)) {
+    const fl = rec["footballLeague"];
+    const leagueKey =
+      typeof fl === "string" && FOOTBALL_LEAGUES.some((l) => l.key === fl) ? fl : "pl";
+    const ft = rec["football"];
+    const legacyEpl = rec["epl"];
+    const team =
+      typeof ft === "string" && ft
+        ? ft
+        : typeof legacyEpl === "string" && legacyEpl
+          ? legacyEpl
+          : null;
+    if (team) out[leagueKey] = [team];
+  }
+  return out;
 }
 
-type HomePicks = Record<string, string | null>;
-
-function loadHomePicks(): HomePicks {
+function readPicksKey(key: string): TeamPicks | null {
   try {
-    const raw = window.localStorage.getItem(HOME_PICKS_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : null;
-    if (parsed && typeof parsed === "object") {
-      const out: HomePicks = {};
-      for (const league of HOME_PICK_LEAGUES) {
-        const v = (parsed as Record<string, unknown>)[league.key];
-        out[league.key] = typeof v === "string" && v ? v : null;
-      }
-      return out;
-    }
+    return parseTeamPicks(window.localStorage.getItem(key));
   } catch {
     /* private mode etc. — picks just won't persist */
+    return null;
   }
-  return {};
 }
+
+function loadTeamPicks(): TeamPicks {
+  return readPicksKey(HOME_PICKS_KEY) ?? {};
+}
+
+/* The autosaved in-progress draft, or null when no edit is in
+   progress (never started, saved, or cancelled). */
+function loadDraftPicks(): TeamPicks | null {
+  return readPicksKey(HOME_PICKS_DRAFT_KEY);
+}
+
+function persistDraftPicks(next: TeamPicks) {
+  try {
+    window.localStorage.setItem(HOME_PICKS_DRAFT_KEY, JSON.stringify(next));
+  } catch {
+    /* private mode etc. — the draft just won't survive a reload */
+  }
+}
+
+function clearDraftPicks() {
+  try {
+    window.localStorage.removeItem(HOME_PICKS_DRAFT_KEY);
+  } catch {
+    /* ignore — nothing to clear */
+  }
+}
+
+function loadMyTeamsOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(MY_TEAMS_ORDER_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (k): k is string => typeof k === "string" && ALL_LEAGUE_KEYS.includes(k),
+      );
+    }
+  } catch {
+    /* private mode etc. — the order just won't persist */
+  }
+  return [];
+}
+
+function persistMyTeamsOrder(keys: string[]) {
+  try {
+    window.localStorage.setItem(MY_TEAMS_ORDER_KEY, JSON.stringify(keys));
+  } catch {
+    /* private mode etc. — the order just won't persist */
+  }
+}
+
+/* Ladders the reader has hidden in the Standings tab. Hiding is
+   a preference, so the hidden SET persists on-device (unlike
+   expanded / collapsed state, which never does — the reset
+   rule). Hidden ladders sit in the Hidden section at the bottom
+   of the Standings list and can be unhidden from there. Hiding
+   never touches the Sports selection: the league stays picked,
+   its news and fixtures still flow — only its ladder is tucked
+   away. */
+const STANDINGS_HIDDEN_KEY = "chipkickmedia-standings-hidden-v1";
+
+function loadStandingsHidden(): string[] {
+  try {
+    const raw = window.localStorage.getItem(STANDINGS_HIDDEN_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (k): k is string => typeof k === "string" && ALL_LEAGUE_KEYS.includes(k),
+      );
+    }
+  } catch {
+    /* private mode etc. — hidden ladders just won't persist */
+  }
+  return [];
+}
+
+function persistStandingsHidden(keys: string[]) {
+  try {
+    window.localStorage.setItem(STANDINGS_HIDDEN_KEY, JSON.stringify(keys));
+  } catch {
+    /* private mode etc. — hidden ladders just won't persist */
+  }
+}
+
+/* The reader's own order for the Standings ladder list — most
+   enjoyed first, set with each pill's up / down buttons, exactly
+   like the My Teams league boxes. Stored as league keys; a
+   league not in the list (picked in Sports after the order was
+   last set) follows in the default order — plain alphabetical
+   by league name, which is also the starting order for a fresh,
+   never-reordered list (Rik, 2026-12-08). */
+const STANDINGS_ORDER_KEY = "chipkickmedia-standings-order-v1";
+
+function loadStandingsOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(STANDINGS_ORDER_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (k): k is string => typeof k === "string" && ALL_LEAGUE_KEYS.includes(k),
+      );
+    }
+  } catch {
+    /* private mode etc. — the order just won't persist */
+  }
+  return [];
+}
+
+function persistStandingsOrder(keys: string[]) {
+  try {
+    window.localStorage.setItem(STANDINGS_ORDER_KEY, JSON.stringify(keys));
+  } catch {
+    /* private mode etc. — the order just won't persist */
+  }
+}
+
 
 /* Ladder team names and fixture team names come from the same
    source per league, but match defensively (case, a trailing
@@ -5116,8 +5989,166 @@ function sameTeamName(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
-/* A picked team's next-game time — Melbourne time, in the brief's
-   shape: "Sat 14 Mar, 7:25 pm". */
+/* ------------------------------------------------------------------ */
+/* My Teams Only — the ONE filter inside News (Rik, 2026-12-08).   */
+/* A single toggle in the News tab: when ON, the feed ignores the  */
+/* Sports league selection entirely and shows only stories about   */
+/* the teams picked in the Schedule team picker — the same saved   */
+/* picks that drive My Teams, read from the same on-device store,  */
+/* so there is no second picker and no team selection in News. It  */
+/* works with NO leagues selected in Sports at all: the picks      */
+/* alone drive it. When OFF, News follows the Sports selection     */
+/* exactly as before.                                              */
+/*                                                                 */
+/* Matching runs here, on the client, over the headline + snippet  */
+/* the hourly RSS scan already fetched — no extra API calls. A     */
+/* story counts when it names a picked team (the full team name    */
+/* first, plus derived short forms and a few well-known aliases)   */
+/* AND the story is filed under the pick's league — except         */
+/* football, where a club picked in one competition (Aston Villa   */
+/* in the English Premier League) also matches that club's stories */
+/* in the others (the Champions League). Men's / women's pairs     */
+/* (AFL/AFLW, BBL/BBLW, A-League Men/Women) never cross, exactly   */
+/* like everywhere else in the app. A story naming two picked      */
+/* teams still shows once. The toggle's state persists on-device.  */
+/* ------------------------------------------------------------------ */
+
+const MY_TEAMS_ONLY_KEY = "chipkickmedia-news-my-teams-only-v1";
+const FOOTBALL_KEY_SET: ReadonlySet<string> = new Set(FOOTBALL_LEAGUES.map((l) => l.key));
+
+function loadMyTeamsOnly(): boolean {
+  try {
+    return window.localStorage.getItem(MY_TEAMS_ONLY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function persistMyTeamsOnly(on: boolean) {
+  try {
+    window.localStorage.setItem(MY_TEAMS_ONLY_KEY, on ? "1" : "0");
+  } catch {
+    /* private mode etc. — the toggle just won't persist */
+  }
+}
+
+/* Lowercase, accents stripped, "&" read as "and", punctuation out —
+   so "Atlético Madrid", "Brighton & Hove Albion" and "1. FC Köln"
+   compare equal however the publisher or the ladder spelled them. */
+function normalizeTeamText(text: string): string {
+  return text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/* Trailing words that are part of a club's identity, never a
+   headline short form on their own — "United", "City", "Coast"
+   (Gold Coast / West Coast) and friends must never match alone. */
+const TEAM_LAST_WORD_STOP: ReadonlySet<string> = new Set([
+  "united", "city", "town", "rovers", "wanderers", "albion", "athletic",
+  "county", "hotspur", "wednesday", "club", "end", "real", "coast",
+  "adelaide", "melbourne", "angeles",
+]);
+/* Trailing words a headline drops when it shortens a club to its
+   place name: "Tottenham Hotspur" reads as "Tottenham", "Ipswich
+   Town" as "Ipswich", "Derby County" as "Derby". */
+const TEAM_DROPPABLE_TAIL: ReadonlySet<string> = new Set([
+  "hotspur", "town", "albion", "wanderers", "rovers", "county", "athletic",
+]);
+/* Well-known headline short forms the derivation can't reach.
+   Keys are the normalised picked names. */
+const TEAM_NAME_ALIASES: Record<string, string[]> = {
+  "greater western sydney": ["gws", "gws giants"],
+  "tottenham hotspur": ["spurs"],
+  "paris saint germain": ["psg"],
+  "heart of midlothian": ["hearts"],
+  "hibernian": ["hibs"],
+  "west bromwich albion": ["west brom"],
+  "atletico madrid": ["atletico"],
+  "inter": ["inter milan"],
+  "milan": ["ac milan"],
+  "sporting cp": ["sporting lisbon"],
+  "queens park rangers": ["qpr"],
+};
+
+/* The phrases a story can use for one picked team: the full name
+   first (full names avoid ambiguity), then the derived short
+   forms. Every phrase is matched on word boundaries against the
+   story's normalised headline + snippet. */
+function teamNamePhrases(team: string): string[] {
+  const phrases = new Set<string>();
+  const add = (s: string) => {
+    const n = normalizeTeamText(s);
+    if (n.length >= 3) phrases.add(n);
+  };
+  /* Club suffixes ("Aston Villa FC") and a leading "FC" ("FC
+     Copenhagen") stripped — publishers rarely print them. */
+  const base = team
+    .trim()
+    .replace(/\s+(fc|afc|sc|cf)$/i, "")
+    .replace(/^(fc|afc)\s+/i, "");
+  add(base);
+  const norm = normalizeTeamText(base);
+  const words = norm.split(" ").filter(Boolean);
+  /* "Brighton and Hove Albion" is "Brighton" in every headline. */
+  const andAt = words.indexOf("and");
+  if (andAt > 0) add(words.slice(0, andAt).join(" "));
+  const last = words[words.length - 1] ?? "";
+  if (words.length >= 2 && TEAM_DROPPABLE_TAIL.has(last)) add(words.slice(0, -1).join(" "));
+  /* The last two words cover prefixed ladder names ("1. FC Köln"
+     prints as "FC Köln" / "Köln"; "SV Werder Bremen" as "Werder
+     Bremen"). */
+  if (words.length >= 3) add(words.slice(-2).join(" "));
+  /* The nickname word alone ("Lakers", "Renegades", "Forest") —
+     only when it is long enough and not a shared identity word. */
+  if (last.length >= 4 && !TEAM_LAST_WORD_STOP.has(last)) add(last);
+  for (const alias of TEAM_NAME_ALIASES[norm] ?? []) add(alias);
+  return [...phrases];
+}
+
+/* One picked team, pre-compiled for matching: its league (the
+   scope its stories must sit in) and its name phrases. */
+type PickedTeamMatcher = { league: string; phrases: string[] };
+
+function buildPickedTeamMatchers(picks: TeamPicks): PickedTeamMatcher[] {
+  const out: PickedTeamMatcher[] = [];
+  for (const key of ALL_LEAGUE_KEYS) {
+    for (const team of picks[key] ?? []) {
+      out.push({ league: key, phrases: teamNamePhrases(team) });
+    }
+  }
+  return out;
+}
+
+/* Whether a pick from one league may claim a story filed under
+   another: only football crosses, because the same club plays in
+   several competitions at once. Every other league — and both
+   halves of each men's / women's pair — matches only its own
+   stories. */
+function pickScopeCovers(pickLeague: string, storyLeague: string): boolean {
+  if (pickLeague === storyLeague) return true;
+  return FOOTBALL_KEY_SET.has(pickLeague) && FOOTBALL_KEY_SET.has(storyLeague);
+}
+
+function storyMatchesPickedTeams(
+  headline: string,
+  excerpt: string,
+  storyLeague: string,
+  matchers: PickedTeamMatcher[],
+): boolean {
+  const scoped = matchers.filter((m) => pickScopeCovers(m.league, storyLeague));
+  if (scoped.length === 0) return false;
+  const text = ` ${normalizeTeamText(`${headline} ${excerpt}`)} `;
+  return scoped.some((m) => m.phrases.some((p) => text.includes(` ${p} `)));
+}
+
+/* A picked team's next-game time — Melbourne time, in the shape:
+   "Sat 14 Mar, 7:25 pm". */
 function homeGameWhenLabel(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
@@ -5132,82 +6163,341 @@ function homeGameWhenLabel(iso: string): string {
   }).format(d);
 }
 
-function HomeView({
+function ScheduleView({
   ladders,
   fixtureSets,
-  onRefresh,
-  refreshing,
-  refreshError,
+  fetchingLatest,
+  stickyTop,
 }: {
   ladders: Ladder[];
   fixtureSets: FixtureSet[];
-  /* Manual refresh — runs the combined cache refresh so a picker
-     still waiting on the first scan can fetch straight away. */
-  onRefresh: () => void;
-  refreshing: boolean;
-  refreshError: string | null;
+  /* True while the automatic first-load population is running.
+     There is no manual refresh anywhere in the app. */
+  fetchingLatest: boolean;
+  /* The app header's height — the picker's sticky Save bar pins
+     directly underneath it, the same offset the other views'
+     sticky bars use. */
+  stickyTop: number;
 }) {
-  const [picks, setPicks] = useState<HomePicks>(loadHomePicks);
-  /* The picker can be hidden once teams are picked and opened again
-     to change them; the next-game lines below stay either way. Its
-     open / closed state persists on-device: open on the very first
-     visit (no picks saved yet), closed on every later visit once
-     picks exist, and only reopened by the Change team picks
-     button. */
-  const [pickerOpen, setPickerOpen] = useState<boolean>(loadPickerOpen);
-  const togglePicker = () => {
-    setPickerOpen((open) => {
-      savePickerOpen(!open);
-      return !open;
-    });
+  const [picks, setPicks] = useState<TeamPicks>(loadTeamPicks);
+  /* The picker edits a DRAFT of the saved picks. Every draft
+     change is autosaved to the draft key the moment it happens,
+     so a page reload or view remount mid-edit (mobile webviews
+     refresh backgrounded pages) can never silently revert the
+     reader's taps to the last saved picks — the draft comes back
+     exactly as it was left. Save commits the draft; Cancel (or
+     the Hide button) throws it away, so there is always a clear
+     "I'm done" moment. The draft starts from an autosaved draft
+     when one exists, otherwise from the saved picks. */
+  const [draft, setDraftState] = useState<TeamPicks>(() => loadDraftPicks() ?? loadTeamPicks());
+  const applyDraft = (next: TeamPicks) => {
+    setDraftState(next);
+    persistDraftPicks(next);
   };
-  const setPick = (key: string, team: string | null) => {
-    setPicks((prev) => {
-      const next = { ...prev, [key]: team };
-      try {
-        window.localStorage.setItem(HOME_PICKS_KEY, JSON.stringify(next));
-      } catch {
-        /* private mode etc. — picks just won't persist */
-      }
+  const [savedFlash, setSavedFlash] = useState(false);
+  /* Set when a Save write could not be verified on read-back —
+     the reader is told plainly instead of seeing a success flash
+     for picks that never landed. */
+  const [saveError, setSaveError] = useState(false);
+  /* Leagues OPEN in the picker; every league starts collapsed to
+     its title bar, and the opened set lives ONLY in this state —
+     the reset rule: leaving the Schedule tab (this view unmounts)
+     or switching pills collapses them all back, so the picker
+     always opens tidy. A collapsed league shows only its title
+     bar with a Show control; tapping it opens the league, and
+     the labelled Close control inside the open box folds it
+     back. */
+  const [expandedLeagues, setExpandedLeagues] = useState<string[]>([]);
+  /* My Teams league boxes the reader has folded shut with their
+     labelled Show / Close control (the same control as the
+     Standings ladders, on its own row, away from the reorder
+     arrows). Original state is open (the next-game lines
+     showing); like every collapsible here, the folded set lives
+     only in this state and resets when the page is left. */
+  const [collapsedMyTeams, setCollapsedMyTeams] = useState<ReadonlySet<string>>(new Set());
+  const toggleMyTeamsBox = (key: string) => {
+    setCollapsedMyTeams((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
+  /* Every collapsible in this view (picker leagues, My Teams
+     boxes) lives only in this component's state, and this view
+     unmounts when the reader leaves the Schedule tab — the reset
+     rule: coming back always starts tidy, nothing stays open
+     where it was left. */
+  /* Picker search: filters which leagues / teams are shown (a
+     match renders that league open with its matching teams).
+     Searching never changes picks by itself. */
+  const [pickerQuery, setPickerQuery] = useState("");
+  /* The reader's order for the My Teams league boxes (league
+     keys, most-enjoyed first), set with each box's up / down
+     buttons and persisted on-device. */
+  const [myTeamsOrder, setMyTeamsOrder] = useState<string[]>(loadMyTeamsOrder);
+  /* The picker can be hidden once teams are picked and opened again
+     to change them; its open / closed state is NOT persisted (the
+     reset rule): open on the very first visit (no picks saved
+     yet), closed on every later visit once picks exist, and only
+     reopened by the Change team picks button. */
+  const [pickerOpen, setPickerOpen] = useState<boolean>(loadPickerOpen);
+  const openPicker = () => {
+    /* An autosaved draft (an edit interrupted by a reload) wins;
+       otherwise the draft starts from the saved picks. */
+    const saved = loadDraftPicks();
+    if (saved) setDraftState(saved);
+    else setDraftState(picks);
+    setSavedFlash(false);
+    setSaveError(false);
+    setPickerOpen(true);
+  };
+  const cancelPicker = () => {
+    clearDraftPicks();
+    setDraftState(picks);
+    setSaveError(false);
+    setPickerOpen(false);
+  };
+  const togglePicker = () => {
+    if (pickerOpen) cancelPicker();
+    else openPicker();
+  };
+  const saveDraft = () => {
+    /* Write, then READ BACK and compare: the success flash and
+       the My Teams update only happen when the picks on the
+       device match the draft exactly. A write that silently
+       failed (storage blocked, quota, a webview that drops it)
+       keeps the picker open with an honest error instead of
+       closing as if the picks had saved. */
+    let verified = false;
+    try {
+      window.localStorage.setItem(HOME_PICKS_KEY, JSON.stringify(draft));
+      const readBack = loadTeamPicks();
+      const expected = parseTeamPicks(JSON.stringify(draft)) ?? {};
+      verified = JSON.stringify(readBack) === JSON.stringify(expected);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      setSaveError(true);
+      return;
+    }
+    setSaveError(false);
+    clearDraftPicks();
+    setPicks(draft);
+    setPickerOpen(false);
+    setSavedFlash(true);
+  };
+  const toggleDraftTeam = (key: string, team: string) => {
+    const current = draft[key] ?? [];
+    const next = current.includes(team)
+      ? current.filter((t) => t !== team)
+      : [...current, team];
+    applyDraft({ ...draft, [key]: next });
+  };
+  /* One tap picks every team in the league (the easy way to get
+     that league's next round in My Teams); when every team is
+     already picked it clears the league instead. */
+  const toggleSelectAll = (key: string, teams: string[]) => {
+    const current = draft[key] ?? [];
+    const allOn = teams.length > 0 && teams.every((t) => current.includes(t));
+    applyDraft({ ...draft, [key]: allOn ? [] : [...teams] });
+  };
+  const expandLeague = (key: string) => {
+    if (expandedLeagues.includes(key)) return;
+    setExpandedLeagues([...expandedLeagues, key]);
+  };
+  const collapseLeague = (key: string) => {
+    setExpandedLeagues(expandedLeagues.filter((k) => k !== key));
+  };
+  /* A league's pickable teams: the cached ladder's teams, with
+     the full fallback list standing in until that league's
+     ladder has ever been fetched. */
+  const leagueTeamList = (key: string): string[] => {
+    const ladder = ladders.find((l) => l.key === key);
+    const ladderTeams = [...new Set((ladder?.rows ?? []).map((r) => r.team))];
+    return (ladderTeams.length > 0 ? ladderTeams : (FALLBACK_TEAMS[key] ?? [])).sort((a, b) =>
+      a.localeCompare(b),
+    );
+  };
+
   const now = Date.now();
-  const weekEnd = now + 7 * 24 * 3600 * 1000;
-  const lines = HOME_PICK_LEAGUES.flatMap((league) => {
-    const team = picks[league.key];
-    if (!team) return [];
-    const set = fixtureSets.find((s) => s.key === league.key);
+  const nextGameLine = (key: string, label: string, team: string) => {
+    const set = fixtureSets.find((s) => s.key === key);
     /* This league's fixtures have never been fetched (empty cache,
        first scan still to run) — say so plainly instead of claiming
-       there is no game this week. */
+       there is no game coming. The league label is returned
+       separately so it can render in gold — a reader with the same
+       team in two leagues (e.g. Aston Villa in the Champions
+       League and the Premier League) can tell at a glance which
+       league each line belongs to. */
     if (!set || !set.updatedAt) {
-      return [{ key: league.key, text: `${team} - Fixtures not fetched yet - ${league.label}` }];
+      return {
+        key,
+        matchup: team,
+        when: null as string | null,
+        status: "Fixtures not fetched yet",
+        label,
+      };
     }
-    const game = set?.upcoming.find((g) => {
+    /* Always the team's NEXT match, whatever date it falls on —
+       there is no 7-day window and no "No game this week": the
+       upcoming list is sorted ascending, so the first unplayed
+       future game naming the team is the next match, even if it
+       is months away (an off-season AFL pick shows its Round 1
+       game next year, not a dead end). */
+    const game = set.upcoming.find((g) => {
       if (g.played) return false;
       const t = new Date(g.startUtc).getTime();
-      if (Number.isNaN(t) || t < now || t > weekEnd) return false;
+      if (Number.isNaN(t) || t < now) return false;
       return sameTeamName(g.homeTeam, team) || sameTeamName(g.awayTeam, team);
     });
-    if (!game) return [{ key: league.key, text: `${team} - No game this week - ${league.label}` }];
+    if (!game)
+      return {
+        key,
+        matchup: team,
+        when: null as string | null,
+        status: "Season complete — no upcoming match",
+        label,
+      };
     const opponent = sameTeamName(game.homeTeam, team) ? game.awayTeam : game.homeTeam;
-    return [
-      {
-        key: league.key,
-        text: `${team} vs ${opponent} - ${homeGameWhenLabel(game.startUtc)} - ${league.label}`,
-      },
-    ];
-  });
+    return {
+      key,
+      matchup: `${team} vs ${opponent}`,
+      when: homeGameWhenLabel(game.startUtc) as string | null,
+      status: null as string | null,
+      label,
+    };
+  };
+  /* My Teams is categorised by league, never one flat list: each
+     league with picks gets its own titled box (gold title). With
+     some of a league's teams picked, the box holds one simple
+     next-game line per picked team (the line text drops its
+     trailing league label — the box title carries the league).
+     With EVERY team in the league picked, per-team lines would
+     just repeat the same fixtures over and over, so the box
+     condenses to that league's NEXT round instead: just the next
+     round / matchday's games, who v who — never the whole
+     season (the full schedule lives only in the hamburger menu). */
+  type MyTeamsGroup =
+    | {
+        key: string;
+        label: string;
+        mode: "teams";
+        lines: Array<{
+          lineKey: string;
+          matchup: string;
+          when: string | null;
+          status: string | null;
+        }>;
+      }
+    | {
+        key: string;
+        label: string;
+        mode: "next";
+        note: string | null;
+        fixtureGroups: Array<{ label: string; games: FixtureGame[] }>;
+      };
+  const defaultLineGroups: MyTeamsGroup[] = SPORT_GROUPS.flatMap((g) =>
+    g.leagues.flatMap((l): MyTeamsGroup[] => {
+      const picked = picks[l.key] ?? [];
+      if (picked.length === 0) return [];
+      const allTeams = leagueTeamList(l.key);
+      const everyTeamPicked =
+        allTeams.length > 0 && allTeams.every((t) => picked.some((p) => sameTeamName(p, t)));
+      if (!everyTeamPicked) {
+        return [
+          {
+            key: l.key,
+            label: l.label,
+            mode: "teams",
+            lines: picked.map((team) => {
+              const line = nextGameLine(l.key, l.label, team);
+              return {
+                lineKey: `${l.key}::${team}`,
+                matchup: line.matchup,
+                when: line.when,
+                status: line.status,
+              };
+            }),
+          },
+        ];
+      }
+      const set = fixtureSets.find((s) => s.key === l.key);
+      if (!set || !set.updatedAt) {
+        return [
+          {
+            key: l.key,
+            label: l.label,
+            mode: "next",
+            note: "Fixtures not fetched yet",
+            fixtureGroups: [],
+          },
+        ];
+      }
+      const upcoming = set.upcoming.filter((game) => {
+        if (game.played) return false;
+        const t = new Date(game.startUtc).getTime();
+        return !Number.isNaN(t) && t >= now;
+      });
+      if (upcoming.length === 0) {
+        return [
+          {
+            key: l.key,
+            label: l.label,
+            mode: "next",
+            note: "Season complete — no upcoming matches",
+            fixtureGroups: [],
+          },
+        ];
+      }
+      /* Only the FIRST group — the next round / matchday. The
+         rest of the season stays in the hamburger's Full
+         Schedule; a whole season here would scroll forever. */
+      return [
+        {
+          key: l.key,
+          label: l.label,
+          mode: "next",
+          note: null,
+          fixtureGroups: groupFixtureGames(upcoming).slice(0, 1),
+        },
+      ];
+    }),
+  );
+  /* My Teams in the reader's own order: boxes named in the saved
+     order come first, in that order (most-enjoyed first); any box
+     not named yet (a league picked after the order was last set)
+     follows in the default order. */
+  const lineGroups: MyTeamsGroup[] = [
+    ...myTeamsOrder
+      .map((k) => defaultLineGroups.find((g) => g.key === k))
+      .filter((g): g is MyTeamsGroup => !!g),
+    ...defaultLineGroups.filter((g) => !myTeamsOrder.includes(g.key)),
+  ];
+  /* Move one My Teams league box up or down. The FULL displayed
+     order is what gets saved, so the arrangement the reader sees
+     is exactly the arrangement that comes back on the next visit. */
+  const moveMyTeamsGroup = (key: string, dir: -1 | 1) => {
+    const keys = lineGroups.map((g) => g.key);
+    const idx = keys.indexOf(key);
+    const swap = idx + dir;
+    if (idx < 0 || swap < 0 || swap >= keys.length) return;
+    const next = [...keys];
+    const [moved] = next.splice(idx, 1);
+    if (moved === undefined) return;
+    next.splice(swap, 0, moved);
+    setMyTeamsOrder(next);
+    persistMyTeamsOrder(next);
+  };
   return (
     <div className="pt-2">
       <div className="flex items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-black tracking-wide uppercase">Home</h1>
-        </div>
+        <h1 className="text-2xl font-black tracking-wide uppercase">Schedule</h1>
         <button
           type="button"
           aria-expanded={pickerOpen}
+          aria-label={pickerOpen ? "Hide team picks" : "Change team picks"}
           onClick={togglePicker}
           className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--accent)]"
         >
@@ -5215,117 +6505,500 @@ function HomeView({
         </button>
       </div>
 
-      {pickerOpen && (
-      <div className="content-fade mt-5 flex flex-col gap-4">
-        {HOME_PICK_LEAGUES.map((league) => {
-          const ladder = ladders.find((l) => l.key === league.key);
-          /* Teams come from the cached ladder; until that league's
-             ladder has ever been fetched, the full fallback list
-             stands in so the picker is never just "Skip". */
-          const ladderTeams = [...new Set((ladder?.rows ?? []).map((r) => r.team))];
-          const teams = (ladderTeams.length > 0 ? ladderTeams : (FALLBACK_TEAMS[league.key] ?? [])).sort(
-            (a, b) => a.localeCompare(b),
-          );
-          return (
-            <div key={league.key} className="flex items-center gap-3">
-              <label
-                htmlFor={`home-pick-${league.key}`}
-                className="w-14 shrink-0 text-sm font-black tracking-[0.14em] text-[var(--accent)] uppercase"
-              >
-                {league.label}
-              </label>
-              <select
-                id={`home-pick-${league.key}`}
-                aria-label={`Pick your ${league.label} team, or skip ${league.label}`}
-                value={picks[league.key] ?? ""}
-                onChange={(e) => setPick(league.key, e.target.value ? e.target.value : null)}
-                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-sm font-semibold text-[var(--text)]"
-              >
-                <option value="">Skip</option>
-                {teams.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
-              </select>
-            </div>
-          );
-        })}
-        {/* NO league's fixtures have ever been fetched (a new
-            site before its first scan): the picker above already
-            works off the fallback team lists, and this note +
-            Refresh button say what's missing and fetch it now
-            instead of leaving the reader stuck on "Not fetched
-            yet". The note is deliberately all-or-nothing — it reads
-            the same fixture sets the Fixtures view reads, and only
-            shows while every set is unfetched. The moment any
-            league's fixtures land, Home and the Fixtures page
-            agree and the note is gone; a single league still
-            waiting is reported on that league's own next-game line
-            and its Fixtures page, not by a global banner. */}
-        {fixtureSets.length > 0 && fixtureSets.every((s) => !s.updatedAt) && (
-          <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3">
-            <p className="text-sm font-semibold">
-              {refreshing
-                ? "Fetching the latest fixtures…"
-                : "Fixtures not fetched yet — waiting for first scan"}
-            </p>
-            <p className="mt-0.5 text-[13px] text-[var(--dim)]">
-              {refreshing
-                ? "The first scan is running — next-game times appear as soon as it lands."
-                : "Team picks work now; next-game times appear once the first fixtures scan lands."}
-            </p>
-            <button
-              type="button"
-              aria-label="Refresh now — fetch the latest ladders, fixtures and news"
-              onClick={onRefresh}
-              disabled={refreshing}
-              className="mt-2.5 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-ink)] disabled:opacity-60"
-            >
-              {refreshing ? "Refreshing…" : refreshError ? "Try again" : "Refresh now"}
-            </button>
-            {refreshError && (
-              <p role="alert" className="mt-2 text-[13px] font-semibold text-red-300">
-                {refreshError}
-              </p>
-            )}
-          </div>
-        )}
-      </div>
+      {savedFlash && !pickerOpen && (
+        <p
+          role="status"
+          className="mt-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--accent)]"
+        >
+          ✓ Team picks saved — My Teams below is up to date.
+        </p>
       )}
 
-      <div className="mt-8">
-        {lines.length > 0 ? (
-          <ul className="divide-y divide-[var(--border)] border-y border-[var(--border)]">
-            {lines.map((line) => (
-              <li key={line.key} className="py-3 text-base font-semibold">
-                {line.text}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-base font-semibold">
-            {pickerOpen
-              ? "Pick a team above to see its next game."
-              : "Tap Change team picks to pick a team and see its next game."}
+      {pickerOpen && (
+        <div className="content-fade mt-5 flex flex-col gap-5">
+          {/* Save lives at the TOP of the picker, sticky: this row
+              pins under the app header while the league boxes
+              scroll beneath it, so saving never means scrolling
+              to the bottom of the picker first. Cancel sits beside
+              it, and a failed save reports inside the bar, where
+              the tap happened. */}
+          <div
+            className="sticky z-20 -mx-4 bg-[var(--bg)] px-4 pt-1 pb-2"
+            style={{ top: stickyTop }}
+          >
+            <div className="flex gap-3">
+              <button
+                type="button"
+                aria-label="Cancel team picks without saving"
+                onClick={cancelPicker}
+                className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-5 py-2.5 text-sm font-bold text-[var(--text)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                aria-label="Save team picks"
+                onClick={saveDraft}
+                className="flex-1 rounded-full bg-[var(--accent)] px-5 py-2.5 text-sm font-black tracking-wide text-[var(--accent-ink)] uppercase"
+              >
+                Save picks
+              </button>
+            </div>
+            {saveError && (
+              <p
+                role="alert"
+                className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-sm font-bold text-[var(--text)]"
+              >
+                Those picks couldn&rsquo;t be saved on this device — storage seems unavailable.
+                Your picks are still selected below; tap Save picks to try again.
+              </p>
+            )}
+            {/* Picker search — lives in the sticky bar so it stays
+                reachable while the league list scrolls. It filters
+                leagues and teams (try "Premier" or "Aston Villa");
+                searching never changes picks by itself. */}
+            <div className="relative mt-2.5">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 left-3.5 h-4.5 w-4.5 -translate-y-1/2 text-[var(--dim)]"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.8-3.8" strokeLinecap="round" />
+              </svg>
+              <input
+                type="search"
+                value={pickerQuery}
+                onChange={(e) => setPickerQuery(e.target.value)}
+                placeholder="Search leagues or teams — try Premier, Aston Villa…"
+                aria-label="Search leagues or teams in the picker"
+                className="w-full rounded-full border border-[var(--border)] bg-[var(--surface)] py-2.5 pr-10 pl-10 text-sm text-[var(--text)] placeholder:text-[var(--dim)]"
+              />
+              {pickerQuery !== "" && (
+                <button
+                  type="button"
+                  aria-label="Clear picker search"
+                  onClick={() => setPickerQuery("")}
+                  className="absolute top-1/2 right-2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-full text-[var(--dim)]"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          </div>
+          <p className="text-sm font-semibold text-[var(--dim)]">
+            Tap a league to open it, then tap teams to pick them — pick as many as you
+            like, or Select all for a whole league. Nothing is saved until you tap Save.
+          </p>
+          {(() => {
+            const pq = pickerQuery.trim().toLowerCase();
+            const searching = pq !== "";
+            /* While searching, a league shows when its label, its
+               group label or any of its team names matches; a
+               league / group match shows every team, a team-only
+               match shows just the matching teams. Matching
+               leagues render open so the matches are right there;
+               clearing the search returns every league to its
+               opened / collapsed state. */
+            const pickerGroups = SPORT_GROUPS.map((g) => ({
+              ...g,
+              leagues: g.leagues
+                .map((league) => {
+                  const allTeams = leagueTeamList(league.key);
+                  if (!searching) return { league, teams: allTeams };
+                  const leagueMatch =
+                    league.label.toLowerCase().includes(pq) ||
+                    g.label.toLowerCase().includes(pq);
+                  const teams = leagueMatch
+                    ? allTeams
+                    : allTeams.filter((t) => t.toLowerCase().includes(pq));
+                  return leagueMatch || teams.length > 0 ? { league, teams } : null;
+                })
+                .filter((x): x is { league: LeagueDef; teams: string[] } => !!x),
+            })).filter((g) => g.leagues.length > 0);
+            if (searching && pickerGroups.length === 0) {
+              return (
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-5 text-center">
+                  <p className="text-sm font-bold">
+                    No leagues or teams match &ldquo;{pickerQuery.trim()}&rdquo;
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setPickerQuery("")}
+                    className="mt-3 rounded-full bg-[var(--accent)] px-4 py-2 text-[13px] font-bold text-[var(--accent-ink)]"
+                  >
+                    Clear search
+                  </button>
+                </div>
+              );
+            }
+            return pickerGroups.map((g) => (
+              <div key={g.id}>
+                <h2 className="text-[12px] font-black tracking-[0.16em] text-[var(--accent)] uppercase">
+                  {g.label}
+                </h2>
+                <div className="mt-2 flex flex-col gap-3">
+                  {g.leagues.map(({ league, teams }) => {
+                    /* Collapsed by default: until the reader opens
+                       a league it is just its title bar with a Show
+                       control — no chips, no team buttons. The layout
+                       matches the Standings ladders and the My Teams
+                       boxes: the league name on its own full-width
+                       row (tapping it opens the league too), and the
+                       labelled Show pill on its own row below, never
+                       a small arrow squeezed against other controls.
+                       Close on the same row inside the open box folds
+                       it back, so a mistaken tap is undone right
+                       where it happened. */
+                    if (!searching && !expandedLeagues.includes(league.key)) {
+                      return (
+                        <div
+                          key={league.key}
+                          className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+                        >
+                          {/* Collapsed picker box is just its
+                              contained header box — the same
+                              tinted header compartment as the
+                              Standings ladders and the My Teams
+                              boxes: league name on its own row,
+                              the labelled Show pill on its own
+                              row below, inside the box. */}
+                          <div className="bg-[var(--surface-alt)] px-4 py-3.5">
+                          <button
+                            type="button"
+                            aria-expanded={false}
+                            aria-label={`Show ${league.label} in the picker`}
+                            onClick={() => expandLeague(league.key)}
+                            className="w-full text-left"
+                          >
+                            <span className="block text-[13px] leading-snug font-black tracking-[0.08em] break-words text-[var(--accent)] uppercase">
+                              {league.label}
+                            </span>
+                          </button>
+                          <div className="mt-3 flex items-center gap-2">
+                            <button
+                              type="button"
+                              aria-expanded={false}
+                              aria-label={`Show ${league.label} in the picker`}
+                              onClick={() => expandLeague(league.key)}
+                              className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 text-[12px] font-bold whitespace-nowrap text-[var(--text)]"
+                            >
+                              Show ⌄
+                            </button>
+                          </div>
+                          </div>
+                        </div>
+                      );
+                    }
+                    const selected = draft[league.key] ?? [];
+                    const allSelected =
+                      teams.length > 0 && teams.every((t) => selected.includes(t));
+                    return (
+                      <div
+                        key={league.key}
+                        className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+                      >
+                        {/* Contained header box at the top — the
+                            same tinted header compartment as the
+                            Standings ladders and the My Teams
+                            boxes: league name on its own full-width
+                            row, controls on their own row below it,
+                            both inside the header box, with the
+                            team chips below the box. Inside the
+                            box the labelled Close pill sits on the
+                            left and Select all is grouped on the
+                            right, so the fold control never sits
+                            squeezed against another button.
+                            (While searching the league renders open
+                            with no Close — clearing the search restores
+                            the reader's opened / collapsed state.) */}
+                        <div className="border-b border-[var(--border)] bg-[var(--surface-alt)] px-4 py-3.5">
+                        <h3 className="text-[13px] leading-snug font-black tracking-[0.08em] break-words text-[var(--accent)] uppercase">
+                          {league.label}
+                        </h3>
+                        <div className="mt-3 flex items-center gap-2">
+                          {!searching && (
+                            <button
+                              type="button"
+                              aria-expanded={true}
+                              aria-label={`Close ${league.label} in the picker`}
+                              onClick={() => collapseLeague(league.key)}
+                              className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 text-[12px] font-bold whitespace-nowrap text-[var(--text)]"
+                            >
+                              Close ⌃
+                            </button>
+                          )}
+                          <div className="ml-auto flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              aria-label={
+                                allSelected
+                                  ? `Deselect all ${league.label} teams`
+                                  : `Select all ${league.label} teams`
+                              }
+                              aria-pressed={allSelected}
+                              onClick={() => toggleSelectAll(league.key, teams)}
+                              className={`inline-flex h-9 shrink-0 items-center justify-center rounded-full border px-3.5 text-[12px] font-bold whitespace-nowrap ${
+                                allSelected
+                                  ? "border-transparent bg-[var(--accent)] text-[var(--accent-ink)]"
+                                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                              }`}
+                            >
+                              {allSelected ? "Deselect all" : "Select all"}
+                            </button>
+                          </div>
+                        </div>
+                        </div>
+                        <div
+                          className="flex flex-wrap gap-1.5 px-3.5 py-3"
+                          role="group"
+                          aria-label={`Pick ${league.label} teams`}
+                        >
+                          {teams.map((t) => {
+                            const on = selected.includes(t);
+                            return (
+                              <button
+                                key={t}
+                                type="button"
+                                aria-pressed={on}
+                                aria-label={`${on ? "Remove" : "Add"} ${t} (${league.label})`}
+                                onClick={() => toggleDraftTeam(league.key, t)}
+                                className={`rounded-full border px-2.5 py-1.5 text-[13px] font-semibold ${
+                                  on
+                                    ? "border-transparent bg-[var(--accent)] font-bold text-[var(--accent-ink)]"
+                                    : "border-[var(--border)] bg-[var(--surface-alt)] text-[var(--text)]"
+                                }`}
+                              >
+                                {t}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ));
+          })()}
+          {/* NO league's fixtures have ever been fetched (a new
+              site before its first scan): the picker above already
+              works off the fallback team lists, and this note says
+              what's missing — the automatic first-load population
+              fills it in, there is no manual refresh. */}
+          {fixtureSets.length > 0 && fixtureSets.every((s) => !s.updatedAt) && (
+            <div className="rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              <p className="text-sm font-semibold">
+                {fetchingLatest
+                  ? "Fetching the latest fixtures…"
+                  : "Fixtures not fetched yet — waiting for first scan"}
+              </p>
+              <p className="mt-0.5 text-[13px] text-[var(--dim)]">
+                {fetchingLatest
+                  ? "The first scan is running — next-game times appear as soon as it lands."
+                  : "Team picks work now; next-game times appear once the first fixtures scan lands."}
+              </p>
+            </div>
+          )}
+          {/* No bottom button row: every league starts collapsed
+              to its title bar above (tap the title to open it,
+              Close inside the box to fold it back), and Save /
+              Cancel live in the sticky bar at the top of the
+              picker, with the picker search. */}
+        </div>
+      )}
+
+      {/* My Teams — auto-categorised by league: one titled box per
+          league with picks, holding that league's teams' next-game
+          lines — or, when every team in the league is picked, just
+          that league's next round. The boxes render in the reader's
+          saved order (each box's up / down buttons), most-enjoyed
+          first. With no picks yet this prompt just points at the
+          picker. */}
+      <div className="mt-7">
+        <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--text)] uppercase">
+          My Teams
+        </h2>
+        {lineGroups.length > 1 && (
+          <p className="mt-1 text-[12px] font-semibold text-[var(--dim)]">
+            Your order — use the arrows on a league to put what you enjoy most first.
           </p>
         )}
-      </div>
-
-      {/* Sponsored slot — a paid placement only, always labelled,
-          never presented as news or a score. */}
-      <div className="mt-10">
-        <SponsoredCard />
+        {lineGroups.length > 0 ? (
+          <div className="mt-2.5 flex flex-col gap-2.5">
+            {lineGroups.map((grp, grpIdx) => (
+              <section
+                key={grp.key}
+                aria-label={`My Teams — ${grp.label}`}
+                className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+              >
+                {/* Contained header box at the top — the SAME little
+                    header box as the Standings ladders (Rik,
+                    2026-12-08: "See how ladders have their own
+                    little box at the top and schedule doesn't.
+                    Tidy schedules so it's like ladders"): the
+                    league name on its own full-width row and the
+                    controls row below it both sit inside this
+                    tinted, separated header compartment, and the
+                    fixture list sits below the box, never flowing
+                    straight out of the header. Inside the box the
+                    labelled Show / Close pill sits on the left,
+                    clearly separated from the green up / red down
+                    circles grouped on the right, so the fold
+                    control is never a tiny arrow squeezed against
+                    the move arrows. */}
+                <div
+                  className={`bg-[var(--surface-alt)] px-4 py-3.5 ${
+                    collapsedMyTeams.has(grp.key)
+                      ? ""
+                      : "border-b border-[var(--border)]"
+                  }`}
+                >
+                <h3 className="text-[16px] leading-snug font-black tracking-wide break-words text-[var(--accent)] uppercase">
+                  {grp.label}
+                </h3>
+                <div className="mt-3 flex items-center gap-2">
+                  {/* Fold / unfold this league's box — the same
+                      labelled Show / Close control as the Standings
+                      ladders. Folding is display only and never
+                      persisted — leaving the page restores every
+                      box to open (the reset rule). The row is the
+                      same tidy control bar as Standings (Rik,
+                      2026-12-08): every control exactly h-9 / 36px
+                      tall — the global button min-height, so the
+                      up / down buttons stay true circles instead
+                      of stretching into tall ovals — on one centre
+                      line with even 8px spacing. */}
+                  <button
+                    type="button"
+                    aria-expanded={!collapsedMyTeams.has(grp.key)}
+                    aria-label={
+                      collapsedMyTeams.has(grp.key)
+                        ? `Show ${grp.label} in My Teams`
+                        : `Close ${grp.label} in My Teams`
+                    }
+                    onClick={() => toggleMyTeamsBox(grp.key)}
+                    className="inline-flex h-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 text-[12px] font-bold whitespace-nowrap text-[var(--text)]"
+                  >
+                    {collapsedMyTeams.has(grp.key) ? "Show ⌄" : "Close ⌃"}
+                  </button>
+                  <div className="ml-auto flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={`Move ${grp.label} up in My Teams`}
+                      disabled={grpIdx === 0}
+                      onClick={() => moveMyTeamsGroup(grp.key, -1)}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#1e9e4a] text-[14px] font-black text-white disabled:opacity-35"
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Move ${grp.label} down in My Teams`}
+                      disabled={grpIdx === lineGroups.length - 1}
+                      onClick={() => moveMyTeamsGroup(grp.key, 1)}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d63a2f] text-[14px] font-black text-white disabled:opacity-35"
+                    >
+                      ↓
+                    </button>
+                  </div>
+                </div>
+                </div>
+                {/* Fixture list below the header box — in the
+                    card body, separated from the header box by
+                    its bottom border, exactly as the ladder
+                    table sits below the Standings header box. */}
+                {!collapsedMyTeams.has(grp.key) && (
+                <div className="expand-fade px-3 py-3">
+                {grp.mode === "teams" ? (
+                  <ul className="divide-y divide-[var(--border)]">
+                    {grp.lines.map((line) => (
+                      <li
+                        key={line.lineKey}
+                        className="py-1.5 text-[13px] leading-snug font-semibold break-words"
+                      >
+                        <span>{line.matchup}</span>
+                        {line.when ? (
+                          <>
+                            {" — "}
+                            <span className="whitespace-nowrap text-[12px] font-semibold text-[var(--dim)]">
+                              {line.when}
+                            </span>
+                          </>
+                        ) : null}
+                        {line.status ? <span>{` — ${line.status}`}</span> : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="mt-0.5">
+                    {grp.note ? (
+                      <>
+                        <p className="text-[11px] font-semibold text-[var(--dim)]">
+                          Every team picked — next round
+                        </p>
+                        <p className="py-1.5 text-[13px] font-semibold">{grp.note}</p>
+                      </>
+                    ) : (
+                      grp.fixtureGroups.map((fg) => (
+                        <div key={fg.label}>
+                          <p className="text-[11px] font-semibold text-[var(--dim)]">
+                            Every team picked — next round · {fg.label}
+                          </p>
+                          <ul className="mt-0.5 divide-y divide-[var(--border)]">
+                            {fg.games.map((game, gi) => (
+                              <li
+                                key={`${game.homeTeam}::${game.awayTeam}::${game.startUtc}::${gi}`}
+                                className="flex items-baseline gap-2 py-1 text-[13px] leading-snug font-semibold"
+                              >
+                                <span className="min-w-0 flex-1 break-words">
+                                  {game.homeTeam}{" "}
+                                  <span className="font-semibold text-[var(--dim)]">v</span>{" "}
+                                  {game.awayTeam}
+                                </span>
+                                <span className="ml-auto shrink-0 text-[11px] font-semibold whitespace-nowrap text-[var(--dim)]">
+                                  {homeGameWhenLabel(game.startUtc)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+                </div>
+                )}
+              </section>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-2 text-base font-semibold text-[var(--dim)]">
+            Pick teams to highlight your games
+          </p>
+        )}
       </div>
     </div>
   );
 }
 
-function FixtureGameRow({ game }: { game: FixtureGame }) {
+function FixtureGameRow({ game, highlight }: { game: FixtureGame; highlight?: boolean }) {
   return (
-    <div className="border-b border-[var(--border)] px-3.5 py-2.5 last:border-b-0">
+    <div
+      className={`border-b border-[var(--border)] px-3.5 py-2.5 last:border-b-0 ${
+        highlight ? "bg-[var(--surface-alt)]" : ""
+      }`}
+    >
       <p className="text-[14px] leading-snug font-bold">
         {game.homeTeam} <span className="font-semibold text-[var(--dim)]">v</span> {game.awayTeam}
+        {highlight && (
+          <span className="ml-2 rounded-full bg-[var(--accent)] px-2 py-0.5 align-middle text-[9px] font-black tracking-widest text-[var(--accent-ink)] uppercase">
+            Your team
+          </span>
+        )}
       </p>
       <p className="mt-0.5 text-[12px] text-[var(--dim)]">
         {fixtureWhenLabel(game.startUtc)}
@@ -5364,9 +7037,6 @@ function FixturesView({
   loading,
   error,
   onRetry,
-  onRefresh,
-  refreshing,
-  refreshError,
   focusKey,
   onFocus,
   onBack,
@@ -5377,13 +7047,6 @@ function FixturesView({
   loading: boolean;
   error: boolean;
   onRetry: () => void;
-  /* Manual refresh — runs the real cache refresh (not just a
-     re-read), so a set that has never been fetched can be fetched
-     on demand; a failure shows as an error line, not a stuck
-     "Not fetched yet". */
-  onRefresh: () => void;
-  refreshing: boolean;
-  refreshError: string | null;
   focusKey: string | null;
   onFocus: (key: string | null) => void;
   onBack?: () => void;
@@ -5394,8 +7057,7 @@ function FixturesView({
 
   if (selected) {
     const hasGames = selected.upcoming.length > 0 || selected.results.length > 0;
-    const selectedSportLabel =
-      FEED_PILLS.find((p) => p.id === selected.key)?.label ?? backLabel ?? "Back to News";
+    const selectedSportLabel = LEAGUE_LABELS[selected.key] ?? backLabel ?? "Back to News";
     return (
       <div>
         {onBack && (
@@ -5409,7 +7071,7 @@ function FixturesView({
         >
           ← All fixtures
         </button>
-        <h1 className="mt-4 text-2xl font-black tracking-wide uppercase">
+        <h1 className="mt-4 text-2xl font-black tracking-wide text-[var(--accent)] uppercase">
           {selected.label}
         </h1>
         <p className="mt-1 text-[13px] text-[var(--dim)]">{updatedAgoLabel(selected.updatedAt)}</p>
@@ -5422,36 +7084,26 @@ function FixturesView({
                   Fixtures not fetched yet
                 </p>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
-                  Waiting for the first scan — or fetch them right now.
+                  Waiting for the first scan — fixtures update on Tuesday and Friday at 6am Adelaide.
                 </p>
-                <button
-                  type="button"
-                  aria-label="Refresh now — fetch the latest fixtures"
-                  onClick={onRefresh}
-                  disabled={refreshing}
-                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)] disabled:opacity-60"
-                >
-                  {refreshing ? "Refreshing…" : "Refresh now"}
-                </button>
-                {refreshError && (
-                  <p role="alert" className="mt-3 text-sm font-semibold text-red-300">
-                    {refreshError}
-                  </p>
-                )}
+              </>
+            ) : OUT_OF_SEASON_KEYS.has(selected.key) ? (
+              <>
+                <p className="text-lg font-black tracking-wide uppercase">
+                  No fixtures — out of season
+                </p>
+                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                  This competition is out of season. Its fixtures appear here when the next edition is scheduled.
+                </p>
               </>
             ) : (
               <>
                 <p className="text-lg font-black tracking-wide uppercase">
-                  These fixtures haven't loaded yet
+                  No games scheduled right now
                 </p>
-                <button
-                  type="button"
-                  aria-label="Retry loading the fixtures"
-                  onClick={onRetry}
-                  className="mt-4 rounded-full bg-[var(--accent)] px-5 py-2.5 font-semibold text-[var(--accent-ink)]"
-                >
-                  Try again
-                </button>
+                <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
+                  This league has no upcoming games or results in the current cache.
+                </p>
               </>
             )}
           </div>
@@ -5482,25 +7134,9 @@ function FixturesView({
   return (
     <div>
       {onBack && <StickyBackBar label={backLabel ?? "Back to News"} onBack={onBack} stickyTop={stickyTop} />}
-      <div className="flex items-start justify-between gap-3">
-        <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
-          Fixtures
-        </h1>
-        <button
-          type="button"
-          aria-label="Refresh now — fetch the latest fixtures"
-          onClick={onRefresh}
-          disabled={refreshing}
-          className="shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2 text-sm font-bold text-[var(--accent)] disabled:opacity-60"
-        >
-          {refreshing ? "Refreshing…" : "Refresh now"}
-        </button>
-      </div>
-      {refreshError && (
-        <p role="alert" className="mt-2 text-sm font-semibold text-red-300">
-          {refreshError}
-        </p>
-      )}
+      <h1 className="pt-1 text-2xl font-black tracking-wide uppercase">
+        Fixtures
+      </h1>
       {loading && sets.length === 0 ? (
         <p className="py-16 text-center text-[var(--dim)]">Loading the fixtures…</p>
       ) : error && sets.length === 0 ? (
@@ -5516,35 +7152,54 @@ function FixturesView({
           </button>
         </div>
       ) : (
-        <div className="mt-4 flex flex-col gap-3">
-          {sets.map((set) => (
-            <div key={set.key} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5">
-              <button
-                type="button"
-                aria-label={`Open the full fixtures: ${set.label}`}
-                onClick={() => onFocus(set.key)}
-                className="block w-full text-left"
-              >
-                <span className="flex items-center justify-between gap-3">
-                  <span className="text-[16px] font-black tracking-wide uppercase">
-                    {set.label}
-                  </span>
-                  <span aria-hidden className="shrink-0 text-[var(--accent)]">
-                    →
-                  </span>
-                </span>
-              </button>
-              <p className="mt-1 text-[12px] text-[var(--dim)]">
-                {updatedAgoLabel(set.updatedAt)}
-                {set.upcoming.length > 0
-                  ? ` · ${set.upcoming.length} upcoming`
-                  : set.results.length > 0
-                    ? " · season complete"
-                    : ""}
-                {set.results.length > 0 ? ` · ${set.results.length} results` : ""}
-              </p>
-            </div>
-          ))}
+        /* Grouped by sport family, leagues alphabetical inside
+           each group, exactly like the standings list. */
+        <div className="mt-4 flex flex-col gap-5">
+          {SPORT_GROUPS.map((g) => {
+            const groupSets = g.leagues
+              .map((l) => sets.find((x) => x.key === l.key))
+              .filter((x): x is FixtureSet => !!x);
+            if (groupSets.length === 0) return null;
+            return (
+              <section key={g.id} aria-label={`${g.label} fixtures`}>
+                <h2 className="text-[13px] font-black tracking-[0.16em] text-[var(--accent)] uppercase">
+                  {g.label}
+                </h2>
+                <div className="mt-2 flex flex-col gap-3">
+                  {groupSets.map((set) => (
+                    <div key={set.key} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5">
+                      <button
+                        type="button"
+                        aria-label={`Open the full fixtures: ${set.label}`}
+                        onClick={() => onFocus(set.key)}
+                        className="block w-full text-left"
+                      >
+                        <span className="flex items-start justify-between gap-3">
+                          <span className="min-w-0 flex-1 text-[16px] leading-snug font-black tracking-wide break-words text-[var(--accent)] uppercase">
+                            {set.label}
+                          </span>
+                          <span aria-hidden className="shrink-0 text-[var(--accent)]">
+                            →
+                          </span>
+                        </span>
+                      </button>
+                      <p className="mt-1 text-[12px] text-[var(--dim)]">
+                        {updatedAgoLabel(set.updatedAt)}
+                        {set.upcoming.length > 0
+                          ? ` · ${set.upcoming.length} upcoming`
+                          : set.results.length > 0
+                            ? " · season complete"
+                            : OUT_OF_SEASON_KEYS.has(set.key) && set.updatedAt
+                              ? " · out of season"
+                              : ""}
+                        {set.results.length > 0 ? ` · ${set.results.length} results` : ""}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            );
+          })}
         </div>
       )}
     </div>
@@ -5552,374 +7207,8 @@ function FixturesView({
 }
 
 /* ------------------------------------------------------------------ */
-/* Sport pills — the shared AFL / AFLW / BBL / EPL row for Home   */
-/* Play. One row, no scrolling, sticky under the header. Dark pill,   */
-/* grey text; the active pill gets gold text and a thin gold border.  */
-/* ------------------------------------------------------------------ */
-
-function SportPills({
-  active,
-  onPick,
-  stickyTop,
-  unread,
-}: {
-  active: FeedPillId;
-  onPick: (pill: FeedPillId) => void;
-  stickyTop?: number;
-  /* Sports with stories newer than the reader's last visit — each
-     carries a small gold dot until it is visited. */
-  unread?: ReadonlySet<FeedPillId>;
-}) {
-  return (
-    <div className="sticky z-20 -mx-4 bg-[var(--bg)] px-4 pt-3 pb-2" style={{ top: stickyTop ?? 0 }}>
-      <div className="grid grid-cols-5 gap-2" role="group" aria-label="Choose a sport">
-        {FEED_PILLS.map((pill) => {
-          const hasUnread = unread?.has(pill.id) ?? false;
-          return (
-            <button
-              key={pill.id}
-              type="button"
-              aria-label={hasUnread ? `Show ${pill.label} — new stories since your last visit` : `Show ${pill.label}`}
-              aria-pressed={active === pill.id}
-              onClick={() => onPick(pill.id)}
-              className={`relative rounded-full border px-2 py-2 text-sm font-black tracking-wide ${
-                active === pill.id
-                  ? "border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)]"
-                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
-              }`}
-            >
-              {pill.label}
-              {hasUnread && (
-                <span
-                  aria-hidden
-                  className="absolute top-1 right-2 h-2 w-2 rounded-full bg-[var(--accent)]"
-                />
-              )}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-/* The logo's swoosh as a subtle divider motif — a faint curved gold
-   line, used sparingly (Play section breaks). */
-function SwooshDivider() {
-  return (
-    <svg aria-hidden viewBox="0 0 320 14" className="mx-auto w-44" fill="none">
-      <path
-        d="M4 11 C 90 3, 230 3, 316 11"
-        stroke="var(--gold-deep)"
-        strokeWidth="1.5"
-        opacity="0.45"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Play — all the fun content, separated from the news: the same      */
-/* sport pills as Home, then Today's Poll (one live poll per sport),  */
-/* Daily Trivia (answer behind a Reveal button) and the Throwback     */
-/* (one per week, with the older throwbacks archived underneath).    */
-/* The poll records only the reader's own pick on this device — no    */
-/* invented vote totals. Scores are allowed here: Play is behind a   */
-/* tap, never on Home.                                                */
-/* ------------------------------------------------------------------ */
-
-const TRIVIA_STORAGE_KEY = "chipkickmedia-trivia-answered-v1";
-
-function PlayView({
-  pill,
-  onPickPill,
-  stickyTop,
-  unread,
-}: {
-  pill: FeedPillId;
-  onPickPill: (pill: FeedPillId) => void;
-  stickyTop?: number;
-  unread?: ReadonlySet<FeedPillId>;
-}) {
-  const set = EVERGREEN[pill];
-  const pillLabel = FEED_PILLS.find((p) => p.id === pill)?.label ?? pill.toUpperCase();
-  /* Trivia "You answered" state — persisted per sport on this
-     device, so the answer (and the fact you answered) is still
-     there on a revisit; it never resets. */
-  const [answered, setAnswered] = useState<boolean>(() => {
-    try {
-      const raw = window.localStorage.getItem(TRIVIA_STORAGE_KEY);
-      const parsed: unknown = raw ? JSON.parse(raw) : null;
-      if (parsed && typeof parsed === "object") {
-        return (parsed as Record<string, unknown>)[pill] === true;
-      }
-    } catch {
-      /* fall through to not answered yet */
-    }
-    return false;
-  });
-  const [revealed, setRevealed] = useState(answered);
-  const revealTrivia = () => {
-    setRevealed(true);
-    setAnswered(true);
-    try {
-      const raw = window.localStorage.getItem(TRIVIA_STORAGE_KEY);
-      const parsed: unknown = raw ? JSON.parse(raw) : null;
-      const prev: Record<string, unknown> =
-        parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-      window.localStorage.setItem(TRIVIA_STORAGE_KEY, JSON.stringify({ ...prev, [pill]: true }));
-    } catch {
-      /* private mode etc. — the answer just won't persist */
-    }
-  };
-  /* Throwback archive months start collapsed; tapping a month
-     opens just that month's throwbacks. */
-  const [openMonths, setOpenMonths] = useState<ReadonlySet<string>>(new Set());
-  const toggleMonth = (month: string) => {
-    setOpenMonths((prev) => {
-      const next = new Set(prev);
-      if (next.has(month)) next.delete(month);
-      else next.add(month);
-      return next;
-    });
-  };
-  const archiveMonths = useMemo(() => {
-    const groups: Array<{ month: string; items: EvergreenSet["throwbackArchive"] }> = [];
-    for (const item of set.throwbackArchive) {
-      const g = groups.find((x) => x.month === item.month);
-      if (g) g.items.push(item);
-      else groups.push({ month: item.month, items: [item] });
-    }
-    return groups;
-  }, [set]);
-  const [pick, setPick] = useState<string | null>(() => {
-    try {
-      const raw = window.localStorage.getItem(EVERGREEN_POLL_STORAGE_KEY);
-      const parsed: unknown = raw ? JSON.parse(raw) : null;
-      if (parsed && typeof parsed === "object") {
-        const v = (parsed as Record<string, unknown>)[pill];
-        return typeof v === "string" ? v : null;
-      }
-    } catch {
-      /* fall through to no pick yet */
-    }
-    return null;
-  });
-  const [selection, setSelection] = useState<string | null>(pick);
-  const [changingVote, setChangingVote] = useState(false);
-  const [pollHint, setPollHint] = useState(false);
-
-  const voted = pick !== null && !changingVote;
-
-  const vote = () => {
-    if (!selection) {
-      setPollHint(true);
-      return;
-    }
-    setPollHint(false);
-    setPick(selection);
-    setChangingVote(false);
-    try {
-      const raw = window.localStorage.getItem(EVERGREEN_POLL_STORAGE_KEY);
-      const parsed: unknown = raw ? JSON.parse(raw) : null;
-      const prev: Record<string, unknown> =
-        parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-      window.localStorage.setItem(EVERGREEN_POLL_STORAGE_KEY, JSON.stringify({ ...prev, [pill]: selection }));
-    } catch {
-      /* private mode etc. — the pick just won't persist */
-    }
-  };
-
-  const cardShell = "overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]";
-  const sectionLabel = "text-[13px] font-black tracking-[0.16em] text-[var(--text)] uppercase";
-
-  return (
-    <div>
-      <SportPills active={pill} onPick={onPickPill} stickyTop={stickyTop} unread={unread} />
-
-      <div className="pt-1 pb-1">
-        <h1 className="text-2xl font-black tracking-wide uppercase">Play — {pillLabel}</h1>
-      </div>
-
-      {/* Today's Poll — one live poll at a time for this sport. */}
-      <section aria-label={`Today's ${pillLabel} poll`} className="mt-2">
-        <h2 className={sectionLabel}>Today's Poll</h2>
-        <article className={`${cardShell} mt-2 px-3.5 py-3`}>
-          <h3 className="text-[17px] leading-snug font-black tracking-wide uppercase">{set.pollQuestion}</h3>
-          <div className="mt-3 flex flex-col gap-2" role="group" aria-label={set.pollQuestion}>
-            {set.pollOptions.map((option) => {
-              const isPick = voted && pick === option;
-              const isSelected = !voted && selection === option;
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  aria-label={voted ? `${option}${isPick ? " — your pick" : ""}` : `Choose ${option}`}
-                  aria-pressed={isPick || isSelected}
-                  onClick={() => {
-                    if (voted) return;
-                    setSelection(option);
-                    setPollHint(false);
-                  }}
-                  className={`rounded-full px-3.5 py-2 text-left text-[13px] font-bold ${
-                    isPick
-                      ? "border border-[var(--accent)] text-[var(--accent)]"
-                      : isSelected
-                        ? "border border-[var(--accent)] bg-[var(--surface-alt)]"
-                        : "border border-[var(--border)] bg-[var(--surface-alt)]"
-                  }`}
-                >
-                  {option}
-                  {isPick && <span className="ml-2 text-[11px] font-black uppercase">Your pick</span>}
-                </button>
-              );
-            })}
-          </div>
-          {voted ? (
-            <div className="mt-3 flex flex-wrap items-center gap-3">
-              <span className="rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
-                You voted
-              </span>
-              <p className="text-[13px] font-bold text-[var(--accent)]">Vote counted — thanks for playing.</p>
-              <button
-                type="button"
-                aria-label="Change your poll vote"
-                onClick={() => {
-                  setSelection(pick);
-                  setChangingVote(true);
-                }}
-                className="text-[12px] font-bold text-[var(--dim)] underline underline-offset-4"
-              >
-                Change vote
-              </button>
-            </div>
-          ) : (
-            <>
-              <button
-                type="button"
-                aria-label={`Vote in today's ${pillLabel} poll`}
-                onClick={vote}
-                className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-[var(--accent-ink)]"
-              >
-                Vote
-              </button>
-              {pollHint && (
-                <p role="alert" className="mt-2 text-[12px] font-bold text-[var(--accent)]">
-                  Pick an option first, then vote.
-                </p>
-              )}
-            </>
-          )}
-        </article>
-      </section>
-
-      <div className="my-4">
-        <SwooshDivider />
-      </div>
-
-      {/* Daily Trivia — one question a day, answer behind Reveal.
-          Once answered, the "You answered" state and the answer
-          itself stay put on every revisit. */}
-      <section aria-label={`Daily ${pillLabel} trivia`}>
-        <h2 className={sectionLabel}>Daily Trivia</h2>
-        <article className={`${cardShell} mt-2 px-3.5 py-3`}>
-          <h3 className="text-[17px] leading-snug font-black tracking-wide uppercase">{set.triviaQuestion}</h3>
-          {answered && (
-            <span className="mt-2 inline-block rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[11px] font-black text-[var(--accent-ink)] uppercase">
-              You answered
-            </span>
-          )}
-          {revealed ? (
-            <>
-              <p className="expand-fade mt-2 text-[13px] leading-relaxed text-[var(--dim)]">{set.triviaAnswer}</p>
-              <button
-                type="button"
-                aria-label="Hide the trivia answer"
-                onClick={() => setRevealed(false)}
-                className="mt-3 rounded-full border border-[var(--border)] bg-[var(--surface-alt)] px-4 py-2 text-[13px] font-bold text-[var(--accent)]"
-              >
-                Hide answer
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              aria-label={answered ? "Show the trivia answer again" : "Reveal the trivia answer"}
-              onClick={revealTrivia}
-              className="mt-3 rounded-full bg-[var(--accent)] px-5 py-2 text-sm font-bold text-[var(--accent-ink)]"
-            >
-              {answered ? "Show answer" : "Reveal answer"}
-            </button>
-          )}
-        </article>
-      </section>
-
-      <div className="my-4">
-        <SwooshDivider />
-      </div>
-
-      {/* Throwback — this week's, with the older ones archived
-          underneath. */}
-      <section aria-label={`${pillLabel} throwbacks`}>
-        <h2 className={sectionLabel}>Throwback</h2>
-        <article className={`${cardShell} mt-2 px-3.5 py-3`}>
-          <span className="rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-0.5 text-[10px] font-black tracking-widest text-[var(--dim)] uppercase">
-            {set.throwbackTag}
-          </span>
-          <h3 className="mt-2 text-[17px] leading-snug font-black tracking-wide uppercase">{set.throwbackTitle}</h3>
-          <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--dim)]">{set.throwbackBody}</p>
-        </article>
-
-        <h3 className="mt-4 text-[11px] font-black tracking-[0.16em] text-[var(--dim)] uppercase">
-          Throwback archive
-        </h3>
-        {/* Older throwbacks sit collapsed, grouped by month — tap a
-            month to open just that month's cards. */}
-        <div className="mt-2 flex flex-col gap-2">
-          {archiveMonths.map((group) => {
-            const open = openMonths.has(group.month);
-            const regionId = `throwback-archive-${pill}-${group.month.replace(/\s+/g, "-")}`;
-            return (
-              <div key={group.month} className={`${cardShell} bg-[var(--surface-alt)]`}>
-                <button
-                  type="button"
-                  aria-label={`${open ? "Collapse" : "Expand"} the ${group.month} throwback archive — ${group.items.length} ${group.items.length === 1 ? "throwback" : "throwbacks"}`}
-                  aria-expanded={open}
-                  aria-controls={regionId}
-                  onClick={() => toggleMonth(group.month)}
-                  className="flex w-full items-center justify-between gap-3 px-3.5 py-3 text-left"
-                >
-                  <span className="text-[13px] font-black tracking-wide uppercase">{group.month}</span>
-                  <span className="text-[12px] font-bold text-[var(--dim)]">
-                    {group.items.length} {group.items.length === 1 ? "throwback" : "throwbacks"} {open ? "⌃" : "⌄"}
-                  </span>
-                </button>
-                {open && (
-                  <div id={regionId} className="expand-fade flex flex-col gap-3 px-3.5 pb-3">
-                    {group.items.map((item) => (
-                      <article key={item.title} className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3">
-                        <span className="rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-0.5 text-[10px] font-black tracking-widest text-[var(--dim)] uppercase">
-                          {item.tag}
-                        </span>
-                        <h4 className="mt-2 text-[15px] leading-snug font-black tracking-wide uppercase">{item.title}</h4>
-                        <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">{item.body}</p>
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </section>
-    </div>
-  );
-}
-
-/* ------------------------------------------------------------------ */
 /* Podcasts view — the home of every free podcast in the app, reached  */
-/* from the Podcasts button in the footer nav. Episodes play          */
+/* from the Listen (headphones) button in the header. Episodes play   */
 /* in-app from each show's own feed. ChipKickMedia is not affiliated  */
 /* with any show —                                                     */
 /* all credit and subscriptions go to the creators themselves.        */
@@ -5930,6 +7219,221 @@ function PlayView({
 function byShowName(a: PodcastShow, b: PodcastShow): number {
   const key = (name: string) => name.replace(/^the\s+/i, "");
   return key(a.name).localeCompare(key(b.name), "en-AU", { sensitivity: "base" });
+}
+
+/* ------------------------------------------------------------------ */
+/* Listen — live radio (ABC Sport), podcasts and official           */
+/* highlights in one tab. The Live card sits on top, the podcasts   */
+/* below it exactly as they were, and the Watch row underneath.     */
+/* Radio is ABC Sport ONLY, streamed direct from the ABC to the     */
+/* listener's device through the one shared mini player — the app   */
+/* never hosts, records or caches it, and starting a podcast stops  */
+/* the radio (and the other way round) because both ride the same   */
+/* player. The card never claims ABC will broadcast a particular    */
+/* match: its "next fixture" line comes from the app's own cached   */
+/* fixtures for the reader's selected sports and says so.           */
+/* ------------------------------------------------------------------ */
+
+function LiveRadioCard({
+  station,
+  playing,
+  error,
+  onPlayToggle,
+  nextFixture,
+}: {
+  station: RadioStation;
+  playing: boolean;
+  /* A stream error for this station, if the last play attempt failed. */
+  error: boolean;
+  onPlayToggle: () => void;
+  /* The next fixture across the reader's selected sports, from
+     the fixtures cache — leagueLabel "BBL" (rendered in gold) and
+     rest "Strikers v Heat, Fri 12 Dec, 7:15 pm". */
+  nextFixture: { leagueLabel: string; rest: string } | null;
+}) {
+  return (
+    <section aria-label="Live radio — ABC Sport" className="pt-3">
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-4">
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
+            {playing ? (
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-red-600 px-2 py-0.5 text-[9px] font-black tracking-widest text-white uppercase">
+                  <span aria-hidden className="h-1.5 w-1.5 animate-pulse rounded-full bg-white" />
+                  Live
+                </span>
+                <p className="mt-2 text-lg leading-tight font-black tracking-wide uppercase">
+                  ABC Sport — Live Now
+                </p>
+              </>
+            ) : (
+              <p className="text-lg leading-tight font-black tracking-wide uppercase">ABC Sport</p>
+            )}
+            {error ? (
+              <p role="alert" className="mt-1 text-sm font-semibold text-red-300">
+                Couldn&rsquo;t play — stream unavailable. Tap play to try again.
+              </p>
+            ) : playing ? (
+              <p className="mt-1 text-sm text-[var(--dim)]">{station.covers}</p>
+            ) : nextFixture ? (
+              <>
+                <p className="mt-1 text-sm">
+                  Next fixture:{" "}
+                  <span className="font-black text-[var(--accent)]">{nextFixture.leagueLabel}</span>
+                  {" — "}
+                  {nextFixture.rest}
+                </p>
+                <p className="mt-0.5 text-[12px] leading-snug text-[var(--dim)]">
+                  What ABC Sport broadcasts live varies — that&rsquo;s the next fixture in your
+                  sports, not a confirmed ABC broadcast.
+                </p>
+              </>
+            ) : (
+              <p className="mt-1 text-sm text-[var(--dim)]">{station.covers}</p>
+            )}
+            <p className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
+              <a
+                href={station.websiteUrl}
+                target="_blank"
+                rel="noreferrer"
+                aria-label="Check the ABC Sport schedule on the ABC website (opens in a new tab)"
+                className="font-bold text-[var(--accent)] underline underline-offset-4"
+              >
+                Check ABC schedule ↗
+              </a>
+              <span className="text-[var(--dim)]">Streams direct from the ABC to your device.</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label={playing ? `Pause ${station.name}` : `Play ${station.name} — live radio`}
+            onClick={onPlayToggle}
+            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-ink)]"
+          >
+            {playing ? <PauseIcon /> : <PlayIcon />}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/* Watch — official highlights, link-out only. A card is the
+   publisher's own headline, source and link in the news-card style;
+   nothing is hosted, embedded or thumbnailed here. Only the
+   reader's selected leagues appear, and a league with no current
+   highlights says so plainly — no link is ever invented. */
+function WatchSection({ selectedKeys }: { selectedKeys: string[] }) {
+  const highlightsQuery = useQuery({
+    queryKey: ["highlights"],
+    queryFn: () => api.getHighlights({}),
+    staleTime: 10 * 60 * 1000,
+  });
+  const sports = highlightsQuery.data?.sports ?? [];
+  return (
+    <section aria-label="Watch — official highlights" className="mt-10">
+      <h2 className="text-[13px] font-black tracking-[0.16em] uppercase">
+        Watch — Official Highlights
+      </h2>
+      <div className="mt-3 flex flex-col gap-5">
+        {SPORT_GROUPS.flatMap((group) =>
+          group.leagues
+            .filter((league) => selectedKeys.includes(league.key))
+            .map((league) => {
+              const items = sports.find((s) => s.key === league.key)?.items ?? [];
+              return (
+                <div key={league.key}>
+                  <h3 className="text-[11px] font-black tracking-[0.14em] text-[var(--accent)] uppercase">
+                    {league.label}
+                  </h3>
+                  {highlightsQuery.isPending ? (
+                    <p className="mt-1.5 text-sm text-[var(--dim)]">Loading highlights…</p>
+                  ) : highlightsQuery.isError ? (
+                    <p className="mt-1.5 text-sm text-[var(--dim)]">No highlights right now</p>
+                  ) : items.length === 0 ? (
+                    <p className="mt-1.5 text-sm text-[var(--dim)]">No highlights right now</p>
+                  ) : (
+                    <div className="mt-2 flex flex-col gap-2.5">
+                      {items.map((item) => (
+                        <a
+                          key={item.url}
+                          href={item.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label={`Watch highlights on ${item.sourceName}: ${item.headline} (opens in a new tab)`}
+                          className="block rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3"
+                        >
+                          <span className="block text-[15px] leading-snug font-black tracking-wide uppercase">
+                            {item.headline}
+                          </span>
+                          <span className="mt-1 block text-[12px] text-[var(--dim)]">
+                            via {item.sourceName} ·{" "}
+                            <span className="text-[var(--accent)]">{newsAgoLabel(item.publishedAt)}</span>
+                          </span>
+                          <span className="mt-2 inline-block text-[12px] font-bold text-[var(--accent)]">
+                            Watch →
+                          </span>
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            }),
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ListenView({
+  station,
+  radioPlaying,
+  radioError,
+  onPlayRadio,
+  nextFixture,
+  player,
+  highlightNew,
+  focusShowId,
+  onSearchFocusChange,
+  stickyTop,
+  selectedKeys,
+}: {
+  station: RadioStation | null;
+  radioPlaying: boolean;
+  radioError: boolean;
+  onPlayRadio: (station: RadioStation) => void;
+  nextFixture: { leagueLabel: string; rest: string } | null;
+  player: PlayerControls;
+  highlightNew: Record<string, string>;
+  focusShowId: string | null;
+  onSearchFocusChange: (focused: boolean) => void;
+  stickyTop: number;
+  selectedKeys: string[];
+}) {
+  return (
+    <div>
+      {station && (
+        <LiveRadioCard
+          station={station}
+          playing={radioPlaying}
+          error={radioError}
+          onPlayToggle={() => onPlayRadio(station)}
+          nextFixture={nextFixture}
+        />
+      )}
+      <div className="mt-6">
+        <PodcastsView
+          player={player}
+          highlightNew={highlightNew}
+          focusShowId={focusShowId}
+          onSearchFocusChange={onSearchFocusChange}
+          stickyTop={stickyTop}
+        />
+      </div>
+      <WatchSection selectedKeys={selectedKeys} />
+    </div>
+  );
 }
 
 function PodcastsView({
@@ -5980,8 +7484,8 @@ function PodcastsView({
       if (pending) setSportTab(pending.value);
     }, 110);
   };
-  /* Sport tab switch = top, always (same override as the Home and
-     Play pills): switching to a different sport's shelf scrolls to
+  /* Sport tab switch = top, always (same override as the Home
+     pills): switching to a different sport's shelf scrolls to
      the very top of that tab — the previous tab's scroll position
      is never carried over. The first render is skipped (the view
      has just opened where its navigation put it); every later tab
@@ -6182,6 +7686,10 @@ function PodcastShowCard({
     enabled: expanded,
     staleTime: 10 * 60 * 1000,
   });
+  /* A stalled episode feed must not sit on "Loading episodes…"
+     forever — after 10 seconds it drops to the same error state
+     as a failed feed, with its Try again. */
+  const episodesStuck = usePendingTimeout(query.isPending, 10000);
   const episodes = query.data?.episodes ?? [];
   const queue = episodes.map((ep) => episodeTrack(show, ep));
   const regionId = `podcast-episodes-${show.id}`;
@@ -6274,9 +7782,9 @@ function PodcastShowCard({
           >
             ← Back to Podcasts
           </button>
-          {query.isPending ? (
+          {query.isPending && !episodesStuck ? (
             <p className="py-3 text-sm text-[var(--dim)]">Loading episodes…</p>
-          ) : query.isError ? (
+          ) : query.isError || episodesStuck ? (
             <div className="py-2">
               <p className="text-sm text-[var(--dim)]">The feed didn't load.</p>
               <button

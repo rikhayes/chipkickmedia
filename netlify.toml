@@ -42,8 +42,13 @@
 # it never calls the upstream APIs from the browser.
 #
 # Set the FOOTBALL_DATA_API_KEY environment variable in the Netlify
-# site settings (never in code) and the EPL ladder + fixtures switch
-# from the TheSportsDB fallback to football-data.org automatically.
+# site settings (never in code) and the football-data.org leagues
+# (Premier League, Champions League) switch from the TheSportsDB
+# fallback to football-data.org automatically. Set API_FOOTBALL_KEY
+# the same way for the API-Football leagues (A-League Men,
+# A-League Women only) — free tier 100 requests/day; the scan rule
+# above uses ~3/day. Without it those two leagues simply keep
+# their last cache.
 # The Request Invoice function also needs GMAIL_CLIENT_ID,
 # GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN in the site settings.
 [functions]

@@ -60,8 +60,21 @@ async function postJson(url, payload) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
+      /* Hard timeout: without one, a stalled function invocation
+         or a dead connection on flaky mobile data leaves the
+         fetch pending forever — React Query never settles, and
+         the app sat on its "Loading…" screen indefinitely (the
+         stuck first-load bug, 2026-12-08). 20 seconds is far
+         beyond any healthy read of the Blobs caches; the refresh
+         actions are the only slow calls, and when one times out
+         the app's first-load error state offers a Try again while
+         the scheduled scans keep filling the caches. */
+      signal: AbortSignal.timeout(20000),
     });
-  } catch {
+  } catch (err) {
+    if (err && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new SpaceActionError("The server took too long to respond — please try again.", 0);
+    }
     throw new SpaceActionError("Could not reach the server — please try again.", 0);
   }
   const body = await res.json().catch(() => null);

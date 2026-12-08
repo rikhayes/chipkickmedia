@@ -19,9 +19,11 @@
  *   refreshAllCaches run the three refresh functions in-process
  *   (the same modules the scheduled twins run — identical code,
  *   identical Blobs writes) and answer with the Muse actions'
- *   { updated, failed } shape. This backs the app's "Refresh now"
- *   button, so a brand-new site can fill its caches on demand
- *   instead of waiting for the first scheduled scan.
+ *   { updated, failed } shape. This backs the app's AUTOMATIC
+ *   first-load population only — there is no manual refresh
+ *   button anywhere in the app — so a brand-new site can fill
+ *   its caches on first load instead of waiting for the first
+ *   scheduled scan.
  * - getPodcastEpisodes / getPodcastLatestEpisodes fetch the shows'
  *   own public RSS feeds server-side (the browser cannot, CORS)
  *   and return the latest episodes; audio itself streams direct
@@ -39,18 +41,20 @@
  *
  * A cache file that has not been written yet (a brand-new site
  * before its first scheduled run) is refreshed on the spot: the
- * read runs that cache's refresh function in-process first, then
- * serves what it wrote, so a first load populates itself. Only if
- * that refresh also fails does the read fall back to empty ladders
- * / fixture sets / sports with a null updatedAt — the app's honest
- * empty state with its own retry, never an error page. The app
- * likewise triggers refreshAllCaches itself on first load when a
- * cache has never been fetched.
+ * read starts that cache's refresh function in-process and waits
+ * for it for at most 9 seconds (see refreshWithDeadline — a full
+ * fixtures sweep takes far longer than any read may block), then
+ * serves whatever the cache holds. Only if the cache is still
+ * empty does the read fall back to empty ladders / fixture sets /
+ * sports with a null updatedAt — the app's honest empty state
+ * with its own retry, never an error page, and never an endless
+ * wait. The app likewise triggers refreshAllCaches itself on
+ * first load when a cache has never been fetched.
  */
 import { getStore } from "@netlify/blobs";
 import runStandings from "./standings.js";
 import runFixtures from "./fixtures.js";
-import runNews from "./news.js";
+import runNews, { classifyFootballLeague, isAflwNews, isAflwText, isBblNews, isWbblNews, isWbblText } from "./news.js";
 
 const json = (status, body) =>
   new Response(JSON.stringify(body), {
@@ -62,20 +66,75 @@ const LADDER_META = [
   { key: "afl", label: "AFL — 2026 Final Ladder", officialUrl: "https://www.afl.com.au/ladder" },
   { key: "aflw", label: "AFLW — 2026 Final Ladder", officialUrl: "https://www.afl.com.au/aflw/ladder" },
   { key: "bbl", label: "BBL — 2026/27 Live Ladder", officialUrl: "https://www.cricket.com.au/big-bash/ladder" },
-  { key: "epl", label: "EPL — 2026/27 Live Ladder", officialUrl: "https://www.premierleague.com/en/tables/premier-league" },
+  { key: "bblw", label: "BBLW — 2026/27 Live Ladder", officialUrl: "https://www.cricket.com.au/big-bash/ladder" },
+  { key: "pl", label: "English Premier League — 2026/27 Live Ladder", officialUrl: "https://www.premierleague.com/en/tables/premier-league" },
+  { key: "pd", label: "LaLiga — Live Ladder", officialUrl: "https://www.laliga.com/en-GB" },
+  { key: "sa", label: "Serie A — Live Ladder", officialUrl: "https://www.legaseriea.it/en" },
+  { key: "bl1", label: "Bundesliga — Live Ladder", officialUrl: "https://www.bundesliga.com/en/bundesliga/table" },
+  { key: "fl1", label: "Ligue 1 — Live Ladder", officialUrl: "https://ligue1.com" },
+  { key: "ded", label: "Eredivisie — Live Ladder", officialUrl: "https://eredivisie.eu" },
+  { key: "ppl", label: "Primeira Liga — Live Ladder", officialUrl: "https://www.ligaportugal.pt" },
+  { key: "bsa", label: "Brasileirao — Live Ladder", officialUrl: "https://www.cbf.com.br" },
+  { key: "elc", label: "Championship — Live Ladder", officialUrl: "https://www.efl.com" },
+  { key: "cl", label: "Champions League — Live Ladder", officialUrl: "https://www.uefa.com/uefachampionsleague" },
+  { key: "wc", label: "World Cup — Ladder", officialUrl: "https://www.fifa.com/en/tournaments/mens/worldcup" },
+  { key: "ec", label: "European Championship — Ladder", officialUrl: "https://www.uefa.com" },
+  { key: "alm", label: "A-League Men — Live Ladder", officialUrl: "https://aleagues.com.au" },
+  { key: "alw", label: "A-League Women — Live Ladder", officialUrl: "https://aleagues.com.au" },
+  { key: "scot", label: "Scottish Premiership — Live Ladder", officialUrl: "https://spfl.co.uk" },
+  { key: "saudi", label: "Saudi Pro League — Live Ladder", officialUrl: "https://www.spl.com.sa" },
+  { key: "mls", label: "MLS — Live Ladder", officialUrl: "https://www.mlssoccer.com" },
+  { key: "srp", label: "Super Rugby Pacific — Live Ladder", officialUrl: "https://www.superrugby.co.nz" },
+  { key: "nbl", label: "NBL — Live Ladder", officialUrl: "https://nbl.com.au" },
+  { key: "nba", label: "NBA — Live Ladder", officialUrl: "https://www.nba.com" },
+  { key: "nhl", label: "NHL — Live Ladder", officialUrl: "https://www.nhl.com" },
+  { key: "mlb", label: "MLB — Live Ladder", officialUrl: "https://www.mlb.com" },
 ];
 const FIXTURE_META = [
   { key: "afl", label: "AFL — 2027 Fixtures" },
   { key: "aflw", label: "AFLW — Fixtures & Results" },
   { key: "bbl", label: "BBL — 2026/27 Fixtures" },
-  { key: "epl", label: "EPL — 2026/27 Fixtures" },
+  { key: "bblw", label: "BBLW — 2026/27 Fixtures" },
+  { key: "pl", label: "English Premier League — 2026/27 Fixtures" },
+  { key: "pd", label: "LaLiga — Fixtures" },
+  { key: "sa", label: "Serie A — Fixtures" },
+  { key: "bl1", label: "Bundesliga — Fixtures" },
+  { key: "fl1", label: "Ligue 1 — Fixtures" },
+  { key: "ded", label: "Eredivisie — Fixtures" },
+  { key: "ppl", label: "Primeira Liga — Fixtures" },
+  { key: "bsa", label: "Brasileirao — Fixtures" },
+  { key: "elc", label: "Championship — Fixtures" },
+  { key: "cl", label: "Champions League — Fixtures" },
+  { key: "wc", label: "World Cup — Fixtures" },
+  { key: "ec", label: "European Championship — Fixtures" },
+  { key: "alm", label: "A-League Men — Fixtures" },
+  { key: "alw", label: "A-League Women — Fixtures" },
+  { key: "scot", label: "Scottish Premiership — Fixtures" },
+  { key: "saudi", label: "Saudi Pro League — Fixtures" },
+  { key: "mls", label: "MLS — Fixtures" },
+  { key: "srp", label: "Super Rugby Pacific — Fixtures" },
+  { key: "nbl", label: "NBL — Fixtures" },
+  { key: "nba", label: "NBA — Fixtures" },
+  { key: "nhl", label: "NHL — Fixtures" },
+  { key: "mlb", label: "MLB — Fixtures" },
 ];
-const NEWS_KEYS = ["afl", "aflw", "bbl", "epl"];
+const NEWS_KEYS = [
+  "afl", "aflw", "bbl", "bblw",
+  "pl", "pd", "sa", "bl1", "fl1", "ded", "ppl", "bsa", "elc", "cl", "wc", "ec", "alm", "alw",
+  "scot", "saudi", "mls", "srp", "nbl", "nba", "nhl", "mlb",
+];
 
+/* Bounded: a Blobs read that stalls (store trouble, a wedged
+   connection) must not hang the read with it — after 5 seconds
+   the read is treated as a miss and the caller serves its empty
+   shape, which the app turns into its own error / retry state. */
 async function readCache(key) {
   try {
     const store = getStore("chipkickmedia");
-    return await store.get(key, { type: "json" });
+    return await Promise.race([
+      store.get(key, { type: "json" }),
+      new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
   } catch {
     return null;
   }
@@ -115,13 +174,39 @@ function refreshCacheOnce(name, run) {
   return inflightRefreshes.get(name);
 }
 
+/* A read never blocks on the full refresh. The refresh-on-read
+   used to be awaited to completion: a fixtures refresh sweeps
+   every round of every league and can run for minutes — far past
+   the function time limit — so a first load on an empty cache
+   hung the read (and, through the browser's per-host connection
+   limits, queued the app's other reads behind it), leaving the
+   app on its loading screen with no error and no timeout (the
+   stuck first-load bug, 2026-12-08; a second attempt loaded
+   because the killed-off refresh had still written part of the
+   cache, or the scheduled scan had landed in between). Now the
+   read waits at most 9 seconds for the refresh, then serves
+   whatever the cache holds — the refresh keeps running in this
+   invocation's background where the platform allows, the app's
+   own first-load refresh + retry covers the rest, and the
+   scheduled scans remain the primary way caches fill. */
+function refreshWithDeadline(name, run) {
+  return Promise.race([
+    refreshCacheOnce(name, run),
+    new Promise((resolve) => setTimeout(resolve, 9000)),
+  ]);
+}
+
 async function getStandings() {
   let cache = await readCache("standings.json");
   if (!cache) {
-    await refreshCacheOnce("standings", runStandings);
+    await refreshWithDeadline("standings", runStandings);
     cache = await readCache("standings.json");
   }
   const byKey = new Map((cache?.ladders ?? []).map((l) => [l.key, l]));
+  /* A cache written by the old export carries the Premier League
+     under "epl" — serve it as "pl" until the first refresh under
+     the new key lands. */
+  if (byKey.has("epl") && !byKey.has("pl")) byKey.set("pl", byKey.get("epl"));
   return {
     ladders: LADDER_META.map((meta) => {
       const entry = byKey.get(meta.key);
@@ -151,10 +236,11 @@ async function getStandings() {
 async function getFixtures() {
   let cache = await readCache("fixtures.json");
   if (!cache) {
-    await refreshCacheOnce("fixtures", runFixtures);
+    await refreshWithDeadline("fixtures", runFixtures);
     cache = await readCache("fixtures.json");
   }
   const byKey = new Map((cache?.sets ?? []).map((s) => [s.key, s]));
+  if (byKey.has("epl") && !byKey.has("pl")) byKey.set("pl", byKey.get("epl"));
   return {
     sets: FIXTURE_META.map((meta) => {
       const entry = byKey.get(meta.key);
@@ -172,10 +258,60 @@ async function getFixtures() {
 async function getNews() {
   let cache = await readCache("news.json");
   if (!cache) {
-    await refreshCacheOnce("news", runNews);
+    await refreshWithDeadline("news", runNews);
     cache = await readCache("news.json");
   }
   const byKey = new Map((cache?.sports ?? []).map((s) => [s.key, s]));
+  if (byKey.has("epl") && !byKey.has("pl")) byKey.set("pl", byKey.get("epl"));
+  /* Read-time men's / women's re-filing (mirror of the Muse
+     getNews action): a story cached under the wrong half of a
+     pair — afl/aflw, bbl/bblw, alm/alw — is served under the
+     right half, so an AFLW story never renders in an AFL-only
+     feed (and vice versa) even before the next hourly refresh
+     replaces the cache. Re-filed lists are re-sorted newest
+     first and capped at the ingest limit of 8 per league. */
+  const refilePairs = (menKey, womenKey, womenOf) => {
+    const men = byKey.get(menKey), women = byKey.get(womenKey);
+    if (!men && !women) return;
+    const allItems = [
+      ...(Array.isArray(men?.items) ? men.items : []),
+      ...(Array.isArray(women?.items) ? women.items : []),
+    ];
+    const seen = new Set();
+    const deduped = allItems.filter((it) => (seen.has(it.url) ? false : (seen.add(it.url), true)));
+    const toWomen = deduped.filter(womenOf).sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt))).slice(0, 8);
+    const toMen = deduped.filter((it) => !womenOf(it)).sort((a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt))).slice(0, 8);
+    if (men || toMen.length) byKey.set(menKey, { ...(men ?? {}), key: menKey, updatedAt: men?.updatedAt ?? women?.updatedAt ?? null, items: toMen });
+    if (women || toWomen.length) byKey.set(womenKey, { ...(women ?? {}), key: womenKey, updatedAt: women?.updatedAt ?? men?.updatedAt ?? null, items: toWomen });
+  };
+  refilePairs("afl", "aflw", (it) => isAflwText(`${it.headline} ${it.excerpt ?? ""}`, it.url));
+  refilePairs("bbl", "bblw", (it) => isWbblText(`${it.headline} ${it.excerpt ?? ""}`, it.url));
+  /* A-League pair: the football classifier can also answer
+     "alm" outright or nothing at all (its category signals are
+     not stored in the cache), so only an explicit alm / alw
+     verdict moves a story — an unclassifiable one keeps the
+     half it was cached under. */
+  {
+    const almE = byKey.get("alm"), alwE = byKey.get("alw");
+    if (almE || alwE) {
+      const tagged = [
+        ...(Array.isArray(almE?.items) ? almE.items : []).map((it) => ({ it, origin: "alm" })),
+        ...(Array.isArray(alwE?.items) ? alwE.items : []).map((it) => ({ it, origin: "alw" })),
+      ];
+      const seen = new Set();
+      const toAlm = [], toAlw = [];
+      for (const { it, origin } of tagged) {
+        if (seen.has(it.url)) continue;
+        seen.add(it.url);
+        const k = classifyFootballLeague({ headline: it.headline, excerpt: it.excerpt ?? "", url: it.url });
+        const dest = k === "alw" || k === "alm" ? k : origin;
+        (dest === "alw" ? toAlw : toAlm).push(it);
+      }
+      const byDate = (a, b) => String(b.publishedAt).localeCompare(String(a.publishedAt));
+      if (almE || toAlm.length) byKey.set("alm", { ...(almE ?? {}), key: "alm", updatedAt: almE?.updatedAt ?? alwE?.updatedAt ?? null, items: toAlm.sort(byDate).slice(0, 8) });
+      if (alwE || toAlw.length) byKey.set("alw", { ...(alwE ?? {}), key: "alw", updatedAt: alwE?.updatedAt ?? almE?.updatedAt ?? null, items: toAlw.sort(byDate).slice(0, 8) });
+    }
+  }
   return {
     sports: NEWS_KEYS.map((key) => {
       const entry = byKey.get(key);
@@ -439,6 +575,76 @@ async function getRadioStations() {
   return { stations: [station] };
 }
 
+/* Watch — official highlights for the Listen tab (mirror of the
+   Muse getHighlights action). Link-out only: the publisher's
+   headline, source name and link — no hosted or embedded video,
+   no thumbnails. Items come from the allowlisted publishers' own
+   RSS feeds, kept only when plainly a highlights / video item,
+   and tagged to one league with news.js's own classifiers. A
+   league with nothing returns an empty list ("No highlights
+   right now" in the app); no link is ever invented. Cached
+   in-process for 20 minutes. */
+const HIGHLIGHT_FEEDS = [
+  { family: "afl", sourceName: "AFL.com.au", feedUrl: "https://www.afl.com.au/rss", hosts: ["afl.com.au"] },
+  { family: "cricket", sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/cricket/rss.xml", hosts: ["bbc.co.uk", "bbc.com"] },
+  { family: "football", sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/football/rss.xml", hosts: ["bbc.co.uk", "bbc.com"] },
+  { family: "football", sourceName: "Sky Sports", feedUrl: "https://www.skysports.com/rss/12040", hosts: ["skysports.com"] },
+  { family: "football", sourceName: "aleagues.com.au", feedUrl: "https://aleagues.com.au/feed", hosts: ["aleagues.com.au"] },
+];
+let highlightsCache = null;
+async function getHighlights() {
+  if (highlightsCache && Date.now() - highlightsCache.at < 20 * 60 * 1000) {
+    return { sports: highlightsCache.sports };
+  }
+  const byKey = new Map(NEWS_KEYS.map((k) => [k, []]));
+  const now = Date.now();
+  await Promise.all(
+    HIGHLIGHT_FEEDS.map(async ({ family, sourceName, feedUrl, hosts }) => {
+      try {
+        const res = await fetch(feedUrl, {
+          headers: { "user-agent": "ChipKickMedia/1.0 (highlights; contact info@heatstreet.com.au)" },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!res.ok) return;
+        const xml = await res.text();
+        for (const block of xml.split(/<item[\s>]/).slice(1)) {
+          const headline = tagText(block, "title");
+          const url = tagText(block, "link");
+          if (!headline || !url || !url.startsWith("http")) continue;
+          let host = "";
+          try { host = new URL(url).hostname; } catch { continue; }
+          if (!hosts.some((h) => host === h || host.endsWith(`.${h}`))) continue;
+          if (!/highlight/i.test(headline) && !/\/videos?\//i.test(url)) continue;
+          const pubRaw = tagText(block, "pubDate");
+          const published = pubRaw ? new Date(pubRaw) : null;
+          if (!published || Number.isNaN(published.getTime())) continue;
+          if (now - published.getTime() > 7 * 24 * 3600 * 1000) continue;
+          const descRaw = tagText(block, "description") ?? "";
+          const c = { headline, excerpt: decodeEntities(descRaw.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim(), url };
+          let key = null;
+          if (family === "afl") key = isAflwNews(c) ? "aflw" : "afl";
+          else if (family === "cricket") key = isWbblNews(c) ? "bblw" : isBblNews(c) ? "bbl" : null;
+          else key = classifyFootballLeague(c);
+          if (!key) continue;
+          const list = byKey.get(key);
+          if (!list || list.some((i) => i.url === url)) continue;
+          list.push({ headline, sourceName, url, publishedAt: published.toISOString() });
+        }
+      } catch {
+        /* a feed that fails contributes nothing — never an error */
+      }
+    }),
+  );
+  const sports = NEWS_KEYS.map((key) => ({
+    key,
+    items: (byKey.get(key) ?? [])
+      .sort((a, b) => b.publishedAt.localeCompare(a.publishedAt))
+      .slice(0, 3),
+  }));
+  highlightsCache = { at: Date.now(), sports };
+  return { sports };
+}
+
 /* Run one refresh function module and read back its
    { updated, failed } summary (each refresh handler returns a
    short JSON Response with counts — see standings.js). */
@@ -471,6 +677,8 @@ export default async (req) => {
         return json(200, await getNews());
       case "getRadioStations":
         return json(200, await getRadioStations());
+      case "getHighlights":
+        return json(200, await getHighlights());
       case "refreshStandings":
         return json(200, await callRefresh(runStandings));
       case "refreshFixtures":
@@ -479,7 +687,7 @@ export default async (req) => {
         return json(200, await callRefresh(runNews));
       case "refreshAllCaches": {
         /* The Muse action's shape: every entry prefixed by its
-           cache (standings:afl, fixtures:epl, news:bbl, …). */
+           cache (standings:afl, fixtures:pl, news:bbl, …). */
         const parts = [
           ["standings", await callRefresh(runStandings)],
           ["fixtures", await callRefresh(runFixtures)],
