@@ -39,6 +39,7 @@
   --dim: #a8a29e;
   --border: rgba(169, 138, 79, 0.12);
   --accent: #d9b877;
+  --on-accent: #0e0e0e;
   --accent-ink: #0e0e0e;
   --gold: #d9b877;
   --gold-deep: #a98a4f;
@@ -59,6 +60,7 @@
     --dim: #a8a29e;
     --border: rgba(169, 138, 79, 0.12);
     --accent: #d9b877;
+    --on-accent: #0e0e0e;
     --accent-ink: #0e0e0e;
     --gold: #d9b877;
     --gold-deep: #a98a4f;

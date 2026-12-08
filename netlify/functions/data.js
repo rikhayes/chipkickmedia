@@ -72,23 +72,14 @@ const LADDER_META = [
   { key: "sa", label: "Serie A — Live Ladder", officialUrl: "https://www.legaseriea.it/en" },
   { key: "bl1", label: "Bundesliga — Live Ladder", officialUrl: "https://www.bundesliga.com/en/bundesliga/table" },
   { key: "fl1", label: "Ligue 1 — Live Ladder", officialUrl: "https://ligue1.com" },
-  { key: "ded", label: "Eredivisie — Live Ladder", officialUrl: "https://eredivisie.eu" },
   { key: "ppl", label: "Primeira Liga — Live Ladder", officialUrl: "https://www.ligaportugal.pt" },
-  { key: "bsa", label: "Brasileirao — Live Ladder", officialUrl: "https://www.cbf.com.br" },
   { key: "elc", label: "Championship — Live Ladder", officialUrl: "https://www.efl.com" },
   { key: "cl", label: "Champions League — Live Ladder", officialUrl: "https://www.uefa.com/uefachampionsleague" },
-  { key: "wc", label: "World Cup — Ladder", officialUrl: "https://www.fifa.com/en/tournaments/mens/worldcup" },
-  { key: "ec", label: "European Championship — Ladder", officialUrl: "https://www.uefa.com" },
   { key: "alm", label: "A-League Men — Live Ladder", officialUrl: "https://aleagues.com.au" },
   { key: "alw", label: "A-League Women — Live Ladder", officialUrl: "https://aleagues.com.au" },
   { key: "scot", label: "Scottish Premiership — Live Ladder", officialUrl: "https://spfl.co.uk" },
-  { key: "saudi", label: "Saudi Pro League — Live Ladder", officialUrl: "https://www.spl.com.sa" },
-  { key: "mls", label: "MLS — Live Ladder", officialUrl: "https://www.mlssoccer.com" },
-  { key: "srp", label: "Super Rugby Pacific — Live Ladder", officialUrl: "https://www.superrugby.co.nz" },
   { key: "nbl", label: "NBL — Live Ladder", officialUrl: "https://nbl.com.au" },
   { key: "nba", label: "NBA — Live Ladder", officialUrl: "https://www.nba.com" },
-  { key: "nhl", label: "NHL — Live Ladder", officialUrl: "https://www.nhl.com" },
-  { key: "mlb", label: "MLB — Live Ladder", officialUrl: "https://www.mlb.com" },
 ];
 const FIXTURE_META = [
   { key: "afl", label: "AFL — 2027 Fixtures" },
@@ -100,28 +91,19 @@ const FIXTURE_META = [
   { key: "sa", label: "Serie A — Fixtures" },
   { key: "bl1", label: "Bundesliga — Fixtures" },
   { key: "fl1", label: "Ligue 1 — Fixtures" },
-  { key: "ded", label: "Eredivisie — Fixtures" },
   { key: "ppl", label: "Primeira Liga — Fixtures" },
-  { key: "bsa", label: "Brasileirao — Fixtures" },
   { key: "elc", label: "Championship — Fixtures" },
   { key: "cl", label: "Champions League — Fixtures" },
-  { key: "wc", label: "World Cup — Fixtures" },
-  { key: "ec", label: "European Championship — Fixtures" },
   { key: "alm", label: "A-League Men — Fixtures" },
   { key: "alw", label: "A-League Women — Fixtures" },
   { key: "scot", label: "Scottish Premiership — Fixtures" },
-  { key: "saudi", label: "Saudi Pro League — Fixtures" },
-  { key: "mls", label: "MLS — Fixtures" },
-  { key: "srp", label: "Super Rugby Pacific — Fixtures" },
   { key: "nbl", label: "NBL — Fixtures" },
   { key: "nba", label: "NBA — Fixtures" },
-  { key: "nhl", label: "NHL — Fixtures" },
-  { key: "mlb", label: "MLB — Fixtures" },
 ];
 const NEWS_KEYS = [
   "afl", "aflw", "bbl", "bblw",
-  "pl", "pd", "sa", "bl1", "fl1", "ded", "ppl", "bsa", "elc", "cl", "wc", "ec", "alm", "alw",
-  "scot", "saudi", "mls", "srp", "nbl", "nba", "nhl", "mlb",
+  "pl", "pd", "sa", "bl1", "fl1", "ppl", "elc", "cl", "alm", "alw",
+  "scot", "nbl", "nba",
 ];
 
 /* Bounded: a Blobs read that stalls (store trouble, a wedged
@@ -144,6 +126,25 @@ async function readCache(key) {
    since the export prep, updatedAt as well); the client shape
    calls it updatedAt. Accept either, prefer updatedAt. */
 const stampOf = (entry) => entry?.updatedAt ?? entry?.fetchedAt ?? null;
+
+/* Off season (the 2026-12-08 scan rule, mirrored from the Muse
+   actions): a league whose fixture set has no upcoming games,
+   at least one result, and a newest result over a week old is
+   finished — the client reads "Off season" for it, the refresh
+   functions stop scanning its ladder / fixtures, and its news
+   keeps flowing hourly. A set with no results (a cache that
+   never loaded) never counts as finished. */
+const OFF_SEASON_GRACE_MS = 7 * 24 * 3600 * 1000;
+function fixtureSetOffSeason(set, now = Date.now()) {
+  if (!set || !Array.isArray(set.upcoming) || !Array.isArray(set.results)) return false;
+  if (set.upcoming.length > 0 || set.results.length === 0) return false;
+  let newest = 0;
+  for (const g of set.results) {
+    const t = new Date(g?.startUtc ?? "").getTime();
+    if (Number.isFinite(t) && t > newest) newest = t;
+  }
+  return newest > 0 && now - newest > OFF_SEASON_GRACE_MS;
+}
 
 /* First-load self-heal: a read that finds NO cache file at all
    (a brand-new site whose Blobs are still empty, before the first
@@ -207,6 +208,11 @@ async function getStandings() {
      under "epl" — serve it as "pl" until the first refresh under
      the new key lands. */
   if (byKey.has("epl") && !byKey.has("pl")) byKey.set("pl", byKey.get("epl"));
+  /* Off-season flags come from the fixtures cache (same rule as
+     the refresh functions apply). */
+  const fixturesCache = await readCache("fixtures.json");
+  const fixtureByKey = new Map((fixturesCache?.sets ?? []).map((s) => [s.key, s]));
+  if (fixtureByKey.has("epl") && !fixtureByKey.has("pl")) fixtureByKey.set("pl", fixtureByKey.get("epl"));
   return {
     ladders: LADDER_META.map((meta) => {
       const entry = byKey.get(meta.key);
@@ -227,6 +233,7 @@ async function getStandings() {
         label: entry?.label ?? meta.label,
         officialUrl: entry?.officialUrl ?? meta.officialUrl,
         updatedAt: stampOf(entry),
+        offSeason: fixtureSetOffSeason(fixtureByKey.get(meta.key)),
         rows,
       };
     }),
@@ -244,12 +251,16 @@ async function getFixtures() {
   return {
     sets: FIXTURE_META.map((meta) => {
       const entry = byKey.get(meta.key);
+      const shaped = {
+        upcoming: Array.isArray(entry?.upcoming) ? entry.upcoming : [],
+        results: Array.isArray(entry?.results) ? entry.results : [],
+      };
       return {
         key: meta.key,
         label: entry?.label ?? meta.label,
         updatedAt: stampOf(entry),
-        upcoming: Array.isArray(entry?.upcoming) ? entry.upcoming : [],
-        results: Array.isArray(entry?.results) ? entry.results : [],
+        offSeason: fixtureSetOffSeason(shaped),
+        ...shaped,
       };
     }),
   };
@@ -687,11 +698,22 @@ export default async (req) => {
         return json(200, await callRefresh(runNews));
       case "refreshAllCaches": {
         /* The Muse action's shape: every entry prefixed by its
-           cache (standings:afl, fixtures:pl, news:bbl, …). */
+           cache (standings:afl, fixtures:pl, news:bbl, …). The
+           three refreshes run in PARALLEL — they write different
+           Blobs keys, and each refresh now bounds itself with
+           its own 24s soft deadline (see standings.js /
+           fixtures.js), so the combined first-load population
+           fits inside this function's limit too instead of
+           stacking three sequential runs. */
+        const [standingsRes, fixturesRes, newsRes] = await Promise.all([
+          callRefresh(runStandings),
+          callRefresh(runFixtures),
+          callRefresh(runNews),
+        ]);
         const parts = [
-          ["standings", await callRefresh(runStandings)],
-          ["fixtures", await callRefresh(runFixtures)],
-          ["news", await callRefresh(runNews)],
+          ["standings", standingsRes],
+          ["fixtures", fixturesRes],
+          ["news", newsRes],
         ];
         const updated = [];
         const failed = [];

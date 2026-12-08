@@ -11,7 +11,7 @@
  * /.netlify/functions/fixtures in a browser runs the refresh
  * immediately and returns a short JSON success message. No
  * hourly fixtures check. This module's default export fetches
- * the 21 fixture sets from the same sources the Muse app uses
+ * the 17 fixture sets from the same sources the Muse app uses
  * and writes them as ONE cache JSON to Netlify Blobs (store
  * "chipkickmedia", key "fixtures.json") with its own fetchedAt,
  * so Fixtures shows when this cache was last refreshed. The
@@ -79,7 +79,7 @@ let lastBblCompetitionId = 4691; // BBL|16, verified 2026-12-07
 let lastBblwCompetitionId = 4687; // Weber WBBL|12, verified 2026-12-08 via /web/competitions?limit=500
 let lastWbblFixtureCompetitionId = 4687;
 
-async function fetchJson(url, ms = 20000) {
+async function fetchJson(url, ms = 10000) {
   const res = await fetch(url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(ms) });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   return res.json();
@@ -293,17 +293,30 @@ async function bblwFixtures() {
   throw new Error("BBLW fixtures not found in the Cricket Australia API");
 }
 
-/* football-data.org — throttled to the free plan's 10/minute. */
-let fdLastAt = 0;
+/* football-data.org — the free plan allows 10 requests a
+   minute, spent as a token bucket (burst 10, refill one every
+   6s) instead of the old 6.2s-per-request pacer whose sleeps
+   alone overran Netlify's ~30s function limit (2026-12-08). */
+let fdTokens = 10;
+let fdLastRefill = Date.now();
+let fdChain = Promise.resolve();
 async function fdThrottle() {
-  const wait = fdLastAt + 6200 - Date.now();
-  if (wait > 0) await sleep(wait);
-  fdLastAt = Date.now();
+  const slot = fdChain.then(async () => {
+    for (;;) {
+      const now = Date.now();
+      fdTokens = Math.min(10, fdTokens + (now - fdLastRefill) / 6000);
+      fdLastRefill = now;
+      if (fdTokens >= 1) { fdTokens -= 1; return; }
+      await sleep(Math.ceil((1 - fdTokens) * 6000));
+    }
+  });
+  fdChain = slot.catch(() => {});
+  return slot;
 }
 async function footballData(path, key) {
   await fdThrottle();
   const res = await fetch(`https://api.football-data.org/v4/${path}`, {
-    headers: { "X-Auth-Token": key, "user-agent": UA }, signal: AbortSignal.timeout(25000),
+    headers: { "X-Auth-Token": key, "user-agent": UA }, signal: AbortSignal.timeout(12000),
   });
   if (!res.ok) throw new Error(`football-data.org unavailable (HTTP ${res.status})`);
   return res.json();
@@ -411,9 +424,7 @@ const TSDB_LEAGUES = {
   sa: { tsdbId: "4332", seasonKind: "european", maxRound: 38, expectedTotal: 380 },
   bl1: { tsdbId: "4331", seasonKind: "european", maxRound: 34, expectedTotal: 306 },
   fl1: { tsdbId: "4334", seasonKind: "european", maxRound: 34, expectedTotal: 306 },
-  ded: { tsdbId: "4337", seasonKind: "european", maxRound: 34, expectedTotal: 306 },
   ppl: { tsdbId: "4344", seasonKind: "european", maxRound: 34, expectedTotal: 306 },
-  bsa: { tsdbId: "4351", seasonKind: "calendar", maxRound: 38, expectedTotal: 380 },
   elc: { tsdbId: "4329", seasonKind: "european", maxRound: 46, expectedTotal: 552 },
   cl: { tsdbId: "4480", seasonKind: "european", maxRound: 16 },
   alm: { tsdbId: "4356", seasonKind: "european", maxRound: 27 },
@@ -472,6 +483,14 @@ async function tsdbRoundGames(def, season, round, prefix) {
   return games;
 }
 
+/* The current run's soft deadline (epoch ms, 0 = none), set by
+   the run below. A sweep that reaches it stops starting new
+   rounds and returns what it has — the run merges those games
+   into the cached set, so the season grows run by run instead
+   of the sweep eating the whole function budget (the
+   2026-12-08 timeouts). */
+let sweepDeadlineAt = 0;
+
 async function tsdbSweep(leagueKey, def) {
   const cached = tsdbGamesCache.get(leagueKey);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.games;
@@ -484,6 +503,7 @@ async function tsdbSweep(leagueKey, def) {
   let next = 0;
   const workers = Array.from({ length: 5 }, async () => {
     while (next < rounds.length) {
+      if (sweepDeadlineAt && Date.now() > sweepDeadlineAt) break;
       const r = rounds[next++];
       if (r === undefined) break;
       /* Up to three attempts per round — an empty response can
@@ -500,7 +520,7 @@ async function tsdbSweep(leagueKey, def) {
     }
   });
   await Promise.all(workers);
-  if (def.expectedTotal !== undefined && byId.size < def.expectedTotal) {
+  if (def.expectedTotal !== undefined && byId.size < def.expectedTotal && !(sweepDeadlineAt && Date.now() > sweepDeadlineAt)) {
     for (const r of emptyRounds) {
       const games = await tsdbRoundGames(def, season, r, prefix).catch(() => []);
       for (const g of games) byId.set(g.id, g);
@@ -536,7 +556,7 @@ async function afThrottle() {
 async function apiFootball(path, key) {
   await afThrottle();
   const res = await fetch(`https://v3.football.api-sports.io/${path}`, {
-    headers: { "x-apisports-key": key, "user-agent": UA }, signal: AbortSignal.timeout(25000),
+    headers: { "x-apisports-key": key, "user-agent": UA }, signal: AbortSignal.timeout(12000),
   });
   if (!res.ok) throw new Error(`API-Football unavailable (HTTP ${res.status})`);
   const data = rec(await res.json());
@@ -612,31 +632,26 @@ const FD_CODES = [
   ["sa", "SA", "Serie A — Fixtures", false],
   ["bl1", "BL1", "Bundesliga — Fixtures", false],
   ["fl1", "FL1", "Ligue 1 — Fixtures", false],
-  ["ded", "DED", "Eredivisie — Fixtures", false],
   ["ppl", "PPL", "Primeira Liga — Fixtures", false],
-  ["bsa", "BSA", "Brasileirao — Fixtures", false],
   ["elc", "ELC", "Championship — Fixtures", false],
   ["cl", "CL", "Champions League — Fixtures", false],
-  ["wc", "WC", "World Cup — Fixtures", true],
-  ["ec", "EC", "European Championship — Fixtures", true],
 ];
 const AF_LEAGUES = [
   ["alm", 188, "A-League Men — Fixtures"],
   ["alw", 189, "A-League Women — Fixtures"],
   /* Added 2026-12-08 — same API-Football bucket as the A-Leagues. */
   ["scot", 179, "Scottish Premiership — Fixtures"],
-  ["saudi", 307, "Saudi Pro League — Fixtures"],
-  ["mls", 253, "MLS — Fixtures"],
 ];
 
-/* API-Sports other sports (2026-12-08) — Super Rugby Pacific via
-   API-Rugby, NBL / NBA via API-Basketball: same licensed
-   API-Sports key (API_FOOTBALL_KEY), own 100/day bucket per
-   sport. League ids discovered from each API's leagues list. */
+/* API-Sports other sports (2026-12-08) — NBL / NBA via
+   API-Basketball: same licensed API-Sports key
+   (API_FOOTBALL_KEY), own 100/day bucket. League ids discovered
+   from the API's leagues list. (Super Rugby Pacific, NHL and
+   MLB were on this pattern too until the 2026-12-08 cut.) */
 async function apiSports(host, path, key) {
   await afThrottle();
   const res = await fetch(`https://${host}/${path}`, {
-    headers: { "x-apisports-key": key, "user-agent": UA }, signal: AbortSignal.timeout(25000),
+    headers: { "x-apisports-key": key, "user-agent": UA }, signal: AbortSignal.timeout(12000),
   });
   if (!res.ok) throw new Error(`API-Sports unavailable (HTTP ${res.status})`);
   const data = rec(await res.json());
@@ -646,9 +661,16 @@ async function apiSports(host, path, key) {
   }
   return data;
 }
+/* The leagues list is fetched once per host per run and shared
+   by every league on that host (NBL and NBA share the
+   basketball host). */
+const apiSportsLeaguesCache = new Map();
 async function apiSportsLeagueId(host, key, nameIncludes, countryName, fallbackId) {
   try {
-    const data = await apiSports(host, "leagues", key);
+    if (!apiSportsLeaguesCache.has(host)) {
+      apiSportsLeaguesCache.set(host, apiSports(host, "leagues", key).catch(() => null));
+    }
+    const data = await apiSportsLeaguesCache.get(host);
     for (const item of data?.response ?? []) {
       const r = rec(item), country = rec(r?.country);
       if (!r || typeof r.name !== "string") continue;
@@ -712,20 +734,6 @@ const basketballSeasonsFx = () => {
   const y = seasonStartYear();
   return [`${y}-${y + 1}`, `${y - 1}-${y}`];
 };
-const rugbySeasonsFx = () => {
-  const y = new Date().getUTCFullYear();
-  return [String(y + 1), String(y), String(y - 1)];
-};
-/* NHL (API-Hockey) and MLB (API-Baseball) — added 2026-12-08,
-   same single API-Sports key, own host and quota per sport. */
-const hockeySeasonsFx = () => {
-  const y = seasonStartYear();
-  return [String(y), `${y}-${y + 1}`, String(y - 1), `${y - 1}-${y}`];
-};
-const baseballSeasonsFx = () => {
-  const y = new Date().getUTCFullYear();
-  return [String(y), String(y - 1)];
-};
 
 const SETS = [
   { key: "afl", label: "AFL — 2027 Fixtures", fetch: aflFixtures },
@@ -734,11 +742,8 @@ const SETS = [
   { key: "bblw", label: "BBLW — 2026/27 Fixtures", fetch: bblwFixtures },
   ...FD_CODES.map(([key, code, label, oos]) => ({ key, label, fetch: fdFixtures(key, code, oos) })),
   ...AF_LEAGUES.map(([key, id, label]) => ({ key, label, fetch: afFixtures(key, id) })),
-  { key: "srp", label: "Super Rugby Pacific — Fixtures", fetch: apiSportsFixtures("srp", "v1.rugby.api-sports.io", "Super Rugby", undefined, 0, rugbySeasonsFx) },
   { key: "nbl", label: "NBL — Fixtures", fetch: apiSportsFixtures("nbl", "v1.basketball.api-sports.io", "NBL", "Australia", 1, basketballSeasonsFx) },
   { key: "nba", label: "NBA — Fixtures", fetch: apiSportsFixtures("nba", "v1.basketball.api-sports.io", "NBA", "USA", 12, basketballSeasonsFx) },
-  { key: "nhl", label: "NHL — Fixtures", fetch: apiSportsFixtures("nhl", "v1.hockey.api-sports.io", "NHL", undefined, 57, hockeySeasonsFx) },
-  { key: "mlb", label: "MLB — Fixtures", fetch: apiSportsFixtures("mlb", "v1.baseball.api-sports.io", "MLB", undefined, 1, baseballSeasonsFx) },
 ];
 
 /* Union-merge two fixture sets by game id (the fresh version of
@@ -755,8 +760,37 @@ function mergeSets(prevSet, freshData) {
 }
 const FOOTBALL_KEYS = new Set([...FD_CODES.map(([k]) => k), ...AF_LEAGUES.map(([k]) => k)]);
 
+/* ------------------------------------------------------------------
+   The run — rebuilt 2026-12-08 after the Netlify timeouts, on
+   the same pattern as standings.js: parallel lanes (4),
+   incremental cache writes after every set lands, a soft
+   deadline at 24s so the JSON always returns inside the ~30s
+   function limit, per-league failure isolation (the last cached
+   set stays and the league is named in `failed`), and the
+   off-season rule: a finished league is skipped — with ONE
+   probe a week allowed through, which is how its next season
+   gets spotted. Leagues the deadline cut off are `deferred`;
+   the stalest-first order starts the next run with them. */
+
+const OFF_SEASON_GRACE_MS = 7 * 24 * 3600 * 1000;
+function fixtureSetOffSeason(set, now = Date.now()) {
+  if (!set || !Array.isArray(set.upcoming) || !Array.isArray(set.results)) return false;
+  if (set.upcoming.length > 0 || set.results.length === 0) return false;
+  let newest = 0;
+  for (const g of set.results) {
+    const t = new Date(g?.startUtc ?? "").getTime();
+    if (Number.isFinite(t) && t > newest) newest = t;
+  }
+  return newest > 0 && now - newest > OFF_SEASON_GRACE_MS;
+}
+
+const RUN_DEADLINE_MS = 24000;
+
 export default async (cycleAt) => {
   const stamp = typeof cycleAt === "string" ? cycleAt : new Date().toISOString();
+  const startedAt = Date.now();
+  const deadline = startedAt + RUN_DEADLINE_MS;
+  sweepDeadlineAt = deadline;
   const store = getStore("chipkickmedia");
   const prev = (await store.get("fixtures.json", { type: "json" }).catch(() => null)) ?? { sets: [] };
   const byKey = new Map((prev.sets ?? []).map((s) => [s.key, s]));
@@ -765,7 +799,7 @@ export default async (cycleAt) => {
      under the new key lands. */
   const legacyEpl = byKey.get("epl");
   if (legacyEpl && !byKey.has("pl")) byKey.set("pl", { ...legacyEpl, key: "pl" });
-  const updated = [], failed = [];
+  const updated = [], failed = [], skipped = [], deferred = [];
   /* Stalest first (never-fetched before everything): if a pass
      is cut short, the next pass starts where this one stopped
      instead of starving the same late sets every time. */
@@ -773,27 +807,62 @@ export default async (cycleAt) => {
     (a, b) =>
       String(byKey.get(a.key)?.fetchedAt ?? "").localeCompare(String(byKey.get(b.key)?.fetchedAt ?? "")),
   );
+  const active = [];
   for (const def of orderedSets) {
-    try {
-      let data = await def.fetch();
-      const prevSet = byKey.get(def.key);
-      if (prevSet && FOOTBALL_KEYS.has(def.key)) {
-        const freshTotal = data.upcoming.length + data.results.length;
-        const prevTotal = (prevSet.upcoming?.length ?? 0) + (prevSet.results?.length ?? 0);
-        if (freshTotal < prevTotal) data = mergeSets(prevSet, data);
-      }
-      byKey.set(def.key, { key: def.key, label: def.label, ...data, fetchedAt: stamp, updatedAt: stamp });
-      updated.push(def.key);
-    } catch {
-      failed.push(def.key); // last cached fixtures stay in place
+    const prevSet = byKey.get(def.key);
+    /* Off season: skip unless the weekly probe is due (the set
+       was last fetched over a week ago) — the probe is what
+       spots the next season. */
+    if (
+      fixtureSetOffSeason(prevSet) &&
+      prevSet?.fetchedAt &&
+      startedAt - new Date(prevSet.fetchedAt).getTime() < OFF_SEASON_GRACE_MS
+    ) {
+      skipped.push(def.key);
+    } else {
+      active.push(def);
     }
   }
-  const out = { sets: SETS.map((d) => byKey.get(d.key)).filter(Boolean) };
-  await store.setJSON("fixtures.json", out);
+  let writeChain = Promise.resolve();
+  const persist = () => {
+    writeChain = writeChain
+      .then(() => store.setJSON("fixtures.json", { sets: SETS.map((d) => byKey.get(d.key)).filter(Boolean) }))
+      .catch(() => {});
+    return writeChain;
+  };
+  let next = 0;
+  const workers = Array.from({ length: Math.min(4, active.length) }, async () => {
+    while (next < active.length) {
+      const def = active[next++];
+      if (!def) break;
+      if (Date.now() > deadline) { deferred.push(def.key); continue; }
+      try {
+        let data = await def.fetch();
+        const prevSet = byKey.get(def.key);
+        if (prevSet && FOOTBALL_KEYS.has(def.key)) {
+          const freshTotal = data.upcoming.length + data.results.length;
+          const prevTotal = (prevSet.upcoming?.length ?? 0) + (prevSet.results?.length ?? 0);
+          if (freshTotal < prevTotal) data = mergeSets(prevSet, data);
+        }
+        byKey.set(def.key, { key: def.key, label: def.label, ...data, fetchedAt: stamp, updatedAt: stamp });
+        updated.push(def.key);
+        await persist();
+      } catch {
+        failed.push(def.key); // last cached fixtures stay in place
+      }
+    }
+  });
+  await Promise.all(workers);
+  sweepDeadlineAt = 0;
+  await persist();
   /* Short success message for manual browser runs — counts only,
      never any secret or env var value. */
   return new Response(
-    JSON.stringify({ ok: true, function: "fixtures", message: "Fixtures refresh ran — fixtures.json written to Blobs.", updated, failed, ranAt: stamp }),
+    JSON.stringify({
+      ok: true, function: "fixtures",
+      message: `Fixtures refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — Refreshed ${updated.length} set(s); ${failed.length} failed${skipped.length ? `; ${skipped.length} off season (skipped)` : ""}${deferred.length ? `; ${deferred.length} deferred to the next run` : ""}.`,
+      updated, failed, skipped, deferred, ranAt: stamp,
+    }),
     { headers: { "content-type": "application/json" } },
   );
 };

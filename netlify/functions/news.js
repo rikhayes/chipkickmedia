@@ -10,9 +10,10 @@
  * /.netlify/functions/news in a browser runs the refresh
  * immediately and returns a short JSON success message. This
  * module's default export fetches
- * the external news for the 21 feed leagues (AFL / AFLW / BBL /
- * BBLW and the four football leagues) from the allowlisted free
- * sources. Every story is tagged to exactly ONE league on
+ * the external news for the 17 leagues (AFL / AFLW / BBL / BBLW,
+ * the eleven football leagues, NBL and NBA) from the allowlisted
+ * free sources. News is never gated by the off-season rule: a
+ * finished league's news keeps refreshing hourly as normal. Every story is tagged to exactly ONE league on
  * ingest — the AFL pool splits AFL vs AFLW, the cricket pool
  * splits BBL vs BBLW strictly, and the football pool is tagged
  * per league by classifyFootballLeague (league keywords, then
@@ -90,8 +91,8 @@ import { getStore } from "@netlify/blobs";
 const UA = "Mozilla/5.0 (compatible; ChipKickMedia/1.0; contact info@heatstreet.com.au)";
 const KEYS = [
   "afl", "aflw", "bbl", "bblw",
-  "pl", "pd", "sa", "bl1", "fl1", "ded", "ppl", "bsa", "elc", "cl", "wc", "ec",
-  "alm", "alw", "scot", "saudi", "mls", "srp", "nbl", "nba", "nhl", "mlb",
+  "pl", "pd", "sa", "bl1", "fl1", "ppl", "elc", "cl",
+  "alm", "alw", "scot", "nbl", "nba",
 ];
 const PER_SPORT = 8;
 const SCAN_LIMIT = 16;
@@ -140,12 +141,12 @@ const FOOTBALL_FEEDS = [
   { sourceName: "Sky Sports", feedUrl: "https://www.skysports.com/rss/12040", hosts: ["skysports.com"], tier: 1 },
   /* League-section feeds for the 2026-12-08 API-Sports leagues —
      verified live 2026-12-08 as real RSS: BBC Sport's Scottish
-     Premiership feed and The Guardian's Scottish Premiership,
-     Saudi Pro League and MLS section feeds. */
+     Premiership feed and The Guardian's Scottish Premiership
+     section feed. (The Guardian's Saudi Pro League and MLS
+     section feeds went with those leagues in the 2026-12-08
+     cut.) */
   { sourceName: "BBC Sport", feedUrl: "https://feeds.bbci.co.uk/sport/football/scottish-premiership/rss.xml", hosts: ["bbc.co.uk", "bbc.com"], tier: 1 },
   { sourceName: "The Guardian", feedUrl: "https://www.theguardian.com/football/scottish-premiership/rss", hosts: ["theguardian.com"], tier: 1 },
-  { sourceName: "The Guardian", feedUrl: "https://www.theguardian.com/football/saudi-pro-league/rss", hosts: ["theguardian.com"], tier: 1 },
-  { sourceName: "The Guardian", feedUrl: "https://www.theguardian.com/football/mls/rss", hosts: ["theguardian.com"], tier: 1 },
   { sourceName: "The Football Faithful", feedUrl: "https://thefootballfaithful.com/feed/", hosts: ["thefootballfaithful.com"], tier: 2 },
   { sourceName: "Football365", feedUrl: "https://www.football365.com/feed", hosts: ["football365.com"], tier: 2 },
   { sourceName: "TEAMtalk", feedUrl: "https://www.teamtalk.com/feed", hosts: ["teamtalk.com"], tier: 2 },
@@ -161,19 +162,6 @@ const FOOTBALL_FEEDS = [
   { sourceName: "Liverpool Echo", feedUrl: "https://www.liverpoolecho.co.uk/sport/football/rss.xml", hosts: ["liverpoolecho.co.uk"], tier: 2 },
   { sourceName: "Manchester Evening News", feedUrl: "https://www.manchestereveningnews.co.uk/sport/football/rss.xml", hosts: ["manchestereveningnews.co.uk"], tier: 2 },
 ];
-/* Super Rugby Pacific — the competition's own official RSS
-   (verified live 2026-12-08). Women's Super Rugby items in the
-   feed are a different competition and are filtered out. */
-const SRP_FEEDS = [
-  { sourceName: "Super Rugby", feedUrl: "https://www.superrugby.co.nz/news/rss", hosts: ["superrugby.co.nz"], tier: 1 },
-];
-const SRP_TEAMS = ["Blues", "Chiefs", "Crusaders", "Highlanders", "Hurricanes", "Brumbies", "Reds", "Waratahs", "Western Force", "Fijian Drua", "Moana Pasifika"];
-function isSrpNews(c) {
-  if (/women/i.test(c.headline)) return false;
-  const t = tagTextAll(c);
-  if (/super rugby/i.test(t)) return true;
-  return SRP_TEAMS.some((name) => t.includes(name));
-}
 /* Basketball — ESPN's published league RSS feeds (verified live
    2026-12-08; RSS only, never the banned ESPN unofficial API). */
 const NBL_FEEDS = [
@@ -181,15 +169,6 @@ const NBL_FEEDS = [
 ];
 const NBA_FEEDS = [
   { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/nba/news", hosts: ["espn.com"], tier: 1 },
-];
-/* NHL and MLB (added 2026-12-08 with the leagues) — ESPN's
-   published league RSS feeds, the same feed family as AFL / NBL /
-   NBA above; RSS only, never the banned ESPN unofficial API. */
-const NHL_FEEDS = [
-  { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/nhl/news", hosts: ["espn.com"], tier: 1 },
-];
-const MLB_FEEDS = [
-  { sourceName: "ESPN", feedUrl: "https://www.espn.com/espn/rss/mlb/news", hosts: ["espn.com"], tier: 1 },
 ];
 const AFL_CLUBS = [
   "Adelaide Crows", "Brisbane Lions", "Carlton", "Collingwood", "Essendon", "Fremantle",
@@ -336,14 +315,10 @@ const FOOTBALL_TEAM_LEAGUES = [
      unrelated headlines, so they are left to the Ligue 1
      keyword below. */
   { key: "fl1", clubs: ["Paris Saint-Germain", "Marseille", "Monaco", "Lille", "Lyon", "Strasbourg", "Rennes", "Toulouse", "Auxerre", "Le Havre", "Nantes", "Lorient", "Metz", "Paris FC"] },
-  { key: "ded", clubs: ["Ajax", "PSV Eindhoven", "Feyenoord", "Utrecht", "AZ Alkmaar", "Twente", "Go Ahead Eagles", "Heerenveen", "Groningen", "Sparta Rotterdam", "Fortuna Sittard", "NEC Nijmegen", "PEC Zwolle", "Heracles", "Excelsior", "Volendam", "Telstar", "NAC Breda"] },
   { key: "ppl", clubs: ["Sporting CP", "Benfica", "Porto", "Braga", "Vitória Guimarães", "Vitoria Guimaraes", "Santa Clara", "Gil Vicente", "Moreirense", "Rio Ave", "Famalicão", "Famalicao", "Estoril", "Arouca", "Casa Pia", "Nacional", "Estrela Amadora", "Tondela", "Alverca"] },
-  { key: "bsa", clubs: ["Flamengo", "Palmeiras", "São Paulo", "Sao Paulo", "Corinthians", "Atlético Mineiro", "Atletico Mineiro", "Fluminense", "Botafogo", "Internacional", "Grêmio", "Gremio", "Santos", "Bahia", "Cruzeiro", "Vasco da Gama", "Fortaleza", "Ceará", "Ceara", "Vitória", "Vitoria", "Sport Recife", "Juventude", "Mirassol", "Red Bull Bragantino"] },
   { key: "elc", clubs: ["Birmingham City", "Blackburn Rovers", "Bristol City", "Charlton Athletic", "Derby County", "Leicester City", "Middlesbrough", "Millwall", "Norwich City", "Oxford United", "Portsmouth", "Preston North End", "Queens Park Rangers", "Sheffield United", "Sheffield Wednesday", "Stoke City", "Swansea City", "Watford", "West Bromwich Albion", "Wrexham"] },
   { key: "alm", clubs: ["Sydney FC", "Melbourne Victory", "Melbourne City", "Western Sydney Wanderers", "Brisbane Roar", "Adelaide United", "Perth Glory", "Wellington Phoenix", "Central Coast Mariners", "Newcastle Jets", "Macarthur FC", "Western United", "Auckland FC"] },
   { key: "scot", clubs: ["Celtic", "Rangers", "Heart of Midlothian", "Hibernian", "Aberdeen", "Dundee United", "Dundee", "Motherwell", "Kilmarnock", "St Mirren", "St Johnstone", "Falkirk", "Livingston"] },
-  { key: "saudi", clubs: ["Al-Hilal", "Al Hilal", "Al-Nassr", "Al Nassr", "Al-Ittihad", "Al Ittihad", "Al-Ahli", "Al Ahli", "Al-Ettifaq", "Al-Shabab", "Al-Taawoun", "Al-Qadsiah", "Al-Fateh", "Al-Fayha", "Damac"] },
-  { key: "mls", clubs: ["Inter Miami", "LA Galaxy", "Los Angeles FC", "LAFC", "Seattle Sounders", "Columbus Crew", "FC Cincinnati", "Atlanta United", "New York City FC", "New York Red Bulls", "Toronto FC", "Vancouver Whitecaps", "Portland Timbers", "Austin FC", "Charlotte FC", "Chicago Fire", "Houston Dynamo", "Nashville SC", "Orlando City", "Philadelphia Union", "Real Salt Lake", "San Jose Earthquakes", "Sporting Kansas City", "St. Louis City", "San Diego FC", "New England Revolution", "Minnesota United", "CF Montréal", "CF Montreal", "FC Dallas", "Colorado Rapids", "D.C. United", "DC United"] },
 ];
 
 export function classifyFootballLeague(c) {
@@ -359,24 +334,16 @@ export function classifyFootballLeague(c) {
      women's story never files under the men: its name in either
      word order, its naming-rights name (the women's comp is the
      Ninja A-League; the men's is the Isuzu UTE A-League), or an
-     A-League Women URL all file it under alw. The Brasileirao
-     (whose own name is "Brazilian Serie A") is checked before
-     Serie A. */
+     A-League Women URL all file it under alw. */
   if (/scottish premiership|\bspfl\b/i.test(t)) return "scot";
-  if (/saudi pro league|roshn saudi league/i.test(t)) return "saudi";
-  if (/\bmls\b|major league soccer/i.test(t)) return "mls";
   if (/a-?league women|women'?s a-?league|ninja a-?league/i.test(t)) return "alw";
   if (/a-?league[-/ ]women/i.test(c.url)) return "alw";
   if (/isuzu ute a-?league/i.test(t)) return "alm";
-  if (/world cup/i.test(t)) return "wc";
-  if (/european championship|uefa euro/i.test(t)) return "ec";
   if (/champions league/i.test(t)) return "cl";
-  if (/brasileir|campeonato brasileiro|brazilian serie a/i.test(t)) return "bsa";
   if (/la ?liga/i.test(t)) return "pd";
   if (/serie a/i.test(t)) return "sa";
   if (/bundesliga/i.test(t)) return "bl1";
   if (/ligue 1/i.test(t)) return "fl1";
-  if (/eredivisie/i.test(t)) return "ded";
   if (/primeira liga|liga portugal/i.test(t)) return "ppl";
   if (/efl championship|english championship|championship play-?offs?/i.test(t)) return "elc";
   if (/premier league/i.test(t)) return "pl";
@@ -447,17 +414,10 @@ async function gather(key) {
        men's and women's Big Bash split strictly. */
     const items = await fetchPoolCached("cricket", BBL_FEEDS);
     pool = items.filter(key === "bbl" ? isBblNews : isWbblNews);
-  } else if (key === "srp") {
-    const items = await fetchPoolCached("rugby", SRP_FEEDS);
-    pool = items.filter(isSrpNews);
   } else if (key === "nbl") {
     pool = await fetchPoolCached("nbl", NBL_FEEDS);
   } else if (key === "nba") {
     pool = await fetchPoolCached("nba", NBA_FEEDS);
-  } else if (key === "nhl") {
-    pool = await fetchPoolCached("nhl", NHL_FEEDS);
-  } else if (key === "mlb") {
-    pool = await fetchPoolCached("mlb", MLB_FEEDS);
   } else {
     /* Football: the shared pool, tagged per league; an untaggable
        story is dropped from every football feed. */

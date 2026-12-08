@@ -122,7 +122,7 @@ function loadStoredView(): string {
 /* league-tagged news only.                                         */
 /* ------------------------------------------------------------------ */
 
-type SportGroupId = "all" | "afl" | "cricket" | "football" | "rugby" | "basketball" | "icehockey" | "baseball";
+type SportGroupId = "all" | "afl" | "cricket" | "football" | "basketball";
 type LeagueDef = { key: string; label: string };
 const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label);
 
@@ -134,39 +134,30 @@ const CRICKET_LEAGUES: LeagueDef[] = [
   { key: "bbl", label: "BBL" },
   { key: "bblw", label: "BBLW" },
 ].sort(byLabel);
-/* Football leagues — fourteen (2026-12-08 layout patch): twelve
-   from football-data.org (English Premier League, LaLiga, Serie A,
-   Bundesliga, Ligue 1, Eredivisie, Primeira Liga, Brasileirao,
-   Championship, Champions League, World Cup, European
-   Championship) and A-League Men / A-League Women from
-   API-Football. Sorted alphabetically by label below — the
-   Premier League is titled "English Premier League" (2026-12-08)
-   so it files under E everywhere leagues are listed. */
+/* Football leagues — eleven: eight from football-data.org
+   (English Premier League, LaLiga, Serie A, Bundesliga, Ligue 1,
+   Primeira Liga, Championship, Champions League) and A-League
+   Men / A-League Women / Scottish Premiership from API-Football.
+   Sorted alphabetically by label below — the Premier League is
+   titled "English Premier League" (2026-12-08) so it files
+   under E everywhere leagues are listed. (Eredivisie,
+   Brasileirao, World Cup, European Championship, Saudi Pro
+   League and MLS were cut on 2026-12-08, with Super Rugby
+   Pacific, NHL and MLB — 17 leagues remain in the app.) */
 const FOOTBALL_LEAGUES: LeagueDef[] = [
   { key: "pl", label: "English Premier League" },
   { key: "pd", label: "LaLiga" },
   { key: "sa", label: "Serie A" },
   { key: "bl1", label: "Bundesliga" },
   { key: "fl1", label: "Ligue 1" },
-  { key: "ded", label: "Eredivisie" },
   { key: "ppl", label: "Primeira Liga" },
-  { key: "bsa", label: "Brasileirao" },
   { key: "elc", label: "Championship" },
   { key: "cl", label: "Champions League" },
-  { key: "wc", label: "World Cup" },
-  { key: "ec", label: "European Championship" },
   { key: "alm", label: "A-League Men" },
   { key: "alw", label: "A-League Women" },
-  /* Added 2026-12-08 via API-Sports (same API-Football bucket as
-     the A-Leagues): Scottish Premiership, Saudi Pro League, MLS.
-     Sorted alphabetically by label below, like every league. */
   { key: "scot", label: "Scottish Premiership" },
-  { key: "saudi", label: "Saudi Pro League" },
-  { key: "mls", label: "MLS" },
 ].sort(byLabel);
 
-/* Rugby — one league (2026-12-08, via API-Sports API-Rugby). */
-const RUGBY_LEAGUES: LeagueDef[] = [{ key: "srp", label: "Super Rugby Pacific" }].sort(byLabel);
 /* Basketball — two leagues (2026-12-08, via API-Sports
    API-Basketball, a licensed provider — not the ESPN unofficial
    API that forced the NBA out in the 2026-12-07 legal audit). */
@@ -174,12 +165,6 @@ const BASKETBALL_LEAGUES: LeagueDef[] = [
   { key: "nbl", label: "NBL" },
   { key: "nba", label: "NBA" },
 ].sort(byLabel);
-
-/* Ice Hockey and Baseball — one league each (added 2026-12-08,
-   via API-Sports API-Hockey / API-Baseball on the same single
-   API-Sports key, each sport on its own daily quota). */
-const ICE_HOCKEY_LEAGUES: LeagueDef[] = [{ key: "nhl", label: "NHL" }].sort(byLabel);
-const BASEBALL_LEAGUES: LeagueDef[] = [{ key: "mlb", label: "MLB" }].sort(byLabel);
 
 const SPORT_GROUPS_DEFS: Array<{
   id: Exclude<SportGroupId, "all">;
@@ -190,10 +175,7 @@ const SPORT_GROUPS_DEFS: Array<{
   { id: "afl", label: "AFL", leagues: AFL_LEAGUES, primaryKey: "afl" },
   { id: "cricket", label: "Cricket", leagues: CRICKET_LEAGUES, primaryKey: "bbl" },
   { id: "football", label: "Football", leagues: FOOTBALL_LEAGUES, primaryKey: "pl" },
-  { id: "rugby", label: "Rugby", leagues: RUGBY_LEAGUES, primaryKey: "srp" },
   { id: "basketball", label: "Basketball", leagues: BASKETBALL_LEAGUES, primaryKey: "nbl" },
-  { id: "icehockey", label: "Ice Hockey", leagues: ICE_HOCKEY_LEAGUES, primaryKey: "nhl" },
-  { id: "baseball", label: "Baseball", leagues: BASEBALL_LEAGUES, primaryKey: "mlb" },
 ];
 const SPORT_GROUPS = [...SPORT_GROUPS_DEFS].sort(byLabel);
 
@@ -201,10 +183,6 @@ const ALL_LEAGUE_KEYS: string[] = SPORT_GROUPS.flatMap((g) => g.leagues.map((l) 
 const LEAGUE_LABELS: Record<string, string> = Object.fromEntries(
   SPORT_GROUPS.flatMap((g) => g.leagues.map((l) => [l.key, l.label] as const)),
 );
-/* Competitions that are empty out of season by design — their
-   empty states say so instead of looking broken. */
-const OUT_OF_SEASON_KEYS: ReadonlySet<string> = new Set(["wc", "ec"]);
-
 /* The league an in-house ChipKickMedia article belongs to.
    In-house articles exist only for the AFL family and the BBL;
    anything else returns null and never renders in the feed. */
@@ -4773,20 +4751,16 @@ function TermsView() {
 type Ladder = ApiResponse<typeof api, "getStandings">["ladders"][number];
 
 /* One league's full ladder table (Pos, Team, P, W, L, Pts, then
-   % for AFL / AFLW, NRR for BBL / BBLW, GD for football and ice
-   hockey, PD for rugby; basketball and baseball hide Pts and end
-   on Win %). Shared by the Standings detail view and the Teams
-   tab's Standings pill, so both render the identical table. */
+   % for AFL / AFLW, NRR for BBL / BBLW, GD for football;
+   basketball hides Pts and ends on Win %). Shared by the
+   Standings detail view and the Teams tab's Standings pill, so
+   both render the identical table. */
 function LadderTable({ ladder }: { ladder: Ladder }) {
   const isBbl = ladder.key === "bbl" || ladder.key === "bblw";
   const isFootball = FOOTBALL_LEAGUES.some((l) => l.key === ladder.key);
   /* Basketball ladders have no points column — they rank on win
-     percentage, so Pts is hidden and the last column is Win %.
-     Baseball (MLB) ranks the same way. Rugby's last column is
-     points difference (PD); ice hockey's is goal difference. */
-  const isBasketball = ladder.key === "nbl" || ladder.key === "nba" || ladder.key === "mlb";
-  const isRugby = ladder.key === "srp";
-  const isHockey = ladder.key === "nhl";
+     percentage, so Pts is hidden and the last column is Win %. */
+  const isBasketball = ladder.key === "nbl" || ladder.key === "nba";
   const showDraws = ladder.rows.some((r) => r.draws > 0);
   return (
     <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
@@ -4804,7 +4778,7 @@ function LadderTable({ ladder }: { ladder: Ladder }) {
             {!isBasketball && (
               <th scope="col" className="px-1 py-2.5 text-right font-black">Pts</th>
             )}
-            <th scope="col" className="px-2.5 py-2.5 text-right font-black">{isBbl ? "NRR" : isFootball || isHockey ? "GD" : isRugby ? "PD" : isBasketball ? "Win %" : "%"}</th>
+            <th scope="col" className="px-2.5 py-2.5 text-right font-black">{isBbl ? "NRR" : isFootball ? "GD" : isBasketball ? "Win %" : "%"}</th>
           </tr>
         </thead>
         <tbody>
@@ -4840,7 +4814,7 @@ function LadderTable({ ladder }: { ladder: Ladder }) {
                     ? r.nrr !== null
                       ? r.nrr.toFixed(3)
                       : "—"
-                    : isFootball || isRugby || isHockey
+                    : isFootball
                       ? r.gd !== null
                         ? r.gd > 0
                           ? `+${r.gd}`
@@ -4985,7 +4959,11 @@ function StandingsView({
               {league.label}
             </span>
             <span className="mt-0.5 block text-[12px] text-[var(--dim)]">
-              {ladder ? updatedAgoLabel(ladder.updatedAt) : "Not fetched yet"}
+              {ladder
+                ? ladder.offSeason
+                  ? "Off season"
+                  : updatedAgoLabel(ladder.updatedAt)
+                : "Not fetched yet"}
             </span>
           </button>
           {/* Controls on their own row so nothing squeezes or
@@ -5058,15 +5036,15 @@ function StandingsView({
               <p className="py-2 text-sm leading-relaxed text-[var(--dim)]">
                 {!ladder || ladder.updatedAt === null
                   ? "Ladder not fetched yet — waiting for the first scan. Ladders update daily at 6am Adelaide."
-                  : OUT_OF_SEASON_KEYS.has(league.key)
-                    ? "No ladder right now — this competition is out of season."
+                  : ladder.offSeason
+                    ? "Off season — this league's season has finished, so there is no live ladder. Its news still updates as normal."
                     : "This ladder hasn't loaded yet."}
               </p>
             ) : (
               <>
                 <LadderTable ladder={ladder} />
                 <p className="mt-2.5 flex flex-wrap items-center gap-x-3 text-[12px] text-[var(--dim)]">
-                  <span>{updatedAgoLabel(ladder.updatedAt)}</span>
+                  <span>{ladder.offSeason ? "Off season" : updatedAgoLabel(ladder.updatedAt)}</span>
                   <a
                     href={ladder.officialUrl}
                     target="_blank"
@@ -5462,20 +5440,10 @@ const FALLBACK_TEAMS: Record<string, string[]> = {
     "Metz", "Monaco", "Nantes", "Nice", "Paris FC", "Paris Saint-Germain", "Rennes", "Strasbourg",
     "Toulouse",
   ],
-  ded: [
-    "Ajax", "AZ Alkmaar", "Excelsior", "Feyenoord", "Fortuna Sittard", "Go Ahead Eagles",
-    "Groningen", "Heerenveen", "Heracles Almelo", "NAC Breda", "NEC Nijmegen", "PEC Zwolle",
-    "PSV Eindhoven", "Sparta Rotterdam", "Telstar", "Twente", "Utrecht", "Volendam",
-  ],
   ppl: [
     "Alverca", "Arouca", "AVS", "Benfica", "Braga", "Casa Pia", "Estoril", "Estrela Amadora",
     "Famalicão", "Gil Vicente", "Moreirense", "Nacional", "Porto", "Rio Ave", "Santa Clara",
     "Sporting CP", "Tondela", "Vitória Guimarães",
-  ],
-  bsa: [
-    "Atlético Mineiro", "Bahia", "Botafogo", "Ceará", "Corinthians", "Cruzeiro", "Flamengo",
-    "Fluminense", "Fortaleza", "Grêmio", "Internacional", "Juventude", "Mirassol", "Palmeiras",
-    "Red Bull Bragantino", "Santos", "São Paulo", "Sport Recife", "Vasco da Gama", "Vitória",
   ],
   elc: [
     "Birmingham City", "Blackburn Rovers", "Bristol City", "Charlton Athletic", "Coventry City",
@@ -5484,37 +5452,9 @@ const FALLBACK_TEAMS: Record<string, string[]> = {
     "Sheffield United", "Sheffield Wednesday", "Southampton", "Stoke City", "Swansea City",
     "Watford", "West Bromwich Albion", "Wrexham",
   ],
-  wc: [
-    "Argentina", "Australia", "Belgium", "Brazil", "Canada", "Croatia", "Denmark", "England",
-    "France", "Germany", "Italy", "Japan", "Mexico", "Morocco", "Netherlands", "Norway",
-    "Portugal", "Spain", "Switzerland", "United States", "Uruguay",
-  ],
-  ec: [
-    "Austria", "Belgium", "Croatia", "Czechia", "Denmark", "England", "France", "Germany",
-    "Hungary", "Italy", "Netherlands", "Norway", "Poland", "Portugal", "Scotland", "Spain",
-    "Sweden", "Switzerland", "Türkiye", "Ukraine", "Wales",
-  ],
   scot: [
     "Aberdeen", "Celtic", "Dundee", "Dundee United", "Falkirk", "Heart of Midlothian",
     "Hibernian", "Kilmarnock", "Livingston", "Motherwell", "Rangers", "St Mirren",
-  ],
-  saudi: [
-    "Al-Ahli", "Al-Ettifaq", "Al-Fateh", "Al-Fayha", "Al-Hazem", "Al-Hilal", "Al-Ittihad",
-    "Al-Khaleej", "Al-Kholood", "Al-Najma", "Al-Nassr", "Al-Okhdood", "Al-Qadsiah",
-    "Al-Riyadh", "Al-Shabab", "Al-Taawoun", "Damac", "Neom SC",
-  ],
-  mls: [
-    "Atlanta United", "Austin FC", "Charlotte FC", "Chicago Fire", "FC Cincinnati",
-    "Colorado Rapids", "Columbus Crew", "D.C. United", "FC Dallas", "Houston Dynamo",
-    "Inter Miami", "LA Galaxy", "Los Angeles FC", "Minnesota United", "CF Montréal",
-    "Nashville SC", "New England Revolution", "New York City FC", "New York Red Bulls",
-    "Orlando City", "Philadelphia Union", "Portland Timbers", "Real Salt Lake",
-    "San Diego FC", "San Jose Earthquakes", "Seattle Sounders", "Sporting Kansas City",
-    "St. Louis City", "Toronto FC", "Vancouver Whitecaps",
-  ],
-  srp: [
-    "Blues", "Brumbies", "Chiefs", "Crusaders", "Fijian Drua", "Highlanders", "Hurricanes",
-    "Moana Pasifika", "Reds", "Waratahs", "Western Force",
   ],
   nbl: [
     "Adelaide 36ers", "Brisbane Bullets", "Cairns Taipans", "Illawarra Hawks",
@@ -5530,27 +5470,6 @@ const FALLBACK_TEAMS: Record<string, string[]> = {
     "New York Knicks", "Oklahoma City Thunder", "Orlando Magic", "Philadelphia 76ers",
     "Phoenix Suns", "Portland Trail Blazers", "Sacramento Kings", "San Antonio Spurs",
     "Toronto Raptors", "Utah Jazz", "Washington Wizards",
-  ],
-  nhl: [
-    "Anaheim Ducks", "Boston Bruins", "Buffalo Sabres", "Calgary Flames",
-    "Carolina Hurricanes", "Chicago Blackhawks", "Colorado Avalanche",
-    "Columbus Blue Jackets", "Dallas Stars", "Detroit Red Wings", "Edmonton Oilers",
-    "Florida Panthers", "Los Angeles Kings", "Minnesota Wild", "Montreal Canadiens",
-    "Nashville Predators", "New Jersey Devils", "New York Islanders", "New York Rangers",
-    "Ottawa Senators", "Philadelphia Flyers", "Pittsburgh Penguins", "San Jose Sharks",
-    "Seattle Kraken", "St. Louis Blues", "Tampa Bay Lightning", "Toronto Maple Leafs",
-    "Utah Mammoth", "Vancouver Canucks", "Vegas Golden Knights", "Washington Capitals",
-    "Winnipeg Jets",
-  ],
-  mlb: [
-    "Arizona Diamondbacks", "Athletics", "Atlanta Braves", "Baltimore Orioles",
-    "Boston Red Sox", "Chicago Cubs", "Chicago White Sox", "Cincinnati Reds",
-    "Cleveland Guardians", "Colorado Rockies", "Detroit Tigers", "Houston Astros",
-    "Kansas City Royals", "Los Angeles Angels", "Los Angeles Dodgers", "Miami Marlins",
-    "Milwaukee Brewers", "Minnesota Twins", "New York Mets", "New York Yankees",
-    "Philadelphia Phillies", "Pittsburgh Pirates", "San Diego Padres",
-    "San Francisco Giants", "Seattle Mariners", "St. Louis Cardinals", "Tampa Bay Rays",
-    "Texas Rangers", "Toronto Blue Jays", "Washington Nationals",
   ],
 };
 
@@ -6357,7 +6276,11 @@ function ScheduleView({
         key,
         matchup: team,
         when: null as string | null,
-        status: "Season complete — no upcoming match",
+        /* A finished league reads "Off season" (the server flags
+           it on the set) — never "season complete". A league that
+           is still running but has no game for this team says so
+           plainly instead. */
+        status: set.offSeason ? "Off season" : "No upcoming match",
         label,
       };
     const opponent = sameTeamName(game.homeTeam, team) ? game.awayTeam : game.homeTeam;
@@ -6446,7 +6369,7 @@ function ScheduleView({
             key: l.key,
             label: l.label,
             mode: "next",
-            note: "Season complete — no upcoming matches",
+            note: set.offSeason ? "Off season" : "No upcoming matches",
             fixtureGroups: [],
           },
         ];
@@ -7093,6 +7016,11 @@ function FixturesView({
           {selected.label}
         </h1>
         <p className="mt-1 text-[13px] text-[var(--dim)]">{updatedAgoLabel(selected.updatedAt)}</p>
+        {selected.offSeason && (
+          <p className="mt-1 text-[13px] font-bold text-[var(--accent)]">
+            Off season — this league's season has finished. Its news still updates as normal.
+          </p>
+        )}
 
         {!hasGames ? (
           <div className="mt-6 rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-5 py-10 text-center">
@@ -7105,13 +7033,13 @@ function FixturesView({
                   Waiting for the first scan — fixtures update on Tuesday and Friday at 6am Adelaide.
                 </p>
               </>
-            ) : OUT_OF_SEASON_KEYS.has(selected.key) ? (
+            ) : selected.offSeason ? (
               <>
                 <p className="text-lg font-black tracking-wide uppercase">
-                  No fixtures — out of season
+                  Off season
                 </p>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--dim)]">
-                  This competition is out of season. Its fixtures appear here when the next edition is scheduled.
+                  This league's season has finished. Its fixtures appear here again when the next season is scheduled — its news still updates as normal.
                 </p>
               </>
             ) : (
@@ -7205,11 +7133,9 @@ function FixturesView({
                         {updatedAgoLabel(set.updatedAt)}
                         {set.upcoming.length > 0
                           ? ` · ${set.upcoming.length} upcoming`
-                          : set.results.length > 0
-                            ? " · season complete"
-                            : OUT_OF_SEASON_KEYS.has(set.key) && set.updatedAt
-                              ? " · out of season"
-                              : ""}
+                          : set.offSeason
+                            ? " · off season"
+                            : ""}
                         {set.results.length > 0 ? ` · ${set.results.length} results` : ""}
                       </p>
                     </div>
