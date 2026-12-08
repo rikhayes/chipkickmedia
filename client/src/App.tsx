@@ -3234,7 +3234,7 @@ export function App() {
       >
         <div key={viewFadeKey} className={isFadingOut ? "view-fade-out" : "view-fade"}>
         {allQuery.isPending && !articlesStuck ? (
-          <p className="py-16 text-center text-[var(--dim)]">Loading AFL news…</p>
+          <p className="py-16 text-center text-[var(--dim)]">Loading news…</p>
         ) : (allQuery.isError || articlesStuck) && !allQuery.data ? (
           <div className="py-16 text-center">
             <p className="font-semibold">The feed didn't load.</p>
@@ -5022,7 +5022,7 @@ function StandingsView({
                     aria-label={`Move ${league.label} up in Standings`}
                     disabled={reorder.index === 0}
                     onClick={() => moveLeague(league.key, -1)}
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#1e9e4a] text-[14px] font-black text-white disabled:opacity-35"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d9b877] text-[14px] font-black text-[#0e0e0e] disabled:opacity-35"
                   >
                     ↑
                   </button>
@@ -5031,7 +5031,7 @@ function StandingsView({
                     aria-label={`Move ${league.label} down in Standings`}
                     disabled={reorder.index === reorder.count - 1}
                     onClick={() => moveLeague(league.key, 1)}
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d63a2f] text-[14px] font-black text-white disabled:opacity-35"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d9b877] text-[14px] font-black text-[#0e0e0e] disabled:opacity-35"
                   >
                     ↓
                   </button>
@@ -6846,7 +6846,7 @@ function ScheduleView({
                     fixture list sits below the box, never flowing
                     straight out of the header. Inside the box the
                     labelled Show / Close pill sits on the left,
-                    clearly separated from the green up / red down
+                    clearly separated from the gold up / down
                     circles grouped on the right, so the fold
                     control is never a tiny arrow squeezed against
                     the move arrows. */}
@@ -6891,7 +6891,7 @@ function ScheduleView({
                       aria-label={`Move ${grp.label} up in My Teams`}
                       disabled={grpIdx === 0}
                       onClick={() => moveMyTeamsGroup(grp.key, -1)}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#1e9e4a] text-[14px] font-black text-white disabled:opacity-35"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d9b877] text-[14px] font-black text-[#0e0e0e] disabled:opacity-35"
                     >
                       ↑
                     </button>
@@ -6900,7 +6900,7 @@ function ScheduleView({
                       aria-label={`Move ${grp.label} down in My Teams`}
                       disabled={grpIdx === lineGroups.length - 1}
                       onClick={() => moveMyTeamsGroup(grp.key, 1)}
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d63a2f] text-[14px] font-black text-white disabled:opacity-35"
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#d9b877] text-[14px] font-black text-[#0e0e0e] disabled:opacity-35"
                     >
                       ↓
                     </button>
@@ -7055,18 +7055,36 @@ function FixturesView({
 }) {
   const selected = focusKey ? sets.find((s) => s.key === focusKey) : undefined;
 
+  /* Full Schedule navigation stays INSIDE Full Schedule (Rik,
+     2026-12-08 fix log): opening a league from the list remembers
+     the list's scroll position, and the league detail's Back goes
+     to the Full Schedule list — never out to "[Sport] News", which
+     is where the shared detail-view Back stack used to send it. */
+  const listScrollRef = useRef<number | null>(null);
+  const openLeague = (key: string) => {
+    listScrollRef.current = window.scrollY;
+    onFocus(key);
+  };
+  const backToList = () => onFocus(null);
+  useEffect(() => {
+    if (selected || listScrollRef.current === null) return;
+    const y = listScrollRef.current;
+    listScrollRef.current = null;
+    const raf = window.requestAnimationFrame(() => window.scrollTo(0, y));
+    return () => window.cancelAnimationFrame(raf);
+  }, [selected]);
+
   if (selected) {
     const hasGames = selected.upcoming.length > 0 || selected.results.length > 0;
-    const selectedSportLabel = LEAGUE_LABELS[selected.key] ?? backLabel ?? "Back to News";
     return (
       <div>
         {onBack && (
-          <StickyBackBar label={`Back to ${selectedSportLabel} News`} onBack={onBack} stickyTop={stickyTop} />
+          <StickyBackBar label="Back to Full Schedule" onBack={backToList} stickyTop={stickyTop} />
         )}
         <button
           type="button"
           aria-label="Back to all fixtures"
-          onClick={() => onFocus(null)}
+          onClick={backToList}
           className="mt-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-semibold"
         >
           ← All fixtures
@@ -7171,7 +7189,7 @@ function FixturesView({
                       <button
                         type="button"
                         aria-label={`Open the full fixtures: ${set.label}`}
-                        onClick={() => onFocus(set.key)}
+                        onClick={() => openLeague(set.key)}
                         className="block w-full text-left"
                       >
                         <span className="flex items-start justify-between gap-3">
