@@ -36,7 +36,10 @@
  *   not set, these leagues fall back to TheSportsDB's free
  *   public API (ladder computed from a full-season per-round
  *   sweep of results, dropped rounds retried).
- * - API-Football leagues (A-League Men 188, A-League Women 189,
+ * - API-Football leagues (A-League Men 188, A-League Women 190 —
+ *   corrected 2026-12-08: 189 is the ACT NPL in API-Football,
+ *   per TheSportsDB's own league directory cross-reference,
+ *   verified live via lookupleague.php —
  *   Scottish Premiership 179): api-football (api-sports.io), key
  *   read from the API_FOOTBALL_KEY Netlify env var. ANY failure
  *   of the API call — missing key, rejection, empty response —
@@ -210,7 +213,11 @@ async function bblLadder() {
      series ids cricket.com.au's BBL ladder page embeds. */
   const ids = new Set(await caCompetitionIds(false).catch(() => []));
   for (const id of await caDiscoverIds("https://www.cricket.com.au/big-bash/ladder").catch(() => [])) ids.add(id);
-  for (const id of ids) {
+  /* Capped (fixed 2026-12-08): the competitions list can name
+     dozens of historical Big Bash ids, each costing a fetch —
+     an uncapped walk could hold its lane for minutes. The list
+     is newest-first, so the first few are the live candidates. */
+  for (const id of [...ids].slice(0, 6)) {
     if (id === lastBblCompetitionId) continue;
     const rows = await caLadderFor(id, " Men").catch(() => null);
     if (rows) { lastBblCompetitionId = id; return rows; }
@@ -231,7 +238,8 @@ async function bblwLadder() {
   for (const page of ["https://www.cricket.com.au/wbbl/ladder", "https://www.cricket.com.au/wbbl"]) {
     for (const id of await caDiscoverIds(page).catch(() => [])) ids.add(id);
   }
-  for (const id of ids) {
+  /* Capped like bblLadder above — newest-first candidates only. */
+  for (const id of [...ids].slice(0, 6)) {
     if (id === lastBblCompetitionId) continue;
     const rows = await caLadderFor(id, " Women").catch(() => null);
     if (rows) { lastBblwCompetitionId = id; return rows; }
@@ -254,6 +262,17 @@ async function fdThrottle() {
   const slot = fdChain.then(async () => {
     for (;;) {
       const now = Date.now();
+      /* Never sleep past the run's soft deadline (fixed
+         2026-12-08, the standings timeout): with the burst
+         spent, a refill wait is ~6s per call, and a lane that
+         queued behind the other leagues' attempts could sit in
+         throttle sleeps long past the platform limit — the run
+         then died with no response at all (Netlify's Inactivity
+         Timeout). Past the deadline the league fails fast with
+         the reason named and the run still returns its JSON. */
+      if (runDeadlineAt && now > runDeadlineAt) {
+        throw new Error("football-data.org throttle wait passed the refresh deadline");
+      }
       fdTokens = Math.min(10, fdTokens + (now - fdLastRefill) / 6000);
       fdLastRefill = now;
       if (fdTokens >= 1) { fdTokens -= 1; return; }
@@ -317,14 +336,26 @@ function fdLadder(leagueKey, code, outOfSeasonOk) {
       throw new Error(`football-data.org returned no ${code} standings`);
     }
     const rows = [];
+    const seen = new Set();
     for (const entry of list) {
       const tableRec = rec(entry);
+      /* football-data.org returns THREE tables per group — type
+         TOTAL, HOME and AWAY. Only TOTAL is the ladder: taking
+         every table stored each team three times (the live EPL
+         ladder bug, fixed 2026-12-08). An entry with no type at
+         all is taken as the overall table. */
+      if (tableRec && typeof tableRec.type === "string" && tableRec.type !== "TOTAL") continue;
       const table = tableRec?.table;
       if (!Array.isArray(table)) continue;
       const group = typeof tableRec?.group === "string" && tableRec.group ? tableRec.group : null;
       for (const t of table) {
         const tr = rec(t), team = rec(tr?.team);
         if (!tr || typeof team?.name !== "string") continue;
+        /* A team appears once per group, overall only — the
+           first (TOTAL) row wins. */
+        const dedupeKey = `${group ?? ""}::${team.name}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
         rows.push(row({
           pos: num(tr.position), team: team.name, played: num(tr.playedGames), wins: num(tr.won),
           losses: num(tr.lost), draws: num(tr.draw), points: num(tr.points),
@@ -386,13 +417,33 @@ function tsdbSeasonFor(def) {
 /* TheSportsDB's free public key is shared and soft-limits under
    sustained load (HTTP 200 with no events after ~200 requests in
    a window — verified live 2026-12-08), so every round request
-   takes a slot on one global pacer (~200/minute sustained). */
+   takes a slot on one global pacer (~200/minute sustained).
+   SERIALISED (fixed 2026-12-08): the old pacer let concurrent
+   workers read the same next-slot time and fire together in
+   bursts, spiking far past the soft limit — the key then
+   answered empty and whole sweeps came back with no games.
+   The slots are now chained: one request every 300ms. */
+let tsdbPaceChain = Promise.resolve();
 let tsdbNextAt = 0;
 async function tsdbPace() {
-  const wait = tsdbNextAt - Date.now();
-  if (wait > 0) await sleep(wait);
-  tsdbNextAt = Date.now() + 300;
+  const slot = tsdbPaceChain.then(async () => {
+    const wait = tsdbNextAt - Date.now();
+    if (wait > 0) await sleep(wait);
+    tsdbNextAt = Date.now() + 300;
+  });
+  tsdbPaceChain = slot.catch(() => {});
+  return slot;
 }
+
+/* The current run's soft deadline (epoch ms, 0 = none), set by
+   the run below. Sweeps stop starting new rounds at it and
+   FAIL their league (the last cached ladder stays) instead of
+   overrunning the run — a ladder computed from a partial sweep
+   would be wrong, so a cut sweep is an honest failure, never a
+   silently truncated table. The football-data throttle also
+   refuses to sleep past it (see fdThrottle). */
+let sweepDeadlineAt = 0;
+let runDeadlineAt = 0;
 
 async function tsdbRoundGames(def, season, round) {
   await tsdbPace();
@@ -425,8 +476,10 @@ async function tsdbSweep(leagueKey, def) {
   const rounds = [];
   for (let r = 1; r <= def.maxRound; r += 1) rounds.push(r);
   let next = 0;
+  let aborted = false;
   const workers = Array.from({ length: 5 }, async () => {
     while (next < rounds.length) {
+      if (sweepDeadlineAt && Date.now() > sweepDeadlineAt) { aborted = true; break; }
       const r = rounds[next++];
       if (r === undefined) break;
       /* Up to three attempts per round — an empty response can
@@ -443,6 +496,13 @@ async function tsdbSweep(leagueKey, def) {
     }
   });
   await Promise.all(workers);
+  if (aborted) {
+    /* Stopped at the run's soft deadline: fail the league (its
+       last cached ladder stays) rather than computing a ladder
+       from a partial sweep — the stalest-first order retries
+       this league first on the next run. */
+    throw new Error("TheSportsDB sweep stopped at the refresh deadline");
+  }
   if (def.expectedTotal !== undefined && byId.size < def.expectedTotal) {
     for (const r of emptyRounds) {
       const games = await tsdbRoundGames(def, season, r).catch(() => []);
@@ -663,7 +723,7 @@ const FD_CODES = [
 ];
 const AF_LEAGUES = [
   ["alm", 188, "A-League Men — Live Ladder", "https://aleagues.com.au"],
-  ["alw", 189, "A-League Women — Live Ladder", "https://aleagues.com.au"],
+  ["alw", 190, "A-League Women — Live Ladder", "https://aleagues.com.au"],
   /* Added 2026-12-08 — same API-Football bucket as the A-Leagues. */
   ["scot", 179, "Scottish Premiership — Live Ladder", "https://spfl.co.uk"],
 ];
@@ -700,7 +760,27 @@ const LADDERS = [
      scanned, and reported under `skipped`.
    One league failing never blanks or crashes the run: it keeps
    its last cached ladder and is named in `failed`, exactly like
-   the news function reports its feeds. */
+   the news function reports its feeds.
+
+   HARDENED 2026-12-08 (the live timeout / crash fix): the shape
+   above was not enough — the run still died twice with no JSON
+   (first an Inactivity Timeout, then a platform crash). The
+   holes, and their fixes:
+   - the soft deadline was only checked BETWEEN leagues, so one
+     slow fetcher could hold the whole run hostage: a Cricket
+     Australia discovery walk over dozens of candidate ids, a
+     football-data throttle queue sleeping ~6s per refill behind
+     the other lanes, a TheSportsDB sweep with no deadline at
+     all. Now EVERY fetch is hard-capped by a race against the
+     time left to the deadline (withFetchTimeout below), the
+     throttle refuses to sleep past the deadline, the sweep
+     stops starting rounds at it and fails its league honestly,
+     and the discovery walks are capped;
+   - nothing wrapped the run itself, so any unexpected throw
+     outside a league's own try/catch (the Blobs prologue, a
+     malformed cache) escaped as a bare platform crash page.
+     The default export now catches everything and ALWAYS
+     returns the JSON report, with the reason named. */
 
 /* Off season (2026-12-08 scan rule): a league whose cached
    fixture set has no upcoming games, at least one result, and a
@@ -709,11 +789,21 @@ const LADDERS = [
    weekly probe is what reactivates it). Its NEWS still
    refreshes hourly. A set with no results at all (a cache that
    never loaded) never counts as finished, so a mid-season
-   league can never be labelled off season by a broken cache. */
+   league can never be labelled off season by a broken cache.
+   INCOMPLETE-CACHE GUARD (fixed 2026-12-08, the EPL loop): a
+   set holding fewer games than the league's known full-season
+   total (TSDB_LEAGUES' expectedTotal — the Premier League's
+   380) NEVER counts as finished either. The live EPL cache
+   held 90 games (Matchdays 1–9, newest result 3 Nov), which
+   satisfied the plain test, so this run skipped the league and
+   the fixtures run skipped it too — the stale cache sealed
+   itself in. An incomplete cache triggers a scan, not a skip. */
 const OFF_SEASON_GRACE_MS = 7 * 24 * 3600 * 1000;
-function fixtureSetOffSeason(set, now = Date.now()) {
+function fixtureSetOffSeason(set, key, now = Date.now()) {
   if (!set || !Array.isArray(set.upcoming) || !Array.isArray(set.results)) return false;
   if (set.upcoming.length > 0 || set.results.length === 0) return false;
+  const expected = TSDB_LEAGUES[key]?.expectedTotal;
+  if (expected !== undefined && set.upcoming.length + set.results.length < expected) return false;
   let newest = 0;
   for (const g of set.results) {
     const t = new Date(g?.startUtc ?? "").getTime();
@@ -724,10 +814,54 @@ function fixtureSetOffSeason(set, now = Date.now()) {
 
 const RUN_DEADLINE_MS = 24000;
 
+/* One league's fetch, hard-capped: the race bounds it to the
+   smaller of 20s and the time left to the run's soft deadline.
+   The losing fetch keeps running in the background (its result
+   is simply never read — the worker has moved on, and only the
+   worker writes the cache), so it cannot block the run's JSON
+   or overwrite the league's last cached ladder. */
+async function withFetchTimeout(promise, key, deadline) {
+  const budget = Math.max(0, Math.min(20000, deadline - Date.now()));
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Fetch for ${key} timed out after ${Math.round(budget / 100) / 10}s — its last cached ladder stays`)),
+          budget,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* The default export wraps the run so the function ALWAYS
+   answers with its JSON report — see the hardening note above. */
 export default async (cycleAt) => {
+  try {
+    return await runRefresh(cycleAt);
+  } catch (e) {
+    return new Response(
+      JSON.stringify({
+        ok: false, function: "standings",
+        message: `Standings refresh failed before it could run: ${sanitiseError(e)}`,
+        updated: [], failed: [], errors: { run: sanitiseError(e) }, skipped: [], deferred: [],
+        ranAt: new Date().toISOString(),
+      }),
+      { headers: { "content-type": "application/json" } },
+    );
+  }
+};
+
+async function runRefresh(cycleAt) {
   const stamp = typeof cycleAt === "string" ? cycleAt : new Date().toISOString();
   const startedAt = Date.now();
   const deadline = startedAt + RUN_DEADLINE_MS;
+  runDeadlineAt = deadline;
+  sweepDeadlineAt = deadline;
   const store = getStore("chipkickmedia");
   const prev = (await store.get("standings.json", { type: "json" }).catch(() => null)) ?? { ladders: [] };
   const byKey = new Map((prev.ladders ?? []).map((l) => [l.key, l]));
@@ -753,7 +887,7 @@ export default async (cycleAt) => {
   );
   const active = [];
   for (const def of orderedLadders) {
-    if (fixtureSetOffSeason(fixtureByKey.get(def.key))) skipped.push(def.key);
+    if (fixtureSetOffSeason(fixtureByKey.get(def.key), def.key)) skipped.push(def.key);
     else active.push(def);
   }
   /* Incremental cache writes, serialised: every league that
@@ -773,7 +907,7 @@ export default async (cycleAt) => {
       if (!def) break;
       if (Date.now() > deadline) { deferred.push(def.key); continue; }
       try {
-        const result = await def.fetch();
+        const result = await withFetchTimeout(def.fetch(), def.key, deadline);
         /* A fetcher may return { rows, label } instead of bare
            rows when its data needs its own label. */
         const rows = Array.isArray(result) ? result : result.rows;
@@ -788,6 +922,8 @@ export default async (cycleAt) => {
     }
   });
   await Promise.all(workers);
+  runDeadlineAt = 0;
+  sweepDeadlineAt = 0;
   await persist();
   /* Short success message for manual browser runs — counts only,
      never any secret or env var value. */
@@ -799,4 +935,4 @@ export default async (cycleAt) => {
     }),
     { headers: { "content-type": "application/json" } },
   );
-};
+}

@@ -359,7 +359,8 @@ const STANDINGS_UA = "ChipKickMedia/1.0 (standings fetcher; contact info@heatstr
    FL1 Ligue 1, PPL Primeira Liga, ELC Championship, CL
    Champions League. API-Football (key: API_FOOTBALL_KEY, free
    tier 100 requests/day) carries ONLY: A-League Men (188),
-   A-League Women (189) and Scottish Premiership (179). The
+   A-League Women (190 — corrected 2026-12-08, see the def
+   below) and Scottish Premiership (179). The
    A-League is NOT in football-data.org and is never fetched
    from there. ANY API-Football failure (missing key, rejection,
    empty response) falls back to TheSportsDB for those three
@@ -377,7 +378,15 @@ export const FOOTBALL_LEAGUE_DEFS = {
   elc: { name: "Championship", fdCode: "ELC" },
   cl: { name: "Champions League", fdCode: "CL" },
   alm: { name: "A-League Men", afId: 188 },
-  alw: { name: "A-League Women", afId: 189 },
+  /* API-Football id 190, NOT 189 (fixed 2026-12-08): 189 is the
+     Australia ACT NPL — TheSportsDB's league directory
+     cross-references its A-League Women league (4805) to
+     API-Football v3 id 190 and its ACT NPL league (4620) to 189,
+     verified live 2026-12-08 via lookupleague.php for both.
+     Asking API-Football for league 189's fixtures could never
+     return A-League Women games, which is why this league's
+     API call always came back empty. */
+  alw: { name: "A-League Women", afId: 190 },
   scot: { name: "Scottish Premiership", afId: 179 },
 } as const;
 
@@ -1170,11 +1179,48 @@ async function fdThrottle(): Promise<void> {
    week (when the set's fetchedAt is over a week old) so the
    next season is picked up when it appears; the standings
    refresh simply skips the league — the fixtures probe is what
-   reactivates it. */
+   reactivates it.
+
+   INCOMPLETE-CACHE GUARD (fixed 2026-12-08, the EPL loop): the
+   test above is NOT sufficient on its own. A league whose
+   cached set is KNOWN INCOMPLETE — a football league holding
+   fewer games than its full-season total (the Premier League's
+   380, the totals in TSDB_LEAGUE_DEFS) — never counts as off
+   season, however old its newest result is. The live failure
+   this breaks: the EPL cache held only 90 games (Matchdays
+   1–9, newest result 3 Nov), which satisfied the plain test,
+   so every fixtures scan SKIPPED the league as off season and
+   nothing ever refreshed the very cache the decision rested
+   on — a self-sealing loop. An incomplete cache is evidence
+   the scan needs to run, not that the season is over: the
+   scan probes the source, and only a set that comes back
+   complete (or a league with no known total, judged by the
+   plain test) can read as finished afterwards. */
 const OFF_SEASON_GRACE_MS = 7 * 24 * 3600 * 1000;
 
-function fixtureDataOffSeason(data: FixtureData | null | undefined, now = Date.now()): boolean {
+/* The known full-season game total for a league, where one
+   exists (the TheSportsDB fallback totals — the same numbers
+   stalestFirstKeys uses to spot a still-growing merged set).
+   Undefined for leagues with no fixed season length (the
+   A-Leagues, the Champions League, the non-football leagues):
+   those are judged by the plain off-season test alone. */
+function expectedSeasonTotal(key: string | undefined): number | undefined {
+  if (!key) return undefined;
+  if (key === "pl") return PL_TSDB_DEF.expectedTotal;
+  return TSDB_LEAGUE_DEFS[key as FootballLeagueKey]?.expectedTotal;
+}
+
+function fixtureDataOffSeason(
+  data: FixtureData | null | undefined,
+  key?: string,
+  now = Date.now(),
+): boolean {
   if (!data || data.upcoming.length > 0 || data.results.length === 0) return false;
+  /* Known-incomplete cache: never off season (see the guard
+     note above) — the scan must probe for fresh fixtures
+     instead of skipping on the strength of a partial set. */
+  const expected = expectedSeasonTotal(key);
+  if (expected !== undefined && data.upcoming.length + data.results.length < expected) return false;
   let newest = 0;
   for (const g of data.results) {
     const t = new Date(g.startUtc).getTime();
@@ -1207,7 +1253,7 @@ async function offSeasonFixtureState(
   const out = new Map<string, { offSeason: boolean; fetchedAtMs: number }>();
   for (const r of rows) {
     out.set(r.sportKey, {
-      offSeason: fixtureDataOffSeason(parseFixtureData(r.gamesJson)),
+      offSeason: fixtureDataOffSeason(parseFixtureData(r.gamesJson), r.sportKey),
       fetchedAtMs: r.fetchedAt.getTime(),
     });
   }
@@ -2041,8 +2087,15 @@ function fdTableRows(list: unknown, outOfSeasonOk: boolean, leagueName: string):
     throw new Error(`football-data.org returned no ${leagueName} standings`);
   }
   const rows: StandingRow[] = [];
+  const seen = new Set<string>();
   for (const s of list) {
     const st = asRecord(s);
+    /* football-data.org returns THREE tables per group — type
+       TOTAL, HOME and AWAY. Only TOTAL is the ladder: taking
+       every table stored each team three times (the live EPL
+       ladder bug, fixed 2026-12-08). An entry with no type at
+       all is taken as the overall table. */
+    if (st && typeof st.type === "string" && st.type !== "TOTAL") continue;
     const table = st?.table;
     if (!Array.isArray(table)) continue;
     const group = typeof st?.group === "string" && st.group ? st.group.replace(/_/g, " ") : null;
@@ -2050,6 +2103,11 @@ function fdTableRows(list: unknown, outOfSeasonOk: boolean, leagueName: string):
       const r = asRecord(item);
       const team = asRecord(r?.team);
       if (!r || typeof team?.name !== "string") continue;
+      /* Belt and braces: a team appears once per group, overall
+         only — the first (TOTAL) row wins. */
+      const dedupeKey = `${group ?? ""}::${team.name}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       rows.push({
         pos: num(r.position, rows.length + 1),
         team: team.name,
@@ -4022,6 +4080,14 @@ export const Actions = {
     response: z.object({
       updated: z.array(z.string()),
       failed: z.array(z.string()),
+      /* Finished leagues the pass did not scan (off season), and
+         leagues the soft deadline cut off before their fetch
+         started — reported separately from failures (added
+         2026-12-08, mirroring the Netlify scan JSON) so a scan
+         report can tell "not attempted" from "attempted and
+         failed". */
+      skipped: z.array(z.string()),
+      deferred: z.array(z.string()),
       counts: z.record(z.string(), z.number()),
       /* Why each failed ladder failed (sanitised, secret-free) —
          the scan says the reason, not just the league name. */
@@ -4031,6 +4097,8 @@ export const Actions = {
     async handler(ctx) {
       const updated: string[] = [];
       const failed: string[] = [];
+      const skipped: string[] = [];
+      const deferred: string[] = [];
       const counts: Record<string, number> = {};
       const errors: Record<string, string> = {};
       const keys = await footballKeys(ctx);
@@ -4046,14 +4114,20 @@ export const Actions = {
          them (see offSeasonFixtureState). Their news still
          refreshes hourly. */
       const offSeasonState = await offSeasonFixtureState(ctx);
-      const active = ordered.filter((key) => !offSeasonState.get(key)?.offSeason);
+      const active = ordered.filter((key) => {
+        if (offSeasonState.get(key)?.offSeason) {
+          skipped.push(key);
+          return false;
+        }
+        return true;
+      });
       sweepDeadlineAt = deadline;
       const results = await mapPool(active, 3, async (key) => ({
         key,
         result:
           Date.now() > deadline
             ? ({
-                status: "failed",
+                status: "deferred",
                 rows: 0,
                 error: "Refresh deadline reached before this ladder was fetched",
               } as const)
@@ -4065,13 +4139,16 @@ export const Actions = {
         if (result.status === "updated") {
           updated.push(key);
           counts[key] = result.rows;
+        } else if (result.status === "deferred") {
+          deferred.push(key);
+          if (result.error) errors[key] = result.error;
         } else {
           failed.push(key);
           if (result.error) errors[key] = result.error;
         }
       }
       if (updated.length > 0) ctx.invalidateQueries();
-      return { updated, failed, counts, errors };
+      return { updated, failed, skipped, deferred, counts, errors };
     },
   }),
 
@@ -4092,7 +4169,7 @@ export const Actions = {
         /* Off season: a finished league's set is only re-probed
            once a week (the probe is what spots its next season);
            inside that week a read never re-scans it. */
-        const rowOffSeason = row ? fixtureDataOffSeason(parseFixtureData(row.gamesJson)) : false;
+        const rowOffSeason = row ? fixtureDataOffSeason(parseFixtureData(row.gamesJson), key) : false;
         const probeDue = !row || Date.now() - row.fetchedAt.getTime() >= OFF_SEASON_GRACE_MS;
         if ((!row || row.fetchedAt.getTime() < staleBefore) && (!rowOffSeason || probeDue)) {
           if (!keys) keys = await footballKeys(ctx);
@@ -4124,7 +4201,7 @@ export const Actions = {
              label in place of the static one. */
           label: parsed.labelOverride ?? FIXTURE_META[key].label,
           updatedAt: row ? row.fetchedAt.toISOString() : null,
-          offSeason: fixtureDataOffSeason(parsed),
+          offSeason: fixtureDataOffSeason(parsed, key),
           upcoming: parsed.upcoming,
           results: parsed.results,
         };
@@ -4140,6 +4217,15 @@ export const Actions = {
     response: z.object({
       updated: z.array(z.string()),
       failed: z.array(z.string()),
+      /* Finished leagues the pass did not scan because their
+         weekly probe was not due (off season), and leagues the
+         soft deadline cut off before their fetch started —
+         reported separately from failures (added 2026-12-08,
+         mirroring the Netlify scan JSON). A league whose probe
+         WAS due is scanned and lands in updated / failed /
+         deferred, never in skipped. */
+      skipped: z.array(z.string()),
+      deferred: z.array(z.string()),
       counts: z.record(z.string(), z.number()),
       /* Why each failed set failed (sanitised, secret-free). */
       errors: z.record(z.string(), z.string()),
@@ -4148,6 +4234,8 @@ export const Actions = {
     async handler(ctx) {
       const updated: string[] = [];
       const failed: string[] = [];
+      const skipped: string[] = [];
+      const deferred: string[] = [];
       const counts: Record<string, number> = {};
       const errors: Record<string, string> = {};
       const keys = await footballKeys(ctx);
@@ -4159,7 +4247,11 @@ export const Actions = {
       const offSeasonState = await offSeasonFixtureState(ctx);
       const active = ordered.filter((key) => {
         const st = offSeasonState.get(key);
-        return !st?.offSeason || Date.now() - st.fetchedAtMs >= OFF_SEASON_GRACE_MS;
+        if (st?.offSeason && Date.now() - st.fetchedAtMs < OFF_SEASON_GRACE_MS) {
+          skipped.push(key);
+          return false;
+        }
+        return true;
       });
       /* The three API-Football leagues (A-League Men, A-League
          Women, Scottish Premiership) go first, stalest first
@@ -4187,7 +4279,7 @@ export const Actions = {
         result:
           Date.now() > deadline
             ? ({
-                status: "failed",
+                status: "deferred",
                 total: 0,
                 error: "Refresh deadline reached before this fixture set was fetched",
               } as const)
@@ -4199,13 +4291,16 @@ export const Actions = {
         if (result.status === "updated") {
           updated.push(key);
           counts[key] = result.total;
+        } else if (result.status === "deferred") {
+          deferred.push(key);
+          if (result.error) errors[key] = result.error;
         } else {
           failed.push(key);
           if (result.error) errors[key] = result.error;
         }
       }
       if (updated.length > 0) ctx.invalidateQueries();
-      return { updated, failed, counts, errors };
+      return { updated, failed, skipped, deferred, counts, errors };
     },
   }),
 

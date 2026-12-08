@@ -129,11 +129,26 @@ const stampOf = (entry) => entry?.updatedAt ?? entry?.fetchedAt ?? null;
    finished — the client reads "Off season" for it, the refresh
    functions stop scanning its ladder / fixtures, and its news
    keeps flowing hourly. A set with no results (a cache that
-   never loaded) never counts as finished. */
+   never loaded) never counts as finished.
+   INCOMPLETE-CACHE GUARD (fixed 2026-12-08, the EPL loop): a
+   set holding fewer games than the league's known full-season
+   total (EXPECTED_SEASON_TOTALS — the same totals the refresh
+   functions' TheSportsDB defs carry) NEVER counts as finished,
+   however old its newest result is. The live EPL cache held
+   only 90 of 380 games (Matchdays 1–9), which satisfied the
+   plain test, so the league read "Off season" everywhere and
+   the fixtures scan skipped the very refresh that would have
+   repaired the cache. An incomplete cache triggers a scan,
+   not a skip. */
 const OFF_SEASON_GRACE_MS = 7 * 24 * 3600 * 1000;
-function fixtureSetOffSeason(set, now = Date.now()) {
+const EXPECTED_SEASON_TOTALS = {
+  pl: 380, pd: 380, sa: 380, bl1: 306, fl1: 306, ppl: 306, elc: 552, scot: 228,
+};
+function fixtureSetOffSeason(set, key, now = Date.now()) {
   if (!set || !Array.isArray(set.upcoming) || !Array.isArray(set.results)) return false;
   if (set.upcoming.length > 0 || set.results.length === 0) return false;
+  const expected = EXPECTED_SEASON_TOTALS[key];
+  if (expected !== undefined && set.upcoming.length + set.results.length < expected) return false;
   let newest = 0;
   for (const g of set.results) {
     const t = new Date(g?.startUtc ?? "").getTime();
@@ -229,7 +244,7 @@ async function getStandings() {
         label: entry?.label ?? meta.label,
         officialUrl: entry?.officialUrl ?? meta.officialUrl,
         updatedAt: stampOf(entry),
-        offSeason: fixtureSetOffSeason(fixtureByKey.get(meta.key)),
+        offSeason: fixtureSetOffSeason(fixtureByKey.get(meta.key), meta.key),
         rows,
       };
     }),
@@ -255,7 +270,7 @@ async function getFixtures() {
         key: meta.key,
         label: entry?.label ?? meta.label,
         updatedAt: stampOf(entry),
-        offSeason: fixtureSetOffSeason(shaped),
+        offSeason: fixtureSetOffSeason(shaped, meta.key),
         ...shaped,
       };
     }),
