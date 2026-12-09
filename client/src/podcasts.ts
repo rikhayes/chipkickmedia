@@ -1,10 +1,19 @@
 // Podcast library — the 27 verified shows from the Best Football
-// Podcasts research (9 Dec 2026), grouped by league. Every field comes
+// Podcasts research (9 Dec 2026), grouped by league — 27 shows on
+// 27 cards, one card per show (10 Dec 2026: the three duplicate
+// General-group cards for shows already listed under a league —
+// Football Ramble, ESPN FC, On The Continent — were removed, so the
+// General group now holds only the two multi-league-only shows,
+// Men In Blazers and Ranks FC). Every field comes
 // from that research: hosts, publisher, frequency, latest episode,
 // free / Patreon status and language. Links are the source URLs exactly
 // as verified — listening happens at the source (Spotify / Apple /
 // creator host); no audio is hosted by this app and full credit stays
 // with the creators.
+//
+// NOTE: each show's `latest` string is a Dec 2026 snapshot from the
+// research — the daily media scan replaces the episode lists in the
+// DB, not these display strings, so they go stale over time.
 //
 // In-app playback data (latest episode audio + duration, and the
 // official subscribe URL per show) lives in `podcastEpisodes.ts`,
@@ -362,17 +371,6 @@ export const PODCAST_GROUPS: PodcastGroup[] = [
     label: "General / Multi-League",
     shows: [
       {
-        id: "football-ramble-general",
-        name: "Football Ramble",
-        hosts: "Marcus Speller, Jim Campbell, Luke Moore, Pete Donaldson",
-        publisher: "Stak",
-        language: "English",
-        frequency: "Weekdays in season",
-        latest: "Latest episode 8 Dec 2026",
-        access: "Free",
-        url: "https://shows.acast.com/footballramble",
-      },
-      {
         id: "men-in-blazers",
         name: "Men In Blazers",
         hosts: "Roger Bennett, Rory Smith (+ Humphrey Ker)",
@@ -393,28 +391,6 @@ export const PODCAST_GROUPS: PodcastGroup[] = [
         latest: "Latest episode 2 Dec 2026",
         access: "Free · extra Mon/Fri episodes on Patreon",
         url: "https://podcasts.apple.com/us/podcast/ranks-fc-a-football-podcast/id1395236879",
-      },
-      {
-        id: "espn-fc-general",
-        name: "ESPN FC",
-        hosts: "Dan Thomas, Craig Burley, Stevie Nicol, Ali Moreno",
-        publisher: "ESPN",
-        language: "English",
-        frequency: "Daily",
-        latest: "Latest episode 8 Dec 2026",
-        access: "Free",
-        url: "https://www.audioscrape.com/podcast/espn-fc",
-      },
-      {
-        id: "on-the-continent-general",
-        name: "On The Continent – A European Football Podcast",
-        hosts: "Dotun Adebayo, Andy Brassell",
-        publisher: "Stak / Football Ramble",
-        language: "English",
-        frequency: "Thu + Fri in season",
-        latest: "Latest episode 4 Dec 2026",
-        access: "Free",
-        url: "https://shows.acast.com/on-the-continent",
       },
     ],
   },

@@ -13,7 +13,9 @@
 //
 // A show with NO entry here has no verified playable feed episode, so
 // it gets NO "Play here" button and no player at all — Subscribe
-// only. (All 27 shows now have a verified entry; Added Time's Stan
+// only. (All 27 shows now have a verified entry — one entry per show
+// since 10 Dec 2026, when the three duplicate "-general" entries for
+// Football Ramble, ESPN FC and On The Continent were removed; Added Time's Stan
 // Sport Omny feed was verified live on 9 Dec 2026, latest episode
 // 30 Nov 2026, its audio range-tested HTTP 206 audio/mpeg.)
 //
@@ -191,24 +193,6 @@ export const PODCAST_EPISODES: Record<string, PodcastEpisode> = {
     durationSecs: 2873,
     feedUrl: "https://feeds.simplecast.com/cx78LTfW",
   },
-  "football-ramble-general": {
-    episodeTitle: "Toilet throne",
-    audioUrl: "https://sphinx.acast.com/p/acast/s/footballramble/e/6b193d6d8bcd6a21e7d3c82c/media.mp3",
-    durationSecs: 2445,
-    feedUrl: "https://feeds.acast.com/public/shows/8af0c347-5e6e-48e2-8fae-3f4e765c84ab",
-  },
-  "espn-fc-general": {
-    episodeTitle: "Futbol W: CONCACAF W Championship Recap + World Cup Draw Preview + Drippin or Trippin",
-    audioUrl: "https://www.podtrac.com/pts/redirect.mp3/traffic.megaphone.fm/ESP6712013507.mp3",
-    durationSecs: 4597,
-    feedUrl: "https://feeds.megaphone.fm/ESP9520742908",
-  },
-  "on-the-continent-general": {
-    episodeTitle: "Ask OTC: A misfiring Ferran Torres, Real Sociedad’s American coach and Manuel Neuer’s confusing retirement",
-    audioUrl: "https://sphinx.acast.com/p/open/s/64be9eec0ea5360011fa0255/e/6b1198808b88c5765763e6ea/media.mp3",
-    durationSecs: 1838,
-    feedUrl: "https://feeds.acast.com/public/shows/64be9eec0ea5360011fa0255",
-  },
 };
 
 export const PODCAST_SUBSCRIBE_URLS: Record<string, string> = {
@@ -238,8 +222,5 @@ export const PODCAST_SUBSCRIBE_URLS: Record<string, string> = {
   "portuguesesoccer-com-podcast": "http://podcasts.apple.com/ca/podcast/portuguesesoccer-com-podcast/id1474485009",
   "men-in-blazers": "https://podcasts.apple.com/podcast/id908407811",
   "ranks-fc": "https://podcasts.apple.com/us/podcast/ranks-fc-a-football-podcast/id1395236879",
-  "football-ramble-general": "https://podcasts.apple.com/podcast/id254078311",
-  "espn-fc-general": "https://podcasts.apple.com/podcast/id849326609",
-  "on-the-continent-general": "https://podcasts.apple.com/podcast/id1699067317",
   "added-time": "https://podcasts.apple.com/us/podcast/added-time/id1840772522",
 };

@@ -43,6 +43,13 @@
       "when": 1796826650991,
       "tag": "0006_add_media_library_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796851658617,
+      "tag": "0007_standings_composite_league_team_key",
+      "breakpoints": true
     }
   ]
 }

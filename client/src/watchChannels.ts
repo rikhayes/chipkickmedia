@@ -1,9 +1,17 @@
-// Watch library — the 28 verified YouTube football channels from the
+// Watch library — the 25 verified YouTube football channels from the
 // Best Football YouTube Channels research (9–10 Dec 2026), grouped by
-// league. Every field comes from that research: owner / type, language,
+// league. Counted 10 Dec 2026: 25 channel objects — PL 10, Champions
+// League / Europe 4, La Liga 1, Serie A 1, Bundesliga 1, Ligue 1 1,
+// Primeira Liga 2, General 5. (The "28" claim was wrong: there were
+// only ever 28 channel objects, and 3 were removed on 10 Dec 2026 —
+// the two A-League channels, outside the seven-league scope, and
+// Tifo Football, which The Athletic acquired in Apr 2020 and which
+// is therefore on the blocked-news-list owner's side.)
+// Every field comes from that research: owner / type, language,
 // subscriber count (public YouTube counts as of late Nov – early Dec
-// 2026, rounded by YouTube) and what the channel covers. Links are the
-// report's verbatim channel URLs.
+// 2026, rounded by YouTube — a Dec 2026 snapshot, not live-updated)
+// and what the channel covers. Links are the report's verbatim
+// channel URLs.
 //
 // Watching happens on YouTube itself: the Watch on YouTube button links
 // OUT to the channel — no video is embedded, hosted or copied by this
@@ -327,37 +335,6 @@ export const WATCH_GROUPS: WatchGroup[] = [
         subs: "245K subscribers",
         covers: "Stan's all-sport channel — rugby, tennis, football and Olympics, including Football Belongs documentaries.",
         url: "https://www.youtube.com/@stansportau",
-      },
-      {
-        id: "a-leagues-yt",
-        ytChannelId: "UCzRogd_oK3bzKvAW-4aLuPQ",
-        name: "A-Leagues",
-        owner: "Official league — Australian Professional Leagues",
-        language: "English",
-        subs: "~170–190K subscribers",
-        covers:
-          "A-League Men and Ninja A-League highlights, interviews and shows including A-Leagues Download and Total A-Leagues.",
-        url: "https://www.youtube.com/@aleagues",
-      },
-      {
-        id: "football-australia-yt",
-        ytChannelId: "UC5qRwzD58S_sTEoLpl6AzTQ",
-        name: "Football Australia",
-        owner: "Official — Football Australia",
-        language: "English",
-        subs: "~286–289K subscribers",
-        covers: "Socceroos, Matildas, youth teams, Hahn Australia Cup and the Australian Championship.",
-        url: "https://www.youtube.com/@footballaustralia",
-      },
-      {
-        id: "tifo-football",
-        ytChannelId: "UCGYYNGmyhZ_kwBF_lqqXdAQ",
-        name: "Tifo Football by The Athletic",
-        owner: "Independent / media — The Athletic",
-        language: "English",
-        subs: "1.83M subscribers",
-        covers: "Tactical, historical and geopolitical video essays and illustrated explainers.",
-        url: "https://www.youtube.com/@tifo",
       },
       {
         id: "copa90",

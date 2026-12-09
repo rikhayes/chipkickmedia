@@ -69,7 +69,4 @@ export const PODCAST_ARTWORK: Record<string, string> = {
   "portuguesesoccer-com-podcast": art_portuguesesoccer_com_podcast,
   "men-in-blazers": art_men_in_blazers,
   "ranks-fc": art_ranks_fc,
-  "football-ramble-general": art_football_ramble,
-  "espn-fc-general": art_espn_fc,
-  "on-the-continent-general": art_on_the_continent,
 };

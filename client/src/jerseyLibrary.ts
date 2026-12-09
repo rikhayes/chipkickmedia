@@ -1,5 +1,37 @@
 // Verified jersey library — generated from ~/workspace/chipkickmedia-epl-libraries/jersey-library.md
 // 205 clubs researched 2026-12-09 (202 distinct normalised keys after alias merging).
+// Europa League 2026-27 (added 10 Dec 2026): 18 clubs with real 2026-27
+// home colours researched 10 Dec 2026 (Footy Headlines / FootyLogos /
+// Football Kit Archive / club shops, all 2026-27 home kits): Anderlecht
+// (purple / white), Ararat-Armenia (white / red), Celje (navy / yellow),
+// Dinamo Zagreb (royal blue / white), Ferencváros (green / white hoops),
+// Hapoel Be'er Sheva (red / white), Jagiellonia Białystok (yellow / red),
+// Lech Poznań (blue / white stripes), Levski Sofia (blue / white),
+// Lillestrøm (yellow / black — LSK Yellow #FFDD00 per club identity),
+// OFI Crete (black / white chevron), Olympiacos (red / white stripes),
+// Omonia (white / green pinstripes), Salzburg (white / red — 26/27 home
+// is white-based, not red), Sparta Praha (maroon / black), Sturm Graz
+// (black / white — home is black-based, the white kit is the away),
+// Torreense (claret / navy — Europa League home gradient), Viktoria Plzeň
+// (red / blue stripes). Hexes are consensus colour-reference values for
+// the named colours (same convention as the rest of this library).
+// 10 Dec 2026 audit fixes: duplicate keys removed (koln -> 1 koln via
+// NAME_ALIASES in App.tsx, sc freiburg -> freiburg, sl benfica -> benfica;
+// canonical keys are the ones the app's ingest canonicalisation + App.tsx
+// normaliseClubName actually produce: "Freiburg", "Benfica", "Köln" -> koln
+// alias -> "1 koln"); Newcastle Jets initials changed NEW -> NJE so they
+// no longer clash with Newcastle United (NEW). 14 clubs added with real
+// 2026-27 home colours researched 10 Dec 2026 (see M16 list below):
+// Augsburg (cream white / dark red), Le Mans (red / yellow stripes),
+// Académico de Viseu (black "Manto Negro" / white), Alverca (royal blue /
+// red stripe), Casa Pia (black / red collar), Estrela Amadora (burgundy /
+// green stripes), Bodø/Glimt (yellow / black), Shakhtar Donetsk (orange /
+// black stripes), Galatasaray (red / yellow parçalı), Slavia Praha (red /
+// white halved), Slovan Bratislava (royal blue / gold), AEK Athens
+// (yellow / black stripes), Viking (dark navy / white), Sabah (black /
+// pink). Hexes are consensus colour-reference values for the named
+// colours (same convention as the rest of this library), not
+// club-published official hexes.
 // Each entry: initials (code in the library), body, trim and text (fg) colours exactly as listed there.
 // Clubs listed in the library as 'Needs check, no hex' are intentionally NOT in this map —
 // they fall through to the deterministic auto-generated jersey in App.tsx.
@@ -7,15 +39,36 @@
 export interface VerifiedJersey { initials: string; body: string; trim: string; fg: string }
 
 export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
-  "1 koln": { initials: "KOL", body: "#FFFFFF", trim: "#ED1C24", fg: "#C4122E" },
+  "anderlecht": { initials: "AND", body: "#43295B", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "ararat armenia": { initials: "ARA", body: "#FFFFFF", trim: "#E30613", fg: "#E30613" },
+  "celje": { initials: "CJE", body: "#0A2240", trim: "#FFDD00", fg: "#FFFFFF" },
+  "dinamo zagreb": { initials: "DIN", body: "#0057B8", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "ferencvaros": { initials: "FER", body: "#009444", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "hapoel be er sheva": { initials: "HBS", body: "#E30613", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "jagiellonia bialystok": { initials: "JAG", body: "#FFDD00", trim: "#E30613", fg: "#000000" },
+  "lech poznan": { initials: "LPO", body: "#0057B8", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "levski sofia": { initials: "LSO", body: "#0057B8", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "lillestrom": { initials: "LSK", body: "#FFDD00", trim: "#000000", fg: "#000000" },
+  "ofi crete": { initials: "OFI", body: "#000000", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "olympiacos": { initials: "OLY", body: "#E30613", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "omonia": { initials: "OMO", body: "#FFFFFF", trim: "#009444", fg: "#009444" },
+  "salzburg": { initials: "SAL", body: "#FFFFFF", trim: "#E30613", fg: "#E30613" },
+  "sparta praha": { initials: "SPR", body: "#7A1225", trim: "#000000", fg: "#FFFFFF" },
+  "sturm graz": { initials: "STM", body: "#000000", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "torreense": { initials: "TRR", body: "#7A1225", trim: "#003DA5", fg: "#FFFFFF" },
+  "viktoria plzen": { initials: "PLZ", body: "#E30613", trim: "#003DA5", fg: "#FFFFFF" },
+  "1 koln": { initials: "KOL", body: "#ED1C24", trim: "#FFFFFF", fg: "#FFFFFF" },
   "aberdeen": { initials: "ABE", body: "#E4002B", trim: "#FFFFFF", fg: "#FFFFFF" },
   "ac milan": { initials: "ACM", body: "#FB090B", trim: "#000000", fg: "#FFFFFF" },
+  "academico de viseu": { initials: "ACV", body: "#000000", trim: "#FFFFFF", fg: "#FFFFFF" },
   "adelaide united": { initials: "ADL", body: "#E30613", trim: "#002855", fg: "#FFFFFF" },
   "ado den haag": { initials: "ADO", body: "#FFD200", trim: "#009444", fg: "#006633" },
+  "aek athens": { initials: "AEK", body: "#FFDD00", trim: "#000000", fg: "#000000" },
   "aik": { initials: "AIK", body: "#000000", trim: "#FFDD00", fg: "#FFFFFF" },
   "ajax": { initials: "AJX", body: "#FFFFFF", trim: "#D2122E", fg: "#C4122E" },
   "al hilal": { initials: "HIL", body: "#0067B1", trim: "#FFFFFF", fg: "#FFFFFF" },
   "al qadsiah": { initials: "QAD", body: "#E4002B", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "alverca": { initials: "ALV", body: "#003DA5", trim: "#E30613", fg: "#FFFFFF" },
   "angers": { initials: "ANG", body: "#140E0B", trim: "#FFFFFF", fg: "#FFFFFF" },
   "arouca": { initials: "ARO", body: "#FFDD00", trim: "#003DA5", fg: "#1D428A" },
   "arsenal": { initials: "ARS", body: "#EF0107", trim: "#FFFFFF", fg: "#FFFFFF" },
@@ -24,6 +77,7 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "athletic club bilbao": { initials: "ATH", body: "#EE2523", trim: "#FFFFFF", fg: "#FFFFFF" },
   "atletico madrid": { initials: "ATM", body: "#CB3524", trim: "#FFFFFF", fg: "#FFFFFF" },
   "auckland": { initials: "AKL", body: "#1E5AA8", trim: "#000000", fg: "#FFFFFF" },
+  "augsburg": { initials: "AUG", body: "#FFFFFF", trim: "#7A1225", fg: "#7A1225" },
   "auxerre": { initials: "AUX", body: "#FFFFFF", trim: "#1C4F9C", fg: "#1D428A" },
   "az alkmaar": { initials: "AZK", body: "#E30613", trim: "#FFFFFF", fg: "#FFFFFF" },
   "barcelona": { initials: "BAR", body: "#A50044", trim: "#004D98", fg: "#FFFFFF" },
@@ -34,6 +88,7 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "besiktas": { initials: "BES", body: "#000000", trim: "#FFFFFF", fg: "#FFFFFF" },
   "birmingham city": { initials: "BIR", body: "#0057B8", trim: "#FFFFFF", fg: "#FFFFFF" },
   "blackburn rovers": { initials: "BLB", body: "#009EE0", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "bodo glimt": { initials: "BGL", body: "#FFDD00", trim: "#000000", fg: "#000000" },
   "bologna": { initials: "BOL", body: "#A21C26", trim: "#1A2F48", fg: "#FFFFFF" },
   "bolton wanderers": { initials: "BOW", body: "#FFFFFF", trim: "#0A1931", fg: "#1C2C5B" },
   "borussia dortmund": { initials: "DOR", body: "#FDE100", trim: "#000000", fg: "#000000" },
@@ -48,6 +103,7 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "burnley": { initials: "BUR", body: "#6C1D45", trim: "#7FB3D5", fg: "#FFFFFF" },
   "cagliari": { initials: "CAG", body: "#AF1028", trim: "#0A2243", fg: "#FFFFFF" },
   "cardiff city": { initials: "CAR", body: "#0070B5", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "casa pia": { initials: "CAP", body: "#000000", trim: "#E23123", fg: "#FFFFFF" },
   "celta vigo": { initials: "CEV", body: "#8AC3EE", trim: "#FFFFFF", fg: "#1C2C5B" },
   "celtic": { initials: "CEL", body: "#009444", trim: "#FFFFFF", fg: "#FFFFFF" },
   "central coast mariners": { initials: "CCM", body: "#FFD200", trim: "#002855", fg: "#1C2C5B" },
@@ -68,6 +124,7 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "eintracht frankfurt": { initials: "FRA", body: "#000000", trim: "#E1000F", fg: "#FFFFFF" },
   "elche": { initials: "ELC", body: "#FFFFFF", trim: "#006633", fg: "#006633" },
   "estoril praia": { initials: "EST", body: "#FFD200", trim: "#003DA5", fg: "#1D428A" },
+  "estrela amadora": { initials: "EAM", body: "#7A1225", trim: "#009444", fg: "#FFFFFF" },
   "everton": { initials: "EVE", body: "#003399", trim: "#FFFFFF", fg: "#FFFFFF" },
   "excelsior rotterdam": { initials: "EXC", body: "#E30613", trim: "#000000", fg: "#FFFFFF" },
   "falkirk": { initials: "FAL", body: "#001E41", trim: "#FFFFFF", fg: "#FFFFFF" },
@@ -77,9 +134,10 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "fiorentina": { initials: "FIO", body: "#61358B", trim: "#FFFFFF", fg: "#FFFFFF" },
   "fortaleza": { initials: "FOR", body: "#003DA5", trim: "#E4002B", fg: "#FFFFFF" },
   "fortuna sittard": { initials: "FSI", body: "#FFD200", trim: "#009444", fg: "#006633" },
-  "freiburg": { initials: "FRE", body: "#000000", trim: "#E4002B", fg: "#FFFFFF" },
+  "freiburg": { initials: "FRE", body: "#E40521", trim: "#FFFFFF", fg: "#FFFFFF" },
   "frosinone": { initials: "FRO", body: "#FFDD00", trim: "#004393", fg: "#1D428A" },
   "fulham": { initials: "FUL", body: "#FFFFFF", trim: "#000000", fg: "#000000" },
+  "galatasaray": { initials: "GAL", body: "#E30613", trim: "#FFDD00", fg: "#FFFFFF" },
   "genk": { initials: "GNK", body: "#0B2C6B", trim: "#FFFFFF", fg: "#FFFFFF" },
   "genoa": { initials: "GEN", body: "#AD1919", trim: "#05232F", fg: "#FFFFFF" },
   "getafe": { initials: "GET", body: "#005999", trim: "#FFFFFF", fg: "#FFFFFF" },
@@ -97,10 +155,10 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "ipswich town": { initials: "IPS", body: "#0033A0", trim: "#FFFFFF", fg: "#FFFFFF" },
   "juventus": { initials: "JUV", body: "#FFFFFF", trim: "#000000", fg: "#000000" },
   "kilmarnock": { initials: "KIL", body: "#0057B8", trim: "#FFFFFF", fg: "#FFFFFF" },
-  "koln": { initials: "KOL", body: "#ED1C24", trim: "#FFFFFF", fg: "#FFFFFF" },
   "lask": { initials: "LAS", body: "#000000", trim: "#FFFFFF", fg: "#FFFFFF" },
   "lazio": { initials: "LAZ", body: "#87D8F7", trim: "#FFFFFF", fg: "#1C2C5B" },
   "le havre": { initials: "HAC", body: "#213255", trim: "#89C2EB", fg: "#FFFFFF" },
+  "le mans": { initials: "LEM", body: "#E30613", trim: "#FFDD00", fg: "#FFFFFF" },
   "lecce": { initials: "LEC", body: "#ED1B23", trim: "#FFF200", fg: "#FFFFFF" },
   "leeds united": { initials: "LEE", body: "#FFFFFF", trim: "#1D428A", fg: "#1D428A" },
   "leicester city": { initials: "LEI", body: "#003090", trim: "#FFFFFF", fg: "#FFFFFF" },
@@ -131,7 +189,7 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "nacional": { initials: "NAC", body: "#000000", trim: "#FFFFFF", fg: "#FFFFFF" },
   "napoli": { initials: "NAP", body: "#12A0D7", trim: "#003C82", fg: "#FFFFFF" },
   "nec nijmegen": { initials: "NEC", body: "#E30613", trim: "#009444", fg: "#FFFFFF" },
-  "newcastle jets": { initials: "NEW", body: "#FFB81C", trim: "#0A2240", fg: "#1C2C5B" },
+  "newcastle jets": { initials: "NJE", body: "#FFB81C", trim: "#0A2240", fg: "#1C2C5B" },
   "newcastle united": { initials: "NEW", body: "#241F20", trim: "#FFFFFF", fg: "#FFFFFF" },
   "nice": { initials: "NIC", body: "#ED1C24", trim: "#231F20", fg: "#FFFFFF" },
   "norwich city": { initials: "NOR", body: "#FFF200", trim: "#00A94F", fg: "#006633" },
@@ -162,16 +220,18 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "rio ave": { initials: "RAV", body: "#009444", trim: "#FFFFFF", fg: "#FFFFFF" },
   "roma": { initials: "ROM", body: "#8E1F2F", trim: "#F0BC42", fg: "#FFFFFF" },
   "rotherham united": { initials: "ROT", body: "#E4002B", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "sabah": { initials: "SAB", body: "#000000", trim: "#FF69B4", fg: "#FFFFFF" },
   "santa clara": { initials: "SCL", body: "#E30613", trim: "#FFFFFF", fg: "#FFFFFF" },
   "sassuolo": { initials: "SAS", body: "#00A752", trim: "#000000", fg: "#FFFFFF" },
   "sc cambuur": { initials: "CAM", body: "#FFD200", trim: "#003DA5", fg: "#1D428A" },
-  "sc freiburg": { initials: "FRE", body: "#E40521", trim: "#FFFFFF", fg: "#FFFFFF" },
   "sc paderborn": { initials: "PAD", body: "#000000", trim: "#0066AF", fg: "#FFFFFF" },
   "schalke 04": { initials: "SCH", body: "#004B9C", trim: "#FFFFFF", fg: "#FFFFFF" },
   "sevilla": { initials: "SEV", body: "#FFFFFF", trim: "#D00027", fg: "#C4122E" },
+  "shakhtar donetsk": { initials: "SHA", body: "#FF6900", trim: "#000000", fg: "#000000" },
   "sheffield united": { initials: "SHU", body: "#EE2737", trim: "#FFFFFF", fg: "#FFFFFF" },
   "sheffield wednesday": { initials: "SWD", body: "#1E4DB7", trim: "#FFFFFF", fg: "#FFFFFF" },
-  "sl benfica": { initials: "BEN", body: "#E30615", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "slavia praha": { initials: "SLA", body: "#E30613", trim: "#FFFFFF", fg: "#FFFFFF" },
+  "slovan bratislava": { initials: "SLO", body: "#003DA5", trim: "#FFD200", fg: "#FFFFFF" },
   "southampton": { initials: "SOU", body: "#D71920", trim: "#FFFFFF", fg: "#FFFFFF" },
   "sparta rotterdam": { initials: "SPA", body: "#E30613", trim: "#FFFFFF", fg: "#FFFFFF" },
   "sporting cp": { initials: "SCP", body: "#009444", trim: "#FFFFFF", fg: "#FFFFFF" },
@@ -197,6 +257,7 @@ export const VERIFIED_JERSEYS: Record<string, VerifiedJersey> = {
   "valencia": { initials: "VAL", body: "#FFFFFF", trim: "#EE7A0E", fg: "#EE7A0E" },
   "venezia": { initials: "VEN", body: "#000000", trim: "#FF6900", fg: "#FFFFFF" },
   "vfb stuttgart": { initials: "STU", body: "#FCFCFC", trim: "#C80A32", fg: "#C4122E" },
+  "viking": { initials: "VIK", body: "#0A2240", trim: "#FFFFFF", fg: "#FFFFFF" },
   "villarreal": { initials: "VIL", body: "#FFE667", trim: "#005187", fg: "#1C2C5B" },
   "vitoria guimaraes": { initials: "VGU", body: "#FFFFFF", trim: "#000000", fg: "#000000" },
   "watford": { initials: "WAT", body: "#FFD200", trim: "#000000", fg: "#000000" },

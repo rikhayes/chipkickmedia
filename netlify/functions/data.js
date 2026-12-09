@@ -51,6 +51,7 @@ import {
   readRuns,
   readSettings,
   recordRun,
+  refreshLockHeld,
   runAccuracyChecks,
   runFullRefresh,
   runNewsRefresh,
@@ -82,8 +83,11 @@ function refreshCacheOnce(name, run) {
       (async () => {
         try {
           await run();
-        } catch {
-          /* the refresh failed — the empty state stands */
+        } catch (e) {
+          /* Audit fix (2026-12-10): the failure used to be swallowed
+             silently. The empty state still stands, but the reason is
+             logged so a failing heal is diagnosable in the logs. */
+          console.error(`[heal:${name}] refresh failed: ${e instanceof Error ? e.message : String(e)}`);
         }
         inflightRefreshes.delete(name);
       })(),
@@ -93,11 +97,13 @@ function refreshCacheOnce(name, run) {
 }
 
 /* A read never blocks on the full refresh: it waits at most 9
-   seconds, then serves whatever the cache holds — the refresh
-   keeps running in this invocation's background where the
-   platform allows, the app's own first-load refresh + retry
-   covers the rest, and the scheduled scans remain the primary
-   way caches fill. */
+   seconds — inside the 10s sync cap, so the read itself always
+   answers — then serves whatever the cache holds. Once the read
+   returns, the platform may freeze this invocation, so the
+   in-process refresh is NOT guaranteed to finish in the
+   background; the app's own first-load refresh + retry covers the
+   rest, and the scheduled scans remain the primary way caches
+   fill. */
 function refreshWithDeadline(name, run) {
   return Promise.race([
     refreshCacheOnce(name, run),
@@ -108,6 +114,11 @@ function refreshWithDeadline(name, run) {
 async function healCache(key, name, run) {
   let cache = await readCache(key);
   if (!cache) {
+    /* Refresh lock: while a full refresh is already in flight, a
+       heal must never start a second one — the in-flight run will
+       publish the cache; this read serves the honest empty state
+       and the app's own retry picks the data up moments later. */
+    if (await refreshLockHeld()) return null;
     await refreshWithDeadline(name, run);
     cache = await readCache(key);
   }
@@ -136,7 +147,10 @@ async function getNews(args) {
     : rows;
   return {
     articles: filtered.slice(0, 30).map(articleOut),
-    updated_at: settings.news_updated ?? settings[`news_updated_${LEAGUE.id}`] ?? null,
+    /* Audit fix (2026-12-10): the stamp used to be the global
+       news_updated first — effectively the Premier League's stamp
+       for every league. The requested league's own stamp now wins. */
+    updated_at: settings[`news_updated_${league || LEAGUE.id}`] ?? settings.news_updated ?? null,
   };
 }
 
@@ -320,13 +334,21 @@ async function getAccuracyStatus() {
   /* First open after the accuracy system ships: audit the existing
      cache so there is a real verdict on the data already live.
      (refreshData validates on each run.) */
-  if (runs.length === 0) {
+  /* Audit fix M4 (2026-12-10): this audit path records runs and writes
+     settings — if a full refresh currently holds the lock, skip it
+     entirely; the in-flight refresh records the runs itself, and two
+     writers read-modify-writing settings/accuracy.json lose each
+     other's work. */
+  if (runs.length === 0 && !(await refreshLockHeld())) {
     for (const league of LEAGUES) {
       const { fixtures, standings } = await loadCachedFixturesAndStandings(league.id);
       if (fixtures.length === 0) continue;
       const checks = runAccuracyChecks(fixtures, standings, league, null);
       const criticalFailed = checks.some((c) => c.critical && !c.passed);
-      const primary = settings.primary_source ?? "TheSportsDB (working primary)";
+      /* Audit fix (2026-12-10): the cached data's own per-league
+         primary source first, not the global setting (a league's
+         source is whatever published its cache). */
+      const primary = settings[`primary_source_${league.id}`] ?? settings.primary_source ?? "TheSportsDB (working primary)";
       await recordRun({
         startedAt: new Date().toISOString(),
         status: criticalFailed ? "blocked" : "verified",
@@ -354,10 +376,19 @@ async function getAccuracyStatus() {
     status,
     is_stale: status === "blocked" || settings.is_stale === "1",
     last_verified_at: settings.last_verified_at ?? settings.fixtures_updated ?? null,
+    /* Audit fix M9 (2026-12-10): the client gates its first-load
+       auto-refresh on this stamp — a full refresh only fires when
+       none has succeeded in the last 6 hours. */
+    last_full_refresh_at: settings.last_full_refresh_at ?? null,
     last_attempt_at: settings.last_attempt_at ?? (latest ? latest.started_at : null),
     primary_source: settings.primary_source ?? (latest ? latest.primary_source : "TheSportsDB (working primary)"),
     crosscheck_source: settings.crosscheck_source ?? (latest ? latest.crosscheck_source : "Recomputed table from fixtures"),
+    /* Audit fix (2026-12-10): the top-level official_source used to
+       be the Premier League's source for every caller. It stays for
+       shape compatibility; official_sources carries every league's
+       own source (each run in history already carries its own). */
     official_source: LEAGUE.officialSource,
+    official_sources: Object.fromEntries(LEAGUES.map((l) => [l.id, l.officialSource])),
     football_data_configured: fd.length > 0,
     api_football_configured: af.length > 0,
     latest_run: latest,

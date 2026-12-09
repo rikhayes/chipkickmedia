@@ -39,22 +39,32 @@ export const fixtures = sqliteTable("fixtures", {
   awayScore: integer("away_score"),
 });
 
-export const standings = sqliteTable("standings", {
-  league: text("league").notNull().default("premier-league"),
-  team: text("team").primaryKey(),
-  rank: integer("rank").notNull(),
-  badge: text("badge").notNull().default(""),
-  played: integer("played").notNull(),
-  won: integer("won").notNull(),
-  drawn: integer("drawn").notNull(),
-  lost: integer("lost").notNull(),
-  goalsFor: integer("goals_for").notNull(),
-  goalsAgainst: integer("goals_against").notNull(),
-  goalDifference: integer("goal_difference").notNull(),
-  points: integer("points").notNull(),
-  form: text("form").notNull().default(""),
-  zone: text("zone").notNull().default(""), // source description, e.g. "Relegation"
-});
+export const standings = sqliteTable(
+  "standings",
+  {
+    league: text("league").notNull().default("premier-league"),
+    team: text("team").notNull(),
+    rank: integer("rank").notNull(),
+    badge: text("badge").notNull().default(""),
+    played: integer("played").notNull(),
+    won: integer("won").notNull(),
+    drawn: integer("drawn").notNull(),
+    lost: integer("lost").notNull(),
+    goalsFor: integer("goals_for").notNull(),
+    goalsAgainst: integer("goals_against").notNull(),
+    goalDifference: integer("goal_difference").notNull(),
+    points: integer("points").notNull(),
+    form: text("form").notNull().default(""),
+    zone: text("zone").notNull().default(""), // source description, e.g. "Relegation"
+  },
+  // Composite (league, team) primary key — audit fix C1 (2026-12-10):
+  // the old team-only key meant a club playing in two competitions
+  // (Arsenal / Liverpool / Real Madrid / Bayern … in their domestic
+  // league AND the Champions League) could only ever hold ONE
+  // standings row; the second league's row collided with the first.
+  // Migration 0007 rebuilds the table with this key.
+  (t) => [primaryKey({ columns: [t.league, t.team] })],
+);
 
 // Transfers tab — three strictly separate lists, never mixed:
 //   transfer_news      — confirmed / factual transfer stories only

@@ -91,7 +91,11 @@ if (!result.success) {
 
 /* Same asset-URL fix as the Muse bundler: Bun writes imported
    assets under assets/ but emits bare ./<name> URLs for them;
-   re-prefix those to ./assets/<name> in the emitted js/css/html. */
+   re-prefix those to ./assets/<name> in the emitted js/css/html.
+   The replacement is exact-filename only (split/join on the full
+   "./<name>" string, one asset at a time) — it cannot match a
+   partial filename or a different asset, and emitted asset names
+   are hash-suffixed so no two outputs share a name. */
 const assetFiles = result.outputs
   .filter((output) => output.kind === "asset")
   .map((output) => basename(output.path));

@@ -10,7 +10,7 @@
  * immediately and returns a short JSON summary.
  *
  * The refresh itself lives in refresh.js (runNewsRefresh): it
- * re-fetches the spoiler-free news for all seven leagues (BBC Sport,
+ * re-fetches the spoiler-free news for all eight leagues (BBC Sport,
  * The Guardian, Sky Sports, ESPN and league sources) and the three
  * transfer lists per league, and
  * writes the news.json / transfers.json caches in the Netlify
@@ -22,13 +22,16 @@ import { runNewsRefresh } from "./refresh.js";
 export default async () => {
   const startedAt = Date.now();
   try {
-    const { updated, failed } = await runNewsRefresh();
+    const { updated, failed, alreadyRunning } = await runNewsRefresh();
     return new Response(
       JSON.stringify({
         ok: true,
         updated,
         failed,
-        message: `News refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — refreshed: ${updated.join(", ") || "nothing"}${failed.length ? `; failed (last good cache kept): ${failed.join(", ")}` : ""}.`,
+        already_running: alreadyRunning === true,
+        message: alreadyRunning
+          ? "A refresh is already running — no second scan was started; the in-flight run will publish."
+          : `News refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — refreshed: ${updated.join(", ") || "nothing"}${failed.length ? `; failed (last good cache kept): ${failed.join(", ")}` : ""}.`,
       }),
       { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } },
     );

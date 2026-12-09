@@ -53,11 +53,13 @@ type LeagueTeams = ApiResponse<typeof api, "getTeams">["leagues"][number];
 type WatchVideo =
   ApiResponse<typeof api, "getMediaLibrary">["youtube_videos"][number]["videos"][number];
 
-// The seven leagues, Premier League first / default. The filter choice is
-// shared: Fixtures, Results, Standings and Transfers all follow it.
+// The eight leagues, Premier League first / default. The filter choice is
+// shared by Fixtures, Results and Standings. Transfers deliberately does
+// not follow it — it is one combined all-league tracker.
 type LeagueId =
   | "premier-league"
   | "champions-league"
+  | "europa-league"
   | "la-liga"
   | "serie-a"
   | "bundesliga"
@@ -67,6 +69,7 @@ type LeagueId =
 const LEAGUES: { id: LeagueId; label: string }[] = [
   { id: "premier-league", label: "Premier League" },
   { id: "champions-league", label: "Champions League" },
+  { id: "europa-league", label: "Europa League" },
   { id: "la-liga", label: "La Liga" },
   { id: "serie-a", label: "Serie A" },
   { id: "bundesliga", label: "Bundesliga" },
@@ -93,11 +96,14 @@ type TransfersMode = "news" | "rumours" | "completed";
 
 const VIEW_STATE_KEY = "chipkick:view-state:v1";
 
+type MediaMode = "listen" | "watch";
+
 interface ViewState {
   tab: Tab;
   league: LeagueId;
   fixturesMode: FixturesMode;
   transfersMode: TransfersMode;
+  mediaMode: MediaMode;
   newsTeam: string | null;
   scrollByView: Record<string, number>;
 }
@@ -107,6 +113,7 @@ const DEFAULT_VIEW_STATE: ViewState = {
   league: "premier-league",
   fixturesMode: "fixtures",
   transfersMode: "news",
+  mediaMode: "listen",
   newsTeam: null,
   scrollByView: {},
 };
@@ -124,6 +131,9 @@ function isFixturesModeValue(v: unknown): v is FixturesMode {
 }
 function isTransfersModeValue(v: unknown): v is TransfersMode {
   return v === "news" || v === "rumours" || v === "completed";
+}
+function isMediaModeValue(v: unknown): v is MediaMode {
+  return v === "listen" || v === "watch";
 }
 
 function loadViewState(): ViewState {
@@ -150,11 +160,99 @@ function loadViewState(): ViewState {
       transfersMode: isTransfersModeValue(parsed.transfersMode)
         ? parsed.transfersMode
         : DEFAULT_VIEW_STATE.transfersMode,
+      mediaMode: isMediaModeValue(parsed.mediaMode)
+        ? parsed.mediaMode
+        : DEFAULT_VIEW_STATE.mediaMode,
       newsTeam: typeof parsed.newsTeam === "string" ? parsed.newsTeam : null,
       scrollByView,
     };
   } catch {
     return DEFAULT_VIEW_STATE;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Podcast player persistence — audit fix C2 (2026-12-10), the owner's
+// exact requirement: "I just don't want the media player disappearing
+// after a refresh — it should only close if I close it or the app is
+// closed."
+//
+// While an episode is loaded, the player state (show, episode,
+// position, duration, playing) is saved to localStorage on
+// timeupdate / pause / play / seek and again on pagehide /
+// beforeunload. On load the pill is restored at the saved position:
+// it resumes playing automatically when the browser allows it, and
+// otherwise sits paused with a clear one-tap Resume — it is NEVER
+// hidden by a refresh.
+//
+// "Only close it or the app is closed": a sessionStorage marker is
+// set whenever the state is saved. A reload / pull-to-refresh keeps
+// the same session, so the marker survives and the pill restores.
+// A full app close ends the session — on the next open the marker
+// is gone, the saved state is discarded, and no pill appears. The
+// Close button clears the saved state immediately.
+// ---------------------------------------------------------------------------
+
+const PLAYER_STATE_KEY = "chipkick:player-state:v1";
+const PLAYER_SESSION_KEY = "chipkick:player-session:v1";
+
+interface SavedPlayerState {
+  showId: string;
+  title: string;
+  audioUrl: string;
+  durationSecs: number;
+  currentTime: number;
+  duration: number;
+  playing: boolean;
+}
+
+function loadSavedPlayer(): SavedPlayerState | null {
+  try {
+    const raw = window.localStorage.getItem(PLAYER_STATE_KEY);
+    if (!raw) return null;
+    if (window.sessionStorage.getItem(PLAYER_SESSION_KEY) !== "1") {
+      // New session: the app was fully closed since this state was
+      // saved, so the player counts as closed — discard it.
+      window.localStorage.removeItem(PLAYER_STATE_KEY);
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<SavedPlayerState>;
+    if (
+      typeof parsed.showId !== "string" ||
+      typeof parsed.title !== "string" ||
+      typeof parsed.audioUrl !== "string" ||
+      !parsed.audioUrl
+    ) {
+      return null;
+    }
+    return {
+      showId: parsed.showId,
+      title: parsed.title,
+      audioUrl: parsed.audioUrl,
+      durationSecs:
+        typeof parsed.durationSecs === "number" && parsed.durationSecs > 0
+          ? parsed.durationSecs
+          : 0,
+      currentTime:
+        typeof parsed.currentTime === "number" && parsed.currentTime > 0
+          ? parsed.currentTime
+          : 0,
+      duration:
+        typeof parsed.duration === "number" && parsed.duration > 0
+          ? parsed.duration
+          : 0,
+      playing: parsed.playing === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearSavedPlayer() {
+  try {
+    window.localStorage.removeItem(PLAYER_STATE_KEY);
+  } catch {
+    // Storage unavailable — nothing to clear.
   }
 }
 
@@ -270,6 +368,7 @@ const NAME_ALIASES: Record<string, string> = {
   "mainz": "mainz 05",
   "elversberg": "sv elversberg",
   "paderborn": "sc paderborn",
+  "union sg": "union saint gilloise",
 };
 
 function normaliseClubName(name: string): string {
@@ -429,16 +528,11 @@ function TeamAvatar({ name, size = 30 }: { name: string; size?: number }) {
 // renders as a gold tag on charcoal.
 // ---------------------------------------------------------------------------
 
-function sourceTag(_source: string): { bg: string; fg: string } {
-  return { bg: "#232323", fg: "#d9b877" };
-}
-
 function SourceTag({ source }: { source: string }) {
-  const tag = sourceTag(source);
   return (
     <span
       className="inline-block rounded-full px-2 py-0.5 text-[11px] font-bold tracking-wide"
-      style={{ background: tag.bg, color: tag.fg }}
+      style={{ background: "#232323", color: "#d9b877" }}
     >
       {source}
     </span>
@@ -510,7 +604,7 @@ function ArticleRow({ article }: { article: Article }) {
   );
 }
 
-// Searchable team filter for News — every club in all seven leagues,
+// Searchable team filter for News — every club in all eight leagues,
 // grouped by league. Type to search, tap a club and News becomes a
 // tailored feed of stories about that club only; Clear returns to all
 // news. Filtering happens server-side (getNews with `team`).
@@ -527,6 +621,25 @@ function TeamFilter({
 }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  // Close on Escape or a tap/click outside the dropdown.
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open ]);
   const q = query.trim().toLowerCase();
   const groups = leagues
     .map((l) => ({
@@ -566,7 +679,7 @@ function TeamFilter({
   }
 
   return (
-    <div className="relative mb-4">
+    <div ref={rootRef} className="relative mb-4">
       <div className="flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)] px-3 py-2">
         <Search size={17} aria-hidden className="shrink-0 text-[var(--dim)]" />
         <input
@@ -579,6 +692,9 @@ function TeamFilter({
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setOpen(false);
+          }}
           className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
         />
         {query ? (
@@ -670,10 +786,12 @@ function NewsView({
   articles,
   team,
   onClearTeam,
+  onRetry,
 }: {
   articles: Article[];
   team: string | null;
   onClearTeam: () => void;
+  onRetry: () => void;
 }) {
   if (articles.length === 0) {
     return team ? (
@@ -700,6 +818,13 @@ function NewsView({
           The latest didn't load. The app refreshes itself — the day's
           news will land here shortly.
         </p>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="mt-4 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+        >
+          Try again
+        </button>
       </div>
     );
   }
@@ -828,7 +953,7 @@ function FixturesView({
                   className="inline-block h-4 w-1 rounded-full"
                   style={{ background: "var(--accent)" }}
                 />
-                {league === "champions-league" ? `Matchday ${round}` : `Round ${round}`}
+                {league === "champions-league" || league === "europa-league" ? `Matchday ${round}` : `Round ${round}`}
               </span>
               {mode === "upcoming" && matches[0] ? (
                 <span className="text-xs font-sans font-normal text-[var(--dim)]">
@@ -1031,7 +1156,7 @@ function StandingsView({
           </tbody>
         </table>
       </div>
-      <p className="mt-2 text-xs text-[var(--dim)]" aria-hidden>
+      <p className="mt-2 text-xs text-[var(--dim)]">
         Slide the table across for GD, GF, GA and form →
       </p>
       {legend.length > 0 ? (
@@ -1216,8 +1341,10 @@ function CompletedDealRow({ deal }: { deal: CompletedDeal }) {
 }
 
 // January 2027 transfer window — Premier League opens 1 January 2027,
-// closes 1 February 2027. The banner is deliberately minimal: just the
-// line "Transfer market opens" with the days/hours timer underneath.
+// closes 1 February 2027. These dates are the Premier League window
+// only; other leagues open/close on different dates. The banner is
+// deliberately minimal: just the line "Premier League transfer window
+// opens" with the days/hours timer underneath.
 // Before it opens the timer counts down to the opening; once open it
 // counts down the days left until it closes; after that it shows the
 // market as closed.
@@ -1250,15 +1377,15 @@ function WindowCountdown() {
       role="timer"
       aria-label={
         closed
-          ? "The transfer market closed on 1 February 2027"
+          ? "The Premier League transfer window closed on 1 February 2027"
           : open
-            ? `Transfer market opens in ${target.days} days and ${target.hours} hours`
-            : `Transfer market open, ${target.days} days and ${target.hours} hours left until it closes`
+            ? `Premier League transfer window opens in ${target.days} days and ${target.hours} hours`
+            : `Premier League transfer window open, ${target.days} days and ${target.hours} hours left until it closes`
       }
       className="mb-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-4 text-center"
     >
       <p className="font-serif text-lg font-bold text-[var(--text)]">
-        {closed ? "Transfer market closed" : open ? "Transfer market opens" : "Transfer market open"}
+        {closed ? "Premier League transfer window closed" : open ? "Premier League transfer window opens" : "Premier League transfer window open"}
       </p>
       {!closed && (
         <p className="mt-1 font-serif text-xl font-bold text-[var(--accent)]">
@@ -1302,7 +1429,7 @@ function TransfersView({
         </h2>
         <p className="mx-auto mt-1 max-w-md text-sm leading-relaxed text-[var(--dim)]">
           Every league, one list — confirmed moves, rumours and done
-          deals from across all seven competitions, newest first.
+          deals from across all eight competitions, newest first.
         </p>
       </div>
       <WindowCountdown />
@@ -1441,6 +1568,7 @@ function PodcastCard({
   episodes,
   isActive,
   activeAudioUrl,
+  highlighted,
   onPlayHere,
   onPlayEpisode,
 }: {
@@ -1448,16 +1576,31 @@ function PodcastCard({
   episodes: PodcastEpisodeEntry[];
   isActive: boolean;
   activeAudioUrl: string | null;
+  highlighted?: boolean;
   onPlayHere: (show: PodcastShow) => void;
   onPlayEpisode: (show: PodcastShow, entry: PodcastEpisodeEntry) => void;
 }) {
   const episode: PodcastEpisode | undefined = PODCAST_EPISODES[show.id];
   const subscribeUrl: string | undefined = PODCAST_SUBSCRIBE_URLS[show.id];
   const [expanded, setExpanded] = useState(false);
+  /* Audit fix M20 (2026-12-10): the card's "latest" line used to show
+     the hardcoded Dec 2026 snapshot string (show.latest). It now
+     derives from the newest episode actually in the list — the rolling
+     5 from the daily media scan, newest first — and only falls back to
+     the snapshot string when the list is empty. */
+  const latestLabel =
+    episodes[0] && episodeDateLabel(episodes[0].dateIso)
+      ? `Latest episode ${episodeDateLabel(episodes[0].dateIso)}`
+      : show.latest;
   return (
     <div
-      className={`rounded-[var(--radius)] border bg-[var(--surface)] px-4 py-3 ${
-        isActive ? "border-[var(--border)]" : "border-[var(--border-soft)]"
+      id={`podcast-show-${show.id}`}
+      className={`scroll-mt-24 rounded-[var(--radius)] border bg-[var(--surface)] px-4 py-3 ${
+        highlighted
+          ? "border-[var(--accent)] ring-2 ring-[var(--accent)]"
+          : isActive
+            ? "border-[var(--border)]"
+            : "border-[var(--border-soft)]"
       }`}
     >
       {episodes.length > 0 ? (
@@ -1485,7 +1628,7 @@ function PodcastCard({
             {show.hosts}
           </span>
           <span className="mt-1 block text-xs text-[var(--dim)]">
-            {show.publisher} · {show.frequency} · {show.latest}
+            {show.publisher} · {show.frequency} · {latestLabel}
           </span>
         </button>
       ) : (
@@ -1497,7 +1640,7 @@ function PodcastCard({
             {show.hosts}
           </p>
           <p className="mt-1 text-xs text-[var(--dim)]">
-            {show.publisher} · {show.frequency} · {show.latest}
+            {show.publisher} · {show.frequency} · {latestLabel}
           </p>
         </>
       )}
@@ -1774,6 +1917,9 @@ function PodcastsView({
   videoLists,
   activeShowId,
   activeAudioUrl,
+  mediaMode,
+  onMediaModeChange,
+  highlightShowId,
   onPlayHere,
   onPlayEpisode,
 }: {
@@ -1781,10 +1927,14 @@ function PodcastsView({
   videoLists: Record<string, WatchVideo[]>;
   activeShowId: string | null;
   activeAudioUrl: string | null;
+  // Listen / Watch lives in App state (persisted), so a tab switch
+  // away and back never resets it to "Listen".
+  mediaMode: MediaMode;
+  onMediaModeChange: (mode: MediaMode) => void;
+  highlightShowId: string | null;
   onPlayHere: (show: PodcastShow) => void;
   onPlayEpisode: (show: PodcastShow, entry: PodcastEpisodeEntry) => void;
 }) {
-  const [mediaMode, setMediaMode] = useState<"listen" | "watch">("listen");
   return (
     <div>
       <div
@@ -1802,7 +1952,7 @@ function PodcastsView({
             key={m.id}
             role="tab"
             aria-selected={mediaMode === m.id}
-            onClick={() => setMediaMode(m.id)}
+            onClick={() => onMediaModeChange(m.id)}
             className={`flex items-center justify-center gap-1.5 rounded-md px-1 py-2 text-sm font-semibold ${
               mediaMode === m.id
                 ? "bg-[var(--accent)] text-[var(--on-accent)]"
@@ -1844,6 +1994,7 @@ function PodcastsView({
                 episodes={episodeLists[show.id] ?? []}
                 isActive={activeShowId === show.id}
                 activeAudioUrl={activeAudioUrl}
+                highlighted={highlightShowId === show.id}
                 onPlayHere={onPlayHere}
                 onPlayEpisode={onPlayEpisode}
               />
@@ -1969,6 +2120,7 @@ function PillPlayer({
   currentTime,
   duration,
   failed,
+  restored,
   onToggle,
   onSkip,
   onSeek,
@@ -1980,6 +2132,9 @@ function PillPlayer({
   currentTime: number;
   duration: number;
   failed: boolean;
+  /** Restored after a reload (audit fix C2): while paused, the pill
+      offers a labelled one-tap Resume next to the play button. */
+  restored: boolean;
   onToggle: () => void;
   onSkip: (deltaSeconds: number) => void;
   onSeek: (seconds: number) => void;
@@ -1995,7 +2150,9 @@ function PillPlayer({
       className="pointer-events-auto flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-lg"
     >
       {/* Small avatar — the show's own artwork; the initials monogram
-          is just the fallback if the artwork cannot load. */}
+          is just the fallback if the artwork cannot load. Hidden below
+          360px so the pill fits a 320px viewport (see width budget in
+          the seek/time notes below). */}
       {artwork && !artworkFailed ? (
         <img
           src={artwork}
@@ -2003,12 +2160,12 @@ function PillPlayer({
           width={36}
           height={36}
           onError={() => setArtworkFailed(true)}
-          className="h-9 w-9 shrink-0 rounded-full border border-[var(--border)] object-cover"
+          className="hidden h-9 w-9 shrink-0 rounded-full border border-[var(--border)] object-cover min-[360px]:block"
         />
       ) : (
         <span
           aria-hidden
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-2)] text-[11px] font-extrabold tracking-wide text-[var(--accent)]"
+          className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-2)] text-[11px] font-extrabold tracking-wide text-[var(--accent)] min-[360px]:flex"
         >
           {showInitials(show.name)}
         </span>
@@ -2018,7 +2175,13 @@ function PillPlayer({
         type="button"
         onClick={onToggle}
         disabled={failed}
-        aria-label={playing ? `Pause ${show.name}` : `Play ${show.name}`}
+        aria-label={
+          playing
+            ? `Pause ${show.name}`
+            : restored
+              ? `Resume ${show.name}`
+              : `Play ${show.name}`
+        }
         className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-40"
         style={{ background: "var(--accent)", color: "#0e0e0e" }}
       >
@@ -2028,6 +2191,16 @@ function PillPlayer({
           <Play size={18} aria-hidden className="ml-0.5" />
         )}
       </button>
+      {restored && !playing && !failed ? (
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-label={`Resume ${show.name}`}
+          className="shrink-0 px-0.5 text-xs font-extrabold text-[var(--accent)]"
+        >
+          Resume
+        </button>
+      ) : null}
       <SkipButton seconds={30} direction="forward" onSkip={onSkip} />
       {failed ? (
         <span className="min-w-0 flex-1 truncate px-1 text-[11px] text-[var(--dim)]">
@@ -2043,10 +2216,10 @@ function PillPlayer({
             value={Math.min(currentTime, total)}
             onChange={(e) => onSeek(Number(e.target.value))}
             aria-label={`Seek — ${formatClock(currentTime)} of ${formatClock(total)}`}
-            className="h-4 min-w-[2.5rem] flex-1 cursor-pointer"
+            className="h-4 min-w-6 flex-1 cursor-pointer min-[360px]:min-w-[2.5rem]"
             style={{ accentColor: "var(--accent)" }}
           />
-          <span className="shrink-0 whitespace-nowrap text-[11px] font-bold tabular-nums text-[var(--text)]">
+          <span className="hidden shrink-0 whitespace-nowrap text-[11px] font-bold tabular-nums text-[var(--text)] min-[420px]:block">
             {formatClock(currentTime)} / {formatClock(total)}
           </span>
         </>
@@ -2169,8 +2342,9 @@ export function App() {
   // Whole-app search — opened by the magnifying-glass button at the
   // top right of the header (same size / position as the hamburger on
   // the left). It searches the app's own real content only: cached
-  // news headlines, every league's fixtures, the combined transfers
-  // tracker, the team list and the podcast library.
+  // news headlines, every league's fixtures and tables, the combined
+  // transfers tracker, the team list, the podcast library and the
+  // Watch channels.
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [menuSection, setMenuSection] = useState<"how" | "about" | null>(null);
@@ -2284,6 +2458,9 @@ export function App() {
   // streams the episode from the creator's own host; `playerPlaying`,
   // `playerTime` and `playerDuration` are driven by that element's
   // real events, never by a timer.
+  // Audit fix C2: the loaded player is ALSO persisted (see
+  // loadSavedPlayer above) — a refresh restores the pill at the
+  // saved position instead of making it disappear.
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playerShow, setPlayerShow] = useState<PodcastShow | null>(null);
   const [playerEpisodeObj, setPlayerEpisodeObj] =
@@ -2292,6 +2469,111 @@ export function App() {
   const [playerTime, setPlayerTime] = useState(0);
   const [playerDuration, setPlayerDuration] = useState(0);
   const [playerFailed, setPlayerFailed] = useState(false);
+  // True when this pill was restored from saved state after a
+  // reload and hasn't been played yet — the pill then offers a
+  // clear one-tap "Resume".
+  const [playerRestored, setPlayerRestored] = useState(false);
+  // Saved position / autoplay intent waiting for the restored
+  // <audio> element's metadata, and the persistence throttle.
+  const pendingSeekRef = useRef<number | null>(null);
+  const wantPlayRef = useRef(false);
+  const lastPlayerSaveRef = useRef(0);
+  // Latest player snapshot, mirrored every render so the save
+  // helpers (event handlers, pagehide) always write current values.
+  const playerSnapshotRef = useRef<SavedPlayerState | null>(null);
+  playerSnapshotRef.current =
+    playerShow && playerEpisodeObj
+      ? {
+          showId: playerShow.id,
+          title: playerEpisodeObj.title,
+          audioUrl: playerEpisodeObj.audioUrl,
+          durationSecs: playerEpisodeObj.durationSecs,
+          currentTime: playerTime,
+          duration: playerDuration,
+          playing: playerPlaying,
+        }
+      : null;
+
+  const savePlayerState = (force = false) => {
+    const snap = playerSnapshotRef.current;
+    if (!snap) return;
+    const now = Date.now();
+    if (!force && now - lastPlayerSaveRef.current < 4000) return;
+    lastPlayerSaveRef.current = now;
+    try {
+      // Read the element directly: at pagehide the React state can
+      // lag the real position by a beat.
+      const el = audioRef.current;
+      const state: SavedPlayerState = {
+        ...snap,
+        currentTime: el ? el.currentTime : snap.currentTime,
+        duration:
+          el && Number.isFinite(el.duration) && el.duration > 0
+            ? el.duration
+            : snap.duration,
+        playing: el ? !el.paused && !el.ended : snap.playing,
+      };
+      window.sessionStorage.setItem(PLAYER_SESSION_KEY, "1");
+      window.localStorage.setItem(PLAYER_STATE_KEY, JSON.stringify(state));
+    } catch {
+      // Storage unavailable (private mode, webview limits) — the
+      // in-session player is unaffected.
+    }
+  };
+
+  // Restore the pill after a reload (audit fix C2). Runs once on
+  // mount: if a saved state survived in this session, the pill comes
+  // back at the saved position — resuming playback automatically
+  // when the browser allows it (attempted on loadedmetadata below),
+  // otherwise paused with a one-tap Resume.
+  useEffect(() => {
+    const saved = loadSavedPlayer();
+    if (!saved) return;
+    const show = PODCAST_GROUPS.flatMap((g) => g.shows).find(
+      (s) => s.id === saved.showId,
+    );
+    if (!show) {
+      clearSavedPlayer();
+      return;
+    }
+    setPlayerShow(show);
+    setPlayerEpisodeObj({
+      title: saved.title,
+      audioUrl: saved.audioUrl,
+      durationSecs: saved.durationSecs,
+    });
+    setPlayerTime(saved.currentTime);
+    setPlayerDuration(saved.duration > 0 ? saved.duration : saved.durationSecs);
+    setPlayerFailed(false);
+    pendingSeekRef.current = saved.currentTime;
+    wantPlayRef.current = saved.playing;
+    setPlayerRestored(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Save on every play/pause transition (timeupdate saves are
+  // throttled inside the element's handler; seeks save there too).
+  useEffect(() => {
+    if (playerShow && playerEpisodeObj) savePlayerState(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playerPlaying]);
+
+  // A refresh / navigation must SAVE the player, never kill it
+  // (audit fix C2 — this replaces the old pagehide handler that
+  // paused and unloaded the audio on every reload). The audio
+  // element still dies with the page on a genuine full close, and
+  // the session marker dies with it, so nothing restores next open.
+  useEffect(() => {
+    const onPageHide = () => savePlayerState(true);
+    const onBeforeUnload = () => savePlayerState(true);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const startEpisode = (show: PodcastShow, episode: PlayerEpisode) => {
     setPlayerShow(show);
@@ -2300,6 +2582,9 @@ export function App() {
     setPlayerDuration(episode.durationSecs);
     setPlayerFailed(false);
     setPlayerPlaying(false);
+    setPlayerRestored(false);
+    pendingSeekRef.current = null;
+    wantPlayRef.current = false;
     // The <audio> element mounts with the pill; start it once it is
     // in the DOM (next frame). If the browser refuses, the pill stays
     // paused and honest — pressing Play starts it from the tap.
@@ -2365,20 +2650,30 @@ export function App() {
     if (!el) return;
     el.currentTime = seconds;
     setPlayerTime(seconds);
+    savePlayerState(true);
   };
   const closePlayer = () => {
+    // Close is one of only two ways the player goes away (audit fix
+    // C2): it stops the audio, hides the pill AND clears the saved
+    // state, so nothing restores on the next load. The other way is
+    // the app being fully closed (the session marker dies with it).
     const el = audioRef.current;
     if (el) {
       el.pause();
       el.removeAttribute("src");
       el.load();
     }
+    clearSavedPlayer();
+    playerSnapshotRef.current = null;
     setPlayerShow(null);
     setPlayerEpisodeObj(null);
     setPlayerPlaying(false);
     setPlayerTime(0);
     setPlayerDuration(0);
     setPlayerFailed(false);
+    setPlayerRestored(false);
+    pendingSeekRef.current = null;
+    wantPlayRef.current = false;
   };
 
   // Background playback — the audio keeps playing when the phone
@@ -2387,10 +2682,12 @@ export function App() {
   // Media Session API registers it with the OS (lock-screen /
   // notification controls: play, pause, back 10, forward 30, seek)
   // so the system treats it as background media instead of a web page
-  // making noise. Closing the app for real still stops it: a pagehide
-  // that isn't a bfcache freeze pauses and unloads the audio, and the
-  // element itself dies with the page — nothing keeps playing after
-  // the app is gone.
+  // making noise. A refresh never stops it either (audit fix C2):
+  // pagehide now SAVES the player state (see the persistence effect
+  // above) and the pill restores on the next load. Only Close, or
+  // the app being fully closed, ends it — the element dies with the
+  // page on a real close, and the saved state is discarded with the
+  // session.
   useEffect(() => {
     if (!playerShow || !playerEpisodeObj) return;
     if (!("mediaSession" in navigator)) return;
@@ -2405,7 +2702,7 @@ export function App() {
           ? [
               {
                 src: new URL(artworkSrc, window.location.href).href,
-                sizes: "512x512",
+                sizes: "100x100",
                 type: "image/jpeg",
               },
             ]
@@ -2481,22 +2778,6 @@ export function App() {
     }
   }, [playerShow, playerPlaying, playerTime, playerDuration]);
 
-  // Full app close stops the audio. pagehide with persisted=false
-  // means the page is really going away (tab/app closed, navigation);
-  // a bfcache freeze (persisted=true) leaves the element untouched.
-  useEffect(() => {
-    const onPageHide = (e: PageTransitionEvent) => {
-      if (e.persisted) return;
-      const el = audioRef.current;
-      if (el) {
-        el.pause();
-        el.removeAttribute("src");
-        el.load();
-      }
-    };
-    window.addEventListener("pagehide", onPageHide);
-    return () => window.removeEventListener("pagehide", onPageHide);
-  }, []);
   const [newsTeam, setNewsTeam] = useState<string | null>(initialView.newsTeam);
   // The league choice belongs to the Fixtures tab only: Fixtures,
   // Results and Standings follow it. Transfers is a combined
@@ -2509,6 +2790,12 @@ export function App() {
   const [transfersMode, setTransfersMode] = useState<TransfersMode>(
     initialView.transfersMode,
   );
+  const [mediaMode, setMediaMode] = useState<MediaMode>(
+    initialView.mediaMode,
+  );
+  // Show id a search result jumped to (minor a): PodcastsView rings
+  // that show's card and App scrolls it into view once the tab mounts.
+  const [highlightShowId, setHighlightShowId] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const autoRefreshed = useRef(false);
   const emptyRetries = useRef(0);
@@ -2517,15 +2804,15 @@ export function App() {
   const scrollByView = useRef<Record<string, number>>({
     ...initialView.scrollByView,
   });
-  const viewStateRef = useRef({ tab, league, fixturesMode, transfersMode, newsTeam });
-  viewStateRef.current = { tab, league, fixturesMode, transfersMode, newsTeam };
+  const viewStateRef = useRef({ tab, league, fixturesMode, transfersMode, mediaMode, newsTeam });
+  viewStateRef.current = { tab, league, fixturesMode, transfersMode, mediaMode, newsTeam };
   const viewKey =
     tab === "fixtures"
       ? `fixtures:${league}:${fixturesMode}`
       : tab === "transfers"
         ? `transfers:${transfersMode}`
         : tab === "podcasts"
-          ? "podcasts"
+          ? `podcasts:${mediaMode}`
           : `news:${newsTeam ?? "all"}`;
   const viewKeyRef = useRef(viewKey);
   viewKeyRef.current = viewKey;
@@ -2548,7 +2835,7 @@ export function App() {
   useEffect(() => {
     writeStoredViewState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, league, fixturesMode, transfersMode, newsTeam]);
+  }, [tab, league, fixturesMode, transfersMode, mediaMode, newsTeam]);
 
   // Record the scroll position for the current view as the user scrolls,
   // and make sure the latest position is saved before the page goes away.
@@ -2601,6 +2888,14 @@ export function App() {
     queryKey: ["followed-team"],
     queryFn: () => api.getFollowedTeam({}),
   });
+  // Your team — the picker in the hamburger menu saves through the
+  // server's setFollowedTeam action; the query above re-reads it.
+  const setFollowedTeam = useMutation({
+    mutationFn: (team: string) => api.setFollowedTeam({ team }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["followed-team"] });
+    },
+  });
   // Transfers is one combined all-league tracker — it never follows
   // the league choice, so its query is not keyed by league.
   const transfersQ = useQuery({
@@ -2628,6 +2923,13 @@ export function App() {
       enabled: searchOpen,
     })),
   });
+  const searchStandingsQs = useQueries({
+    queries: LEAGUES.map((l) => ({
+      queryKey: ["standings", l.id] as const,
+      queryFn: () => api.getStandings({ league: l.id }),
+      enabled: searchOpen,
+    })),
+  });
 
   // Background data refresh only. On success it invalidates the queries
   // so every view refetches in place — it must never touch tab, sub-tab,
@@ -2642,14 +2944,47 @@ export function App() {
     },
   });
 
+  // Verification status for the banner (audit fix M7): the banner is
+  // driven by getAccuracyStatus — the recorded per-league verdict —
+  // NOT by the on-open refresh mutation's result. The old wiring
+  // only appeared right after a refresh ran in this session, and its
+  // `blocked` flag was global (any league), so it could cry wolf for
+  // the league on screen or stay silent about it. Now: the banner
+  // shows when the league being viewed is recorded "blocked", or —
+  // for the Premier League — when the overall status is blocked and
+  // the data is flagged stale.
+  const accuracyQ = useQuery({
+    queryKey: ["accuracy-status"],
+    queryFn: async () => await api.getAccuracyStatus({}),
+  });
+  const viewedLeagueStatus = accuracyQ.data?.history.find(
+    (h) => h.league === league,
+  )?.status;
+  const showBlockedBanner =
+    viewedLeagueStatus === "blocked" ||
+    (league === "premier-league" &&
+      accuracyQ.data?.status === "blocked" &&
+      accuracyQ.data?.is_stale === true);
+
   // The app refreshes itself — there is no refresh button. On open, pull
   // the live sources once if the cache is empty or the news is more than
   // six hours old; a daily server-side refresh also keeps the cache
-  // current between visits.
+  // current between visits. Audit fix M9 (2026-12-10): a full refresh
+  // only fires when the server says none has succeeded in the last
+  // 6 hours (last_full_refresh_at) — otherwise one user's first load
+  // would re-spend a whole expensive refresh that ran an hour ago.
+  // The hourly news refresh covers stale news in that case, and the
+  // server-side refresh lock means a concurrent call is harmless.
   useEffect(() => {
     if (autoRefreshed.current) return;
-    if (!news.isSuccess || refresh.isPending) return;
-    const updatedAt = news.data.updated_at
+    // Fire on success OR error: a failed news load must still trigger
+    // the self-refresh instead of waiting forever for isSuccess.
+    if ((!news.isSuccess && !news.isError) || refresh.isPending) return;
+    const lastFull = accuracyQ.data?.last_full_refresh_at
+      ? new Date(accuracyQ.data.last_full_refresh_at).getTime()
+      : 0;
+    if (lastFull && Date.now() - lastFull <= 6 * 60 * 60 * 1000) return;
+    const updatedAt = news.data?.updated_at
       ? new Date(news.data.updated_at).getTime()
       : 0;
     const stale = Date.now() - updatedAt > 6 * 60 * 60 * 1000;
@@ -2658,15 +2993,22 @@ export function App() {
       transfersQ.data.news.length === 0 &&
       transfersQ.data.rumours.length === 0 &&
       transfersQ.data.completed.length === 0;
-    if (news.data.articles.length === 0 || stale || transfersEmpty) {
+    if (
+      news.isError ||
+      (news.data?.articles.length ?? 0) === 0 ||
+      stale ||
+      transfersEmpty
+    ) {
       autoRefreshed.current = true;
       refresh.mutate();
     }
-  }, [news.isSuccess, news.data, refresh, transfersQ.isSuccess, transfersQ.data]);
+  }, [news.isSuccess, news.isError, news.data, refresh, transfersQ.isSuccess, transfersQ.data, accuracyQ.data?.last_full_refresh_at]);
 
-  // First-load fix: if Fixtures / Standings settle empty while no
+  // First-load fix: if Fixtures OR Standings settles empty while no
   // refresh is running (a read landing mid-publish, or a cold cache),
   // retry twice a few seconds apart instead of showing an empty state.
+  // Either one empty is enough — one league can publish while the
+  // other is still empty, and the old both-empty test never fired then.
   // The views themselves also show "Loading…" — never an empty list —
   // while any fixtures/standings query or the auto-refresh is in flight.
   useEffect(() => {
@@ -2676,15 +3018,19 @@ export function App() {
     if (
       fixturesQ.isSuccess &&
       standingsQ.isSuccess &&
-      (fixturesQ.data?.fixtures.length ?? 0) === 0 &&
-      (standingsQ.data?.standings.length ?? 0) === 0 &&
+      ((fixturesQ.data?.fixtures.length ?? 0) === 0 ||
+        (standingsQ.data?.standings.length ?? 0) === 0) &&
       !refresh.isPending &&
       emptyRetries.current < 2
     ) {
       emptyRetries.current += 1;
       const t = setTimeout(() => {
-        void fixturesQ.refetch();
-        void standingsQ.refetch();
+        if ((fixturesQ.data?.fixtures.length ?? 0) === 0) {
+          void fixturesQ.refetch();
+        }
+        if ((standingsQ.data?.standings.length ?? 0) === 0) {
+          void standingsQ.refetch();
+        }
       }, 2500);
       return () => clearTimeout(t);
     }
@@ -2718,7 +3064,7 @@ export function App() {
   // itself and this does not fire again.
   const restoredForKey = useRef<string | null>(null);
   useEffect(() => {
-    if (loading || transfersQ.isPending) return;
+    if (loading) return;
     if (restoredForKey.current === viewKey) return;
     restoredForKey.current = viewKey;
     const y = scrollByView.current[viewKey];
@@ -2734,19 +3080,34 @@ export function App() {
   }, [
     viewKey,
     loading,
-    transfersQ.isPending,
     articles.length,
     fixtures.length,
     standings.length,
   ]);
 
+  // Jump to a podcast show a search result pointed at: once the
+  // Podcasts tab has mounted with Listen mode, scroll its card into
+  // view (the card carries id `podcast-show-<id>`).
+  useEffect(() => {
+    if (tab !== "podcasts" || mediaMode !== "listen" || !highlightShowId) {
+      return;
+    }
+    const t = window.setTimeout(() => {
+      document
+        .getElementById(`podcast-show-${highlightShowId}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 100);
+    return () => window.clearTimeout(t);
+  }, [tab, mediaMode, highlightShowId]);
+
   // --- Whole-app search results --------------------------------------
   // Plain substring matching over the app's real content, grouped as
-  // News / Fixtures / Transfers / Podcasts. A team name (e.g. "Villa")
-  // matches its team-news entry, its fixtures, transfer stories and
-  // deals naming it, and any podcast about it; a player matches
-  // transfer news, rumours and completed deals; a league matches its
-  // fixtures entry. Nothing is searched that the app doesn't hold.
+  // News / Fixtures / Transfers / Podcasts / Watch / Standings. A team
+  // name (e.g. "Villa") matches its team-news entry, its fixtures, its
+  // table row, transfer stories and deals naming it, and any podcast
+  // about it; a player matches transfer news, rumours and completed
+  // deals; a league matches its fixtures entry; a channel name matches
+  // its Watch entry. Nothing is searched that the app doesn't hold.
   const sq = searchQuery.trim().toLowerCase();
   const sqActive = searchOpen && sq.length >= 2;
   const sqHit = (...texts: (string | null | undefined)[]) =>
@@ -2829,6 +3190,28 @@ export function App() {
     }
     searchTransferRows.splice(7);
   }
+  const searchWatchRows = sqActive
+    ? WATCH_GROUPS.flatMap((g) =>
+        g.channels.map((channel) => ({ channel, groupLabel: g.label })),
+      )
+        .filter((r) =>
+          sqHit(r.channel.name, r.channel.owner, r.channel.covers, r.groupLabel),
+        )
+        .slice(0, 6)
+    : [];
+  const searchStandingsRows = sqActive
+    ? LEAGUES.flatMap((l, i) =>
+        (searchStandingsQs[i]?.data?.standings ?? []).map((row) => ({
+          team: row.team,
+          rank: row.rank,
+          points: row.points,
+          leagueId: l.id,
+          leagueLabel: l.label,
+        })),
+      )
+        .filter((r) => sqHit(r.team))
+        .slice(0, 6)
+    : [];
   const searchPodcastRows = sqActive
     ? PODCAST_GROUPS.flatMap((g) =>
         g.shows.map((show) => {
@@ -2855,13 +3238,18 @@ export function App() {
     searchLeagueRows.length +
     searchFixtureRows.length +
     searchTransferRows.length +
-    searchPodcastRows.length;
+    searchPodcastRows.length +
+    searchWatchRows.length +
+    searchStandingsRows.length;
   const closeSearch = () => {
     setSearchOpen(false);
     setSearchQuery("");
   };
 
   const playerEpisode: PlayerEpisode | null = playerEpisodeObj;
+  // Sources actually behind the headlines on screen right now, in
+  // first-seen order — the footer credits those, never a hardcoded list.
+  const shownSources = [...new Set(articles.map((a) => a.source))];
 
   const tabs: { id: Tab; label: string; Icon: typeof Newspaper }[] = [
     { id: "news", label: "News", Icon: Newspaper },
@@ -2933,7 +3321,7 @@ export function App() {
                   type="search"
                   value={searchQuery}
                   autoFocus
-                  aria-label="Search news, teams, fixtures, transfers and podcasts"
+                  aria-label="Search news, teams, fixtures, transfers, podcasts, watch channels and standings"
                   placeholder="Search a team, player, league or topic…"
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
@@ -2956,13 +3344,14 @@ export function App() {
               {!sqActive ? (
                 <p className="px-1 pb-1 pt-3 text-sm leading-relaxed text-[var(--dim)]">
                   Search the whole app — news headlines, teams, fixtures,
-                  transfers and podcasts. Try “Villa”.
+                  tables, transfers, podcasts and Watch channels. Try
+                  “Villa”.
                 </p>
               ) : searchResultCount === 0 ? (
                 <p className="px-1 pb-1 pt-3 text-sm text-[var(--dim)]">
                   {searchNewsQ.isFetching || searchFixturesQs.some((q) => q.isFetching)
                     ? "Searching…"
-                    : `No matches for “${searchQuery.trim()}” in news, fixtures, transfers or podcasts.`}
+                    : `No matches for “${searchQuery.trim()}” in news, fixtures, tables, transfers, podcasts or Watch.`}
                 </p>
               ) : (
                 <div className="max-h-[60vh] overflow-y-auto pb-1">
@@ -3105,6 +3494,66 @@ export function App() {
                     </section>
                   ) : null}
 
+                  {searchWatchRows.length > 0 ? (
+                    <section aria-label="Watch results">
+                      <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
+                        WATCH
+                      </p>
+                      {searchWatchRows.map((r) => (
+                        <button
+                          key={`watch:${r.channel.id}`}
+                          type="button"
+                          onClick={() => {
+                            setMediaMode("watch");
+                            setTab("podcasts");
+                            closeSearch();
+                          }}
+                          className="block w-full px-1 py-2 text-left"
+                        >
+                          <span className="block text-sm font-bold leading-snug text-[var(--text)]">
+                            {r.channel.name}
+                          </span>
+                          <span className="mt-0.5 block text-xs leading-snug text-[var(--dim)]">
+                            {r.channel.owner} · {r.groupLabel} ·{" "}
+                            {r.channel.subs}
+                          </span>
+                        </button>
+                      ))}
+                    </section>
+                  ) : null}
+
+                  {searchStandingsRows.length > 0 ? (
+                    <section aria-label="Standings results">
+                      <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
+                        STANDINGS
+                      </p>
+                      {searchStandingsRows.map((r) => (
+                        <button
+                          key={`standings:${r.leagueId}:${r.team}`}
+                          type="button"
+                          onClick={() => {
+                            setLeague(r.leagueId);
+                            setFixturesMode("standings");
+                            setTab("fixtures");
+                            closeSearch();
+                          }}
+                          className="block w-full px-1 py-2 text-left"
+                        >
+                          <span className="flex items-center gap-2 text-sm text-[var(--text)]">
+                            <TeamAvatar name={r.team} size={24} />
+                            <span className="min-w-0 truncate font-bold">
+                              {r.rank}. {r.team}
+                            </span>
+                          </span>
+                          <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                            {r.leagueLabel} · {r.points}{" "}
+                            {r.points === 1 ? "pt" : "pts"}
+                          </span>
+                        </button>
+                      ))}
+                    </section>
+                  ) : null}
+
                   {searchPodcastRows.length > 0 ? (
                     <section aria-label="Podcasts results">
                       <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
@@ -3115,6 +3564,8 @@ export function App() {
                           key={`podcast:${r.show.id}`}
                           type="button"
                           onClick={() => {
+                            setHighlightShowId(r.show.id);
+                            setMediaMode("listen");
                             setTab("podcasts");
                             closeSearch();
                           }}
@@ -3148,7 +3599,7 @@ export function App() {
               // screen (title row above, footer tabs below, plus safe
               // areas) and scroll the panel itself, so the full text
               // is always reachable on phone.
-              className="mt-3 max-h-[calc(100dvh-12rem)] overflow-y-auto overscroll-contain border-t border-[var(--border-soft)] pb-4 pt-2 [-webkit-overflow-scrolling:touch]"
+              className="mt-3 max-h-[calc(100dvh-8rem)] overflow-y-auto overscroll-contain border-t border-[var(--border-soft)] pb-4 pt-2 [-webkit-overflow-scrolling:touch]"
             >
               {/* Install — permanent, so the app can be installed from
                   here any time, long after the first-load pop-up. */}
@@ -3182,6 +3633,38 @@ export function App() {
                     : "In your browser menu (the three dots, top right) tap “Install app” or “Add to Home Screen”. The ChipKick Football badge will sit on your home screen like any other app."}
                 </p>
               ) : null}
+              <div className="flex items-center gap-2.5 rounded-md px-2 py-2.5">
+                <label
+                  htmlFor="followed-team"
+                  className="shrink-0 text-base font-semibold text-[var(--text)]"
+                >
+                  Your team
+                </label>
+                <select
+                  id="followed-team"
+                  value={followed}
+                  disabled={setFollowedTeam.isPending}
+                  onChange={(e) => {
+                    const team = e.target.value;
+                    if (team && team !== followed) {
+                      setFollowedTeam.mutate(team);
+                    }
+                  }}
+                  className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
+                >
+                  {(followedQ.data?.teams.length
+                    ? followedQ.data.teams
+                    : [followed]
+                  ).map((team) => (
+                    <option key={team} value={team}>
+                      {team}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <p className="px-2 pb-2 text-xs leading-relaxed text-[var(--dim)]">
+                Your team is highlighted in fixtures and the table.
+              </p>
               <button
                 type="button"
                 aria-expanded={menuSection === "how"}
@@ -3205,13 +3688,13 @@ export function App() {
                   <p className="mt-2">
                     The magnifying glass at the top right searches the
                     whole app — a team, player, league or topic — across
-                    news, fixtures, transfers and podcasts. Tap a result
-                    to go straight to it.
+                    news, fixtures, tables, transfers, podcasts and
+                    Watch channels. Tap a result to go straight to it.
                   </p>
                   <p className="mt-2">
                     Fixtures: pick a league at the top, then switch between
                     Fixtures, Results and the table. The table shows P, W,
-                    D, L and Pts — slide sideways for GD and GF.
+                    D, L and Pts — slide sideways for GD, GF, GA and form.
                   </p>
                   <p className="mt-2">
                     Transfers: one tracker for every league together —
@@ -3387,7 +3870,7 @@ export function App() {
           </p>
         ) : null}
 
-        {refresh.isSuccess && refresh.data.blocked ? (
+        {showBlockedBanner ? (
           <p role="alert" className="mb-4 rounded-[var(--radius)] border border-[var(--loss)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]">
             The newest data didn't pass verification, so it wasn't published —
             you're still seeing the last good copy.
@@ -3412,10 +3895,16 @@ export function App() {
                   articles={articles}
                   team={newsTeam}
                   onClearTeam={() => setNewsTeam(null)}
+                  onRetry={() => {
+                    void news.refetch();
+                  }}
                 />
                 {news.data?.updated_at ? (
                   <p className="mt-4 text-xs text-[var(--dim)]">
-                    News updated {timeAgo(news.data.updated_at)} · BBC Sport, The Guardian, Sky Sports, ESPN and league sources
+                    News updated {timeAgo(news.data.updated_at)}
+                    {shownSources.length > 0
+                      ? ` · ${shownSources.slice(0, 5).join(", ")}${shownSources.length > 5 ? " and more" : ""}`
+                      : ""}
                   </p>
                 ) : null}
               </>
@@ -3458,6 +3947,9 @@ export function App() {
                 videoLists={videoLists}
                 activeShowId={playerShow?.id ?? null}
                 activeAudioUrl={playerEpisodeObj?.audioUrl ?? null}
+                mediaMode={mediaMode}
+                onMediaModeChange={setMediaMode}
+                highlightShowId={highlightShowId}
                 onPlayHere={playShowHere}
                 onPlayEpisode={playEpisodeHere}
               />
@@ -3548,8 +4040,10 @@ export function App() {
       {/* Podcast player — JUST the thin pill, fixed just above the
           footer tabs, plus a hidden <audio> element that streams the
           episode from the creator's own host. There is no embed and
-          no visible card of any kind. Rendered only while a show is
-          loaded; Close stops the audio and hides the pill. */}
+          no visible card of any kind. Rendered while a show is
+          loaded — including after a reload, when the saved player
+          state restores it (audit fix C2). Close stops the audio,
+          hides the pill and clears the saved state. */}
       {playerShow && playerEpisode ? (
         <div className="pointer-events-none fixed inset-x-0 bottom-safe-offset-16 z-20 px-3">
           <div className="mx-auto max-w-3xl">
@@ -3562,12 +4056,35 @@ export function App() {
               aria-hidden
               onPlay={() => setPlayerPlaying(true)}
               onPause={() => setPlayerPlaying(false)}
-              onTimeUpdate={(e) =>
-                setPlayerTime(e.currentTarget.currentTime)
-              }
+              onTimeUpdate={(e) => {
+                setPlayerTime(e.currentTarget.currentTime);
+                // Throttled inside — keeps the saved position fresh
+                // for a refresh (audit fix C2).
+                savePlayerState();
+              }}
               onLoadedMetadata={(e) => {
-                const d = e.currentTarget.duration;
+                const el = e.currentTarget;
+                const d = el.duration;
                 if (Number.isFinite(d) && d > 0) setPlayerDuration(d);
+                // Restored after a reload (audit fix C2): jump to
+                // the saved position, then resume playing if it was
+                // playing — if the browser refuses autoplay, the
+                // pill simply stays paused with its Resume control.
+                if (pendingSeekRef.current != null) {
+                  const target = pendingSeekRef.current;
+                  pendingSeekRef.current = null;
+                  try {
+                    el.currentTime = target;
+                    setPlayerTime(target);
+                  } catch {
+                    // Seek refused before metadata settled — the
+                    // saved time still shows in the pill.
+                  }
+                  if (wantPlayRef.current) {
+                    wantPlayRef.current = false;
+                    el.play().catch(() => setPlayerPlaying(false));
+                  }
+                }
               }}
               onDurationChange={(e) => {
                 const d = e.currentTarget.duration;
@@ -3586,6 +4103,7 @@ export function App() {
               currentTime={playerTime}
               duration={playerDuration}
               failed={playerFailed}
+              restored={playerRestored}
               onToggle={togglePlayer}
               onSkip={skipPlayer}
               onSeek={seekPlayer}

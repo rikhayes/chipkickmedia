@@ -27,6 +27,12 @@
 # Split refresh schedules (Adelaide time, ACDT = UTC+10:30):
 # - full refresh: daily 6am Adelaide — schedule "30 19 * * *"
 #   (19:30 UTC the previous day), carried by
+#   NOTE (audit, 2026-12-10): "30 19 * * *" is 06:00 only while
+#   Adelaide is on daylight time (ACDT, UTC+10:30). In winter
+#   (AEST, UTC+9:30) the same cron fires at 05:00 Adelaide.
+#   That one-hour drift is accepted — the refresh still runs
+#   daily and the news refresh is hourly — rather than adding a
+#   second cron that would double-run in summer.
 #   netlify/functions/refresh-scheduled.js. Fetches fixtures,
 #   standings, news and transfers through the layered accuracy
 #   system; a failed critical check never overwrites the last

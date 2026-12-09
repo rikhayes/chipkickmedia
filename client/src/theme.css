@@ -43,13 +43,10 @@
   --on-accent: #0e0e0e;
   --league: #1a1a1a;
   --league-bright: #d9b877;
-  --pl-pink: #d9b877;
-  --pl-green: #d9b877;
   --pl-cyan: #a98a4f;
-  --pl-purple: #d9b877;
   --win: #4caf6d;
   --loss: #e02430;
-  --draw: #8a8d94;
+  --draw: #595c62;
   --radius: 10px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-2);
