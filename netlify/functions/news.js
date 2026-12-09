@@ -10,8 +10,9 @@
  * immediately and returns a short JSON summary.
  *
  * The refresh itself lives in refresh.js (runNewsRefresh): it
- * re-fetches the spoiler-free Premier League news (BBC Sport,
- * The Guardian, Sky Sports) and the three transfer lists, and
+ * re-fetches the spoiler-free news for all seven leagues (BBC Sport,
+ * The Guardian, Sky Sports, ESPN and league sources) and the three
+ * transfer lists per league, and
  * writes the news.json / transfers.json caches in the Netlify
  * Blobs store "chipkick-football". The exported front-end reads
  * ONLY those caches (via data.js).

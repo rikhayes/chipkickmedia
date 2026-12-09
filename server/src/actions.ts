@@ -1,33 +1,47 @@
-// Actions for ChipKickMedia EPL — Layered Accuracy System.
+// Actions for ChipKickMedia — Layered Accuracy System (7 leagues).
 //
 // No single API is trusted on its own. Every refresh runs through five layers
 // before anything the user sees is allowed to change:
 //
 //   Layer 1 — Primary source: football-data.org v4 (season-pinned 2026) when
-//             a key is stored for this app; otherwise TheSportsDB
-//             round-by-round feed as the working primary. The source that
-//             actually supplied the data is always recorded and shown.
+//             a key is stored for this app — one call per competition
+//             returns the whole season, so a league loads COMPLETE in one
+//             refresh; otherwise TheSportsDB round-by-round feed as the
+//             working primary, with incomplete leagues accumulating in a
+//             staging area across refreshes and never publishing partial.
+//             The source that actually supplied the data is always
+//             recorded and shown. Champions League has no TheSportsDB
+//             coverage at all, so it loads only via football-data.org.
 //   Layer 2 — Independent cross-check: the league table is recomputed from
 //             the fixture results by a separate calculation and compared
 //             row-by-row against the standings that will be published.
 //             When an API-Football key is stored, API-Football is also
 //             fetched and its team set / fixture count compared.
 //   Layer 3 — Official arbiter: the team set must exactly match the
-//             official 2026-27 Premier League twenty as published on
-//             premierleague.com (Coventry City, Hull City and Ipswich Town
-//             promoted; West Ham United, Burnley and Wolverhampton
-//             Wanderers relegated and must not appear).
-//   Layer 4 — Fail-closed guards: 380 fixtures, 10 per matchday, rounds
-//             1-38, 20 teams, 20 standings rows, Pts = 3W + D,
-//             P = W + D + L, GD = GF - GA. If ANY critical check fails the
-//             cache is NOT overwritten — the last verified data stays live
-//             and is flagged stale/blocked.
+//             official 2026-27 club list for that league (Premier League
+//             twenty as published on premierleague.com; the other five
+//             domestic leagues as verified against TheSportsDB's
+//             2026-2027 season data on 2026-12-09 — every round complete,
+//             every team set confirmed; Champions League 36 as drawn by
+//             UEFA, 27 August 2026).
+//   Layer 4 — Fail-closed guards, per league: exact fixture total,
+//             exact per-round count, full round coverage, exact team
+//             count, exact standings rows, Pts = 3W + D, P = W + D + L,
+//             GD = GF - GA. If ANY critical check fails the cache is NOT
+//             overwritten — the last verified data stays live and is
+//             flagged stale/blocked.
 //   Layer 5 — Visible freshness: every read carries the last verified time,
 //             the primary source and the cross-check source, and the full
 //             check list is exposed via getAccuracyStatus for the
 //             Accuracy tab.
 //
-// News remains RSS-only (BBC Sport, The Guardian, Sky Sports), spoiler-free.
+// News and transfers remain RSS-only (BBC Sport, The Guardian, Sky Sports,
+// ESPN, plus reputable free league sources — Football Italia, Bundesliga.com,
+// Bulinews, Football España, Notícias ao Minuto), spoiler-free in News,
+// rumours always labelled RUMOUR with who reported them. Blocked outright:
+// Code Sports, Herald Sun, Daily Telegraph, The Australian, The Athletic,
+// The Times, and anything paywalled / members-only. No invented transfers
+// or fees — completed deals come only from BBC Sport's own done-deals list.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, desc, eq } from "drizzle-orm";
@@ -47,30 +61,63 @@ const SEASON_YEAR = 2026; // football-data.org / API-Football season pin: 2026 =
 //   Championship:   TheSportsDB 4329, 24 clubs, 46 rounds x 12 = 552 fixtures
 // ---------------------------------------------------------------------------
 
-export type LeagueId = "premier-league";
+export type LeagueId =
+  | "premier-league"
+  | "la-liga"
+  | "serie-a"
+  | "bundesliga"
+  | "ligue-1"
+  | "primeira-liga"
+  | "champions-league";
+
+interface NewsFeed {
+  source: string;
+  url: string;
+  /** A global feed (ESPN, Notícias) covers all of football: an item only
+      counts for this league when it actually mentions one of its clubs. */
+  global?: boolean;
+}
 
 interface LeagueConfig {
   id: LeagueId;
   label: string;
-  tsdbId: string;
+  /** football-data.org competition code (free tier: PL, PD, SA, BL1, FL1,
+      PPL, CL — all seven are in the free 12). */
+  fdCode: string;
+  /** API-Football league id, for the external cross-check. */
+  afLeagueId: number;
+  /** TheSportsDB league id — null where TheSportsDB has no coverage
+      (Champions League: no TSDB league exists, FD only). */
+  tsdbId: string | null;
   rounds: number;
   perRound: number;
   teamCount: number;
   totalFixtures: number;
-  newsFeeds: { source: string; url: string }[];
+  newsFeeds: NewsFeed[];
   clubTerms: string[];
   officialTeams: readonly string[];
   officialSource: string;
   zoneForRank: (rank: number) => string;
 }
 
-const PL_NEWS_FEEDS: { source: string; url: string }[] = [
+const ESPN_SOCCER_FEED: NewsFeed = {
+  source: "ESPN",
+  url: "https://www.espn.com/espn/rss/soccer/news",
+  global: true,
+};
+
+const PL_NEWS_FEEDS: NewsFeed[] = [
   { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/premier-league/rss.xml" },
   { source: "The Guardian", url: "https://www.theguardian.com/football/premierleague/rss" },
   { source: "Sky Sports", url: "https://www.skysports.com/rss/11661" },
+  ESPN_SOCCER_FEED,
 ];
 
 // Premier League only — Championship removed 2026-12-09 per owner request.
+// A-League Men/Women and Scottish Premiership are NOT here: they are not
+// in football-data.org's free set and need API-Football (separate job).
+// Eredivisie IS in football-data.org's free set (DED) but is not on Rik's
+// intended list, so it stays out — one config entry away if he asks.
 
 // --- Official 2026-27 twenty (premierleague.com, verified) -----------------
 export const OFFICIAL_TEAMS_DISPLAY = [
@@ -98,6 +145,63 @@ export const OFFICIAL_TEAMS_DISPLAY = [
 
 const RELEGATED_DISPLAY = ["West Ham United", "Burnley", "Wolverhampton Wanderers"];
 
+// --- Official 2026-27 club lists, other leagues ---------------------------
+// Domestic lists are the team sets verified against TheSportsDB's
+// 2026-2027 season data on 2026-12-09: every round fetched, every round
+// complete (La Liga 380, Serie A 380, Bundesliga 306, Ligue 1 306,
+// Primeira Liga 306), team counts exact. Display names are canonicalised
+// (Athletic Club Bilbao, RCD Espanyol, VfB Stuttgart, Mainz 05, …) so
+// football-data.org's and TheSportsDB's different name spellings map to
+// the same club — see TEAM_CANONICAL below. Champions League 36 are the
+// clubs as drawn by UEFA, 27 August 2026 (UEFA draw procedure).
+const LA_LIGA_TEAMS = [
+  "Athletic Club Bilbao", "Atlético Madrid", "Barcelona", "Celta Vigo",
+  "Deportivo Alavés", "Deportivo La Coruña", "Elche", "RCD Espanyol",
+  "Getafe", "Levante", "Málaga", "Osasuna", "Racing Santander",
+  "Rayo Vallecano", "Real Betis", "Real Madrid", "Real Sociedad",
+  "Sevilla", "Valencia", "Villarreal",
+] as const;
+
+const SERIE_A_TEAMS = [
+  "AC Milan", "Atalanta", "Bologna", "Cagliari", "Como", "Fiorentina",
+  "Frosinone", "Genoa", "Inter Milan", "Juventus", "Lazio", "Lecce",
+  "Monza", "Napoli", "Parma", "Roma", "Sassuolo", "Torino", "Udinese",
+  "Venezia",
+] as const;
+
+const BUNDESLIGA_TEAMS = [
+  "Augsburg", "Bayer Leverkusen", "Bayern Munich", "Borussia Dortmund",
+  "Borussia Mönchengladbach", "Eintracht Frankfurt", "SV Elversberg",
+  "Freiburg", "Hamburg", "Hoffenheim", "Köln", "Mainz 05",
+  "SC Paderborn", "RB Leipzig", "Schalke 04", "VfB Stuttgart",
+  "Union Berlin", "Werder Bremen",
+] as const;
+
+const LIGUE_1_TEAMS = [
+  "Angers", "Auxerre", "Brest", "Le Havre", "Le Mans", "Lens", "Lille",
+  "Lorient", "Lyon", "Marseille", "Monaco", "Nice", "Paris FC",
+  "Paris Saint-Germain", "Rennes", "Strasbourg", "Toulouse", "Troyes",
+] as const;
+
+const PRIMEIRA_LIGA_TEAMS = [
+  "Académico de Viseu", "Alverca", "Arouca", "Benfica", "Braga",
+  "Casa Pia", "Estoril Praia", "Estrela Amadora", "Famalicão",
+  "Gil Vicente", "Marítimo", "Moreirense", "Nacional", "Porto",
+  "Rio Ave", "Santa Clara", "Sporting CP", "Vitória Guimarães",
+] as const;
+
+const CHAMPIONS_LEAGUE_TEAMS = [
+  "Paris Saint-Germain", "Bayern Munich", "Real Madrid", "Liverpool",
+  "Inter Milan", "Manchester City", "Arsenal", "Barcelona",
+  "Atlético Madrid", "Borussia Dortmund", "Roma", "Sporting CP",
+  "Aston Villa", "Porto", "Manchester United", "Club Brugge",
+  "Real Betis", "PSV Eindhoven", "Feyenoord", "Lille", "Bodø/Glimt",
+  "Napoli", "RB Leipzig", "Villarreal", "Fenerbahçe",
+  "Shakhtar Donetsk", "Galatasaray", "Slavia Praha",
+  "Slovan Bratislava", "VfB Stuttgart", "AEK Athens", "LASK", "Como",
+  "Lens", "Viking", "Sabah",
+] as const;
+
 const PL_CLUB_TERMS = [
   "premier league", "arsenal", "aston villa", "bournemouth", "brentford",
   "brighton", "chelsea", "coventry", "crystal palace", "everton", "fulham",
@@ -106,10 +210,57 @@ const PL_CLUB_TERMS = [
   "sunderland", "tottenham", "spurs",
 ];
 
+const LA_LIGA_CLUB_TERMS = [
+  "la liga", "athletic", "atletico", "barcelona", "barca", "celta",
+  "alaves", "deportivo", "elche", "espanyol", "getafe", "levante",
+  "malaga", "osasuna", "racing", "rayo", "betis", "real madrid",
+  "real sociedad", "sevilla", "valencia", "villarreal",
+];
+
+const SERIE_A_CLUB_TERMS = [
+  "serie a", "milan", "atalanta", "bologna", "cagliari", "como",
+  "fiorentina", "frosinone", "genoa", "inter", "juventus", "lazio",
+  "lecce", "monza", "napoli", "parma", "roma", "sassuolo", "torino",
+  "udinese", "venezia",
+];
+
+const BUNDESLIGA_CLUB_TERMS = [
+  "bundesliga", "augsburg", "leverkusen", "bayern", "dortmund",
+  "monchengladbach", "frankfurt", "elversberg", "freiburg", "hamburg",
+  "hoffenheim", "koln", "mainz", "paderborn", "leipzig", "schalke",
+  "stuttgart", "union berlin", "werder",
+];
+
+const LIGUE_1_CLUB_TERMS = [
+  "ligue 1", "angers", "auxerre", "brest", "le havre", "le mans", "lens",
+  "lille", "lorient", "lyon", "marseille", "monaco", "nice", "paris fc",
+  "paris saint-germain", "psg", "rennes", "strasbourg", "toulouse",
+  "troyes",
+];
+
+const PRIMEIRA_LIGA_CLUB_TERMS = [
+  "primeira liga", "academico", "viseu", "alverca", "arouca", "benfica",
+  "braga", "casa pia", "estoril", "estrela", "famalicao", "gil vicente",
+  "maritimo", "moreirense", "nacional", "porto", "rio ave",
+  "santa clara", "sporting", "vitoria",
+];
+
+const CHAMPIONS_LEAGUE_CLUB_TERMS = [
+  "champions league", "paris saint-germain", "psg", "bayern",
+  "real madrid", "liverpool", "inter", "manchester city", "arsenal",
+  "barcelona", "atletico", "dortmund", "roma", "sporting", "aston villa",
+  "porto", "manchester united", "club brugge", "betis", "psv",
+  "feyenoord", "lille", "bodo", "napoli", "leipzig", "villarreal",
+  "fenerbahce", "shakhtar", "galatasaray", "slavia", "slovan",
+  "stuttgart", "aek", "lask", "como", "lens", "viking", "sabah",
+];
+
 export const LEAGUES: LeagueConfig[] = [
   {
     id: "premier-league",
     label: "Premier League",
+    fdCode: "PL",
+    afLeagueId: 39,
     tsdbId: "4328",
     rounds: 38,
     perRound: 10,
@@ -128,30 +279,365 @@ export const LEAGUES: LeagueConfig[] = [
             ? "Relegation - Championship"
             : "",
   },
+  {
+    id: "la-liga",
+    label: "La Liga",
+    fdCode: "PD",
+    afLeagueId: 140,
+    tsdbId: "4335",
+    rounds: 38,
+    perRound: 10,
+    teamCount: 20,
+    totalFixtures: 380,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/spanish-la-liga/rss.xml" },
+      { source: "Football España", url: "https://www.football-espana.net/feed/" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: LA_LIGA_CLUB_TERMS,
+    officialTeams: LA_LIGA_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 38 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank === 6
+            ? "Promotion - Conference League (Qualification)"
+            : rank >= 18
+              ? "Relegation - Segunda División"
+              : "",
+  },
+  {
+    id: "serie-a",
+    label: "Serie A",
+    fdCode: "SA",
+    afLeagueId: 135,
+    tsdbId: "4332",
+    rounds: 38,
+    perRound: 10,
+    teamCount: 20,
+    totalFixtures: 380,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/italian-serie-a/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/serieafootball/rss" },
+      { source: "Football Italia", url: "https://football-italia.net/feed/" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: SERIE_A_CLUB_TERMS,
+    officialTeams: SERIE_A_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 38 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank === 6
+            ? "Promotion - Conference League (Qualification)"
+            : rank >= 18
+              ? "Relegation - Serie B"
+              : "",
+  },
+  {
+    id: "bundesliga",
+    label: "Bundesliga",
+    fdCode: "BL1",
+    afLeagueId: 78,
+    tsdbId: "4331",
+    rounds: 34,
+    perRound: 9,
+    teamCount: 18,
+    totalFixtures: 306,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/german-bundesliga/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/bundesligafootball/rss" },
+      { source: "Bundesliga.com", url: "https://www.bundesliga.com/en/rss" },
+      { source: "Bulinews", url: "https://bulinews.com/feed/" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: BUNDESLIGA_CLUB_TERMS,
+    officialTeams: BUNDESLIGA_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 34 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank === 6
+            ? "Promotion - Conference League (Qualification)"
+            : rank === 16
+              ? "Relegation - Play-off"
+              : rank >= 17
+                ? "Relegation - 2. Bundesliga"
+                : "",
+  },
+  {
+    id: "ligue-1",
+    label: "Ligue 1",
+    fdCode: "FL1",
+    afLeagueId: 61,
+    tsdbId: "4334",
+    rounds: 34,
+    perRound: 9,
+    teamCount: 18,
+    totalFixtures: 306,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/french-ligue-one/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/ligue1football/rss" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: LIGUE_1_CLUB_TERMS,
+    officialTeams: LIGUE_1_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 34 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 3
+        ? "Promotion - Champions League (League phase)"
+        : rank === 4
+          ? "Promotion - Champions League (Qualification)"
+          : rank === 5
+            ? "Promotion - Europa League (League phase)"
+            : rank === 6
+              ? "Promotion - Conference League (Qualification)"
+              : rank === 16
+                ? "Relegation - Play-off"
+                : rank >= 17
+                  ? "Relegation - Ligue 2"
+                  : "",
+  },
+  {
+    id: "primeira-liga",
+    label: "Primeira Liga",
+    fdCode: "PPL",
+    afLeagueId: 94,
+    tsdbId: "4344",
+    rounds: 34,
+    perRound: 9,
+    teamCount: 18,
+    totalFixtures: 306,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/portuguese-primeira-liga/rss.xml" },
+      { source: "Notícias ao Minuto", url: "https://www.noticiasaominuto.com/rss/desporto", global: true },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: PRIMEIRA_LIGA_CLUB_TERMS,
+    officialTeams: PRIMEIRA_LIGA_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 34 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 2
+        ? "Promotion - Champions League (League phase)"
+        : rank === 3
+          ? "Promotion - Champions League (Qualification)"
+          : rank === 4
+            ? "Promotion - Europa League (Qualification)"
+            : rank === 5
+              ? "Promotion - Conference League (Qualification)"
+              : rank === 16
+                ? "Relegation - Play-off"
+                : rank >= 17
+                  ? "Relegation - Liga Portugal 2"
+                  : "",
+  },
+  {
+    id: "champions-league",
+    label: "Champions League",
+    fdCode: "CL",
+    afLeagueId: 2,
+    tsdbId: null,
+    rounds: 8,
+    perRound: 18,
+    teamCount: 36,
+    totalFixtures: 144,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/champions-league/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/championsleague/rss" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: CHAMPIONS_LEAGUE_CLUB_TERMS,
+    officialTeams: CHAMPIONS_LEAGUE_TEAMS,
+    officialSource: "UEFA — 2026-27 league phase draw, 27 August 2026 (36 clubs, 8 matchdays)",
+    zoneForRank: (rank) =>
+      rank <= 8
+        ? "Round of 16"
+        : rank <= 24
+          ? "Knockout play-offs"
+          : "Eliminated",
+  },
 ];
 
-function leagueConfig(id: string): LeagueConfig {
-  return LEAGUES.find((l) => l.id === id) ?? (LEAGUES[0] as LeagueConfig);
-}
-
-function normalizeTeam(name: string): string {
-  let n = name
+// --- Canonical team names -------------------------------------------------
+// football-data.org and TheSportsDB spell the same club differently
+// ("FC Bayern München" vs "Bayern Munich", "Club Atlético de Madrid" vs
+// "Atlético Madrid", "1. FSV Mainz 05" vs "Mainz 05"). Every team name is
+// canonicalised at ingest to the display name in the league's official
+// list above, so fixtures, standings, news filters, transfer lists and
+// jerseys all agree on one name per club. Keys are accent-folded,
+// lower-cased, punctuation-stripped; anything not listed falls back to
+// the source name with a trailing " FC" stripped (previous behaviour).
+function teamKey(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/&/g, " and ")
-    .replace(/\b(fc|afc)\b/g, " ")
     .replace(/[^a-z0-9 ]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const aliases: Record<string, string> = {
-    "brighton and hove albion": "brighton",
-    "tottenham hotspur": "tottenham",
-    "wolverhampton wanderers": "wolves",
-    "west ham united": "west ham",
-    "afc bournemouth": "bournemouth",
-    "bournemouth": "bournemouth",
-  };
-  if (aliases[n]) n = aliases[n] as string;
-  return n;
+}
+
+const TEAM_CANONICAL: Record<string, string> = {
+  "brighton and hove albion": "Brighton",
+  "tottenham hotspur": "Tottenham Hotspur",
+  "wolverhampton wanderers": "Wolverhampton Wanderers",
+  "west ham united": "West Ham United",
+  "afc bournemouth": "Bournemouth",
+  "man city": "Manchester City",
+  "man utd": "Manchester United",
+  "man united": "Manchester United",
+  "spurs": "Tottenham Hotspur",
+  "fc bayern munchen": "Bayern Munich",
+  "bayern munchen": "Bayern Munich",
+  "bayer 04 leverkusen": "Bayer Leverkusen",
+  "1 fc koln": "Köln",
+  "fc koln": "Köln",
+  "1 fsv mainz 05": "Mainz 05",
+  "mainz": "Mainz 05",
+  "tsg 1899 hoffenheim": "Hoffenheim",
+  "sv werder bremen": "Werder Bremen",
+  "werder bremen": "Werder Bremen",
+  "hamburger sv": "Hamburg",
+  "1 fc union berlin": "Union Berlin",
+  "sc freiburg": "Freiburg",
+  "fc augsburg": "Augsburg",
+  "vfb stuttgart": "VfB Stuttgart",
+  "stuttgart": "VfB Stuttgart",
+  "sc paderborn": "SC Paderborn",
+  "paderborn": "SC Paderborn",
+  "sv elversberg": "SV Elversberg",
+  "elversberg": "SV Elversberg",
+  "borussia monchengladbach": "Borussia Mönchengladbach",
+  "real madrid cf": "Real Madrid",
+  "fc barcelona": "Barcelona",
+  "club atletico de madrid": "Atlético Madrid",
+  "atletico de madrid": "Atlético Madrid",
+  "athletic club": "Athletic Club Bilbao",
+  "athletic bilbao": "Athletic Club Bilbao",
+  "real sociedad de futbol": "Real Sociedad",
+  "real betis balompie": "Real Betis",
+  "villarreal cf": "Villarreal",
+  "sevilla fc": "Sevilla",
+  "valencia cf": "Valencia",
+  "getafe cf": "Getafe",
+  "rcd espanyol de barcelona": "RCD Espanyol",
+  "rcd espanyol": "RCD Espanyol",
+  "espanyol": "RCD Espanyol",
+  "rc celta de vigo": "Celta Vigo",
+  "celta de vigo": "Celta Vigo",
+  "rayo vallecano de madrid": "Rayo Vallecano",
+  "ca osasuna": "Osasuna",
+  "deportivo alaves": "Deportivo Alavés",
+  "levante ud": "Levante",
+  "elche cf": "Elche",
+  "deportivo de la coruna": "Deportivo La Coruña",
+  "racing de santander": "Racing Santander",
+  "malaga cf": "Málaga",
+  "ac milan": "AC Milan",
+  "milan": "AC Milan",
+  "fc internazionale milano": "Inter Milan",
+  "internazionale": "Inter Milan",
+  "inter": "Inter Milan",
+  "juventus fc": "Juventus",
+  "ssc napoli": "Napoli",
+  "as roma": "Roma",
+  "atalanta bc": "Atalanta",
+  "ss lazio": "Lazio",
+  "acf fiorentina": "Fiorentina",
+  "torino fc": "Torino",
+  "bologna fc 1909": "Bologna",
+  "udinese calcio": "Udinese",
+  "genoa cfc": "Genoa",
+  "us lecce": "Lecce",
+  "parma calcio 1913": "Parma",
+  "cagliari calcio": "Cagliari",
+  "como 1907": "Como",
+  "us sassuolo calcio": "Sassuolo",
+  "frosinone calcio": "Frosinone",
+  "ac monza": "Monza",
+  "venezia fc": "Venezia",
+  "paris saint germain fc": "Paris Saint-Germain",
+  "psg": "Paris Saint-Germain",
+  "olympique de marseille": "Marseille",
+  "as monaco fc": "Monaco",
+  "olympique lyonnais": "Lyon",
+  "losc lille": "Lille",
+  "stade rennais fc 1901": "Rennes",
+  "ogc nice": "Nice",
+  "rc strasbourg alsace": "Strasbourg",
+  "toulouse fc": "Toulouse",
+  "stade brestois 29": "Brest",
+  "rc lens": "Lens",
+  "aj auxerre": "Auxerre",
+  "angers sco": "Angers",
+  "le havre ac": "Le Havre",
+  "paris fc": "Paris FC",
+  "fc lorient": "Lorient",
+  "estac troyes": "Troyes",
+  "le mans fc": "Le Mans",
+  "sl benfica": "Benfica",
+  "fc porto": "Porto",
+  "sporting clube de portugal": "Sporting CP",
+  "sporting lisbon": "Sporting CP",
+  "sc braga": "Braga",
+  "vitoria sc": "Vitória Guimarães",
+  "vitoria de guimaraes": "Vitória Guimarães",
+  "moreirense fc": "Moreirense",
+  "fc famalicao": "Famalicão",
+  "rio ave fc": "Rio Ave",
+  "gil vicente fc": "Gil Vicente",
+  "fc arouca": "Arouca",
+  "casa pia ac": "Casa Pia",
+  "cd santa clara": "Santa Clara",
+  "cd nacional": "Nacional",
+  "nacional de madeira": "Nacional",
+  "cf estrela da amadora": "Estrela Amadora",
+  "fc alverca": "Alverca",
+  "academico de viseu": "Académico de Viseu",
+  "academico viseu": "Académico de Viseu",
+  "cs maritimo": "Marítimo",
+  "liverpool fc": "Liverpool",
+  "manchester city fc": "Manchester City",
+  "arsenal fc": "Arsenal",
+  "manchester united fc": "Manchester United",
+  "aston villa fc": "Aston Villa",
+  "club brugge kv": "Club Brugge",
+  "psv": "PSV Eindhoven",
+  "feyenoord rotterdam": "Feyenoord",
+  "fk bodo glimt": "Bodø/Glimt",
+  "bodo glimt": "Bodø/Glimt",
+  "fk bod glimt": "Bodø/Glimt",
+  "bod glimt": "Bodø/Glimt",
+  "famalicao": "Famalicão",
+  "deportivo de a coruna": "Deportivo La Coruña",
+  "fenerbahce sk": "Fenerbahçe",
+  "fc shakhtar donetsk": "Shakhtar Donetsk",
+  "galatasaray as": "Galatasaray",
+  "sk slavia praha": "Slavia Praha",
+  "sk slovan bratislava": "Slovan Bratislava",
+  "aek athens fc": "AEK Athens",
+  "viking fk": "Viking",
+  "sabah fc": "Sabah",
+};
+
+export function canonicalTeamName(name: string): string {
+  const hit = TEAM_CANONICAL[teamKey(name)];
+  if (hit) return hit;
+  return name.replace(/\s+FC$/i, "").trim();
+}
+
+
+function normalizeTeam(name: string): string {
+  // Compare on canonical keys: "FC Bayern München", "Bayern Munich" and
+  // "Bayern" all land on the same club.
+  return teamKey(canonicalTeamName(name));
 }
 
 const RELEGATED_KEYS = new Set(RELEGATED_DISPLAY.map((t) => normalizeTeam(t)));
@@ -243,7 +729,17 @@ interface RawArticle {
   publishedAt: number;
 }
 
-function parseFeed(xml: string, source: string, league: LeagueConfig): RawArticle[] {
+// Paywall / members-only markers — an item carrying one is dropped, never
+// linked. (The allowlist is free-to-read only; this is the backstop.)
+const PAYWALL_MARKER =
+  /\b(subscribe to continue reading|subscribe to read|members only|sign in to read|for subscribers only|this article is for subscribers)\b/i;
+
+function parseFeed(
+  xml: string,
+  source: string,
+  league: LeagueConfig,
+  feed: { source: string; url: string; global?: boolean },
+): RawArticle[] {
   const out: RawArticle[] = [];
   const blocks = xml.split(/<item[\s>]/).slice(1);
   for (const block of blocks) {
@@ -254,6 +750,12 @@ function parseFeed(xml: string, source: string, league: LeagueConfig): RawArticl
     if (!headline || !url || Number.isNaN(publishedAt)) continue;
     if (isSpoiler(headline)) continue;
     const rawDescription = tagText(block, "description");
+    if (PAYWALL_MARKER.test(headline) || PAYWALL_MARKER.test(stripHtml(rawDescription))) continue;
+    // A global feed (ESPN, Notícias) covers all of football: an item only
+    // counts for this league when it actually mentions one of its clubs.
+    if (feed.global && !mentionsLeagueClub(`${headline} ${stripHtml(rawDescription)}`, league)) {
+      continue;
+    }
     if (
       league.id === "premier-league" &&
       (OTHER_COMPETITION.test(headline) || OTHER_COMPETITION.test(stripHtml(rawDescription)))
@@ -263,6 +765,44 @@ function parseFeed(xml: string, source: string, league: LeagueConfig): RawArticl
     out.push({ headline, snippet: cleanSnippet(rawDescription), source, url, publishedAt });
   }
   return out;
+}
+
+// Stub guard: an item whose RSS description is missing or a stub is only
+// kept when the linked article itself carries at least 200 words of real
+// text. Bounded (at most 10 checks per league per refresh, 6s each) and
+// keep-on-error — a source hiccup must never nuke the news feed.
+async function articleWordCount(url: string): Promise<number | null> {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "ChipKickMedia (news reader)" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const text = stripHtml(html);
+    if (PAYWALL_MARKER.test(text)) return 0;
+    return text.split(/\s+/).filter(Boolean).length;
+  } catch {
+    return null;
+  }
+}
+
+async function dropStubs(items: RawArticle[]): Promise<RawArticle[]> {
+  const kept: RawArticle[] = [];
+  const checks = items.filter((a) => stripHtml(a.snippet).length < 40).slice(0, 10);
+  const counts = new Map<string, number | null>();
+  await Promise.all(
+    checks.map(async (a) => counts.set(a.url, await articleWordCount(a.url))),
+  );
+  for (const a of items) {
+    if (!counts.has(a.url)) {
+      kept.push(a);
+      continue;
+    }
+    const words = counts.get(a.url);
+    if (words == null || words >= 200) kept.push(a);
+  }
+  return kept;
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +888,7 @@ function parseFeedLoose(xml: string, source: string): RawArticle[] {
     const publishedAt = Date.parse(dateRaw);
     if (!headline || !url || Number.isNaN(publishedAt)) continue;
     if (isSpoiler(headline)) continue;
+    if (PAYWALL_MARKER.test(headline)) continue;
     out.push({
       headline,
       snippet: cleanSnippet(tagText(block, "description")),
@@ -394,31 +935,30 @@ function dedupeArticles<T extends RawArticle>(items: T[]): T[] {
 async function collectTransferNews(league: LeagueConfig): Promise<RawArticle[]> {
   const [bbcTransfers, ...mainFeeds] = await Promise.all([
     fetchFeedLoose(BBC_TRANSFERS_FEED),
-    ...league.newsFeeds.map((f) => fetchFeedLoose(f)),
+    ...league.newsFeeds.map(async (f) => ({ feed: f, items: await fetchFeedLoose(f) })),
   ]);
   // BBC's dedicated transfers feed is factual transfer coverage by design.
-  // For the Premier League it is taken as-is (minus rumour wording); for
-  // any other league an item must actually mention one of that league's
-  // clubs, because the feed covers all of football.
+  // It covers all of football, so for every league an item must actually
+  // mention one of that league's clubs.
   const fromTransfersFeed = bbcTransfers.filter((a) => {
     if (RUMOUR_WORDING.test(a.headline)) return false;
-    if (league.id === "premier-league") return true;
     return mentionsLeagueClub(`${a.headline} ${a.snippet}`, league);
   });
   // From the league's own news feeds, only stories whose own wording
   // reports a confirmed/agreed move — and never anything with rumour
-  // wording. The Premier League additionally requires a PL club mention
-  // (its Sky feed mixes topics); the dedicated Championship feeds are
-  // league content by construction.
-  const fromMainFeeds = mainFeeds.flat().filter((a) => {
-    const text = `${a.headline} ${a.snippet}`;
-    return (
-      (league.id !== "premier-league" || mentionsLeagueClub(text, league)) &&
-      TRANSFER_CONTEXT.test(text) &&
-      CONFIRMED_WORDING.test(text) &&
-      !RUMOUR_WORDING.test(text)
-    );
-  });
+  // wording. A club mention is required only for global feeds (ESPN,
+  // Notícias); league-specific feeds are league content by construction.
+  const fromMainFeeds = mainFeeds.flatMap(({ feed, items }) =>
+    items.filter((a) => {
+      const text = `${a.headline} ${a.snippet}`;
+      return (
+        (!feed.global || mentionsLeagueClub(text, league)) &&
+        TRANSFER_CONTEXT.test(text) &&
+        CONFIRMED_WORDING.test(text) &&
+        !RUMOUR_WORDING.test(text)
+      );
+    }),
+  );
   const merged = dedupeArticles([...fromTransfersFeed, ...fromMainFeeds]);
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
   return merged.slice(0, 20);
@@ -428,7 +968,7 @@ async function collectRumours(league: LeagueConfig): Promise<RumourItem[]> {
   const [gossip, skyGeneral, ...mainFeeds] = await Promise.all([
     fetchFeedLoose(BBC_GOSSIP_FEED),
     fetchFeedLoose(SKY_GENERAL_FEED),
-    ...league.newsFeeds.map((f) => fetchFeedLoose(f)),
+    ...league.newsFeeds.map(async (f) => ({ feed: f, items: await fetchFeedLoose(f) })),
   ]);
   const items: RumourItem[] = [];
   // BBC's daily gossip column is a roundup of other outlets' reports —
@@ -444,13 +984,15 @@ async function collectRumours(league: LeagueConfig): Promise<RumourItem[]> {
     items.push({ ...a, reportedBy: "Sky Sports — Paper Talk" });
   }
   // Allowlisted-feed stories whose own wording is explicitly speculative.
-  for (const a of mainFeeds.flat()) {
+  for (const { feed, items: feedItems } of mainFeeds) {
+    for (const a of feedItems) {
     const text = `${a.headline} ${a.snippet}`;
-    if (league.id === "premier-league" && !mentionsLeagueClub(text, league)) continue;
+    if (feed.global && !mentionsLeagueClub(text, league)) continue;
     if (!TRANSFER_CONTEXT.test(text)) continue;
     if (!RUMOUR_WORDING.test(text)) continue;
     if (CONFIRMED_WORDING.test(a.headline) && !/gossip|rumour|paper/i.test(a.headline)) continue;
     items.push({ ...a, reportedBy: a.source });
+    }
   }
   const merged = dedupeArticles(items);
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
@@ -512,30 +1054,34 @@ function parseDealLine(
   return { player, fromClub, toClub, fee: (m[4] ?? "").trim() };
 }
 
-// Club key for matching BBC done-deal lines, whose club names are often
-// shortened ("Derby", "Leicester"). Built on normalizeTeam plus the
-// short-form aliases BBC uses.
-function dealClubKey(name: string): string {
-  const n = normalizeTeam(name);
-  const extra: Record<string, string> = {
-    "derby": "derby county",
-    "leicester": "leicester city",
-    "stoke": "stoke city",
-    "swansea": "swansea city",
-    "norwich": "norwich city",
-    "birmingham": "birmingham city",
-    "bristol": "bristol city",
-    "west brom": "west bromwich albion",
-    "qpr": "queens park rangers",
-  };
-  return extra[n] ?? n;
+// Completed transfers for EVERY league, from BBC Sport's own done-deals
+// articles — nothing invented, fees exactly as BBC printed them. The
+// article carries a "Premier League" section and an "International"
+// section: Premier League-section deals belong to the Premier League;
+// International-section deals are assigned to every league whose clubs
+// are involved (a Porto → Real Madrid move is both a Primeira Liga and
+// a La Liga deal, and a Champions League deal when both clubs are in
+// the 36). A deal touching no club in any of the seven leagues is
+// dropped. Fetched once per refresh, then filtered per league.
+interface TaggedDeal extends CompletedDeal {
+  leagueIds: LeagueId[];
 }
 
-async function collectCompletedTransfers(league: LeagueConfig): Promise<CompletedDeal[]> {
-  const leagueClubKeys = new Set(league.officialTeams.map((t) => dealClubKey(t)));
+export function leaguesForDeal(fromClub: string, toClub: string): LeagueId[] {
+  const fromKey = normalizeTeam(fromClub);
+  const toKey = normalizeTeam(toClub);
+  const ids: LeagueId[] = [];
+  for (const league of LEAGUES) {
+    const keys = new Set(league.officialTeams.map((t) => normalizeTeam(t)));
+    if (keys.has(fromKey) || keys.has(toKey)) ids.push(league.id);
+  }
+  return ids;
+}
+
+async function collectAllCompletedDeals(): Promise<TaggedDeal[]> {
   const feedItems = await fetchFeedLoose(BBC_TRANSFERS_FEED);
   const dealArticles = feedItems.filter((a) => /done deals/i.test(a.headline));
-  const deals: CompletedDeal[] = [];
+  const deals: TaggedDeal[] = [];
   const seen = new Set<string>();
   for (const art of dealArticles.slice(0, 2)) {
     let html = "";
@@ -564,12 +1110,25 @@ async function collectCompletedTransfers(league: LeagueConfig): Promise<Complete
       if (!dateLabel) continue;
       const deal = parseDealLine(t);
       if (!deal) continue;
-      if (section !== "Premier League") continue;
-      void leagueClubKeys;
+      const leagueIds =
+        section === "Premier League"
+          ? (["premier-league"] as LeagueId[])
+          : section === "International"
+            ? leaguesForDeal(deal.fromClub, deal.toClub)
+            : [];
+      if (leagueIds.length === 0) continue;
       const key = `${deal.player}|${deal.fromClub}|${deal.toClub}|${dateLabel}`.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      deals.push({ ...deal, dealDate: dateLabel, dealDateIso: dateIso, sourceUrl: art.url });
+      deals.push({
+        ...deal,
+        fromClub: canonicalTeamName(deal.fromClub),
+        toClub: canonicalTeamName(deal.toClub),
+        dealDate: dateLabel,
+        dealDateIso: dateIso,
+        sourceUrl: art.url,
+        leagueIds,
+      });
     }
   }
   deals.sort((a, b) => b.dealDateIso.localeCompare(a.dealDateIso));
@@ -580,7 +1139,7 @@ async function collectNews(league: LeagueConfig): Promise<RawArticle[]> {
   const perFeed = await Promise.all(
     league.newsFeeds.map(async (feed) => {
       try {
-        return parseFeed(await fetchText(feed.url), feed.source, league);
+        return parseFeed(await fetchText(feed.url), feed.source, league, feed);
       } catch {
         return [] as RawArticle[];
       }
@@ -596,7 +1155,8 @@ async function collectNews(league: LeagueConfig): Promise<RawArticle[]> {
     merged.push(item);
   }
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
-  return merged.slice(0, 20);
+  const kept = await dropStubs(merged.slice(0, 30)).catch(() => merged.slice(0, 20));
+  return kept.slice(0, 20);
 }
 
 // ---------------------------------------------------------------------------
@@ -730,10 +1290,10 @@ function eventToFixture(ev: TsdbEvent, league: LeagueConfig): FixtureInsert | nu
   if (Number.isNaN(Date.parse(iso))) return null;
   return {
     league: league.id,
-    id: ev.idEvent,
+    id: `${league.id}:${ev.idEvent}`,
     round: toInt(ev.intRound) ?? 0,
-    homeTeam: ev.strHomeTeam,
-    awayTeam: ev.strAwayTeam,
+    homeTeam: canonicalTeamName(ev.strHomeTeam),
+    awayTeam: canonicalTeamName(ev.strAwayTeam),
     homeBadge: ev.strHomeTeamBadge ?? "",
     awayBadge: ev.strAwayTeamBadge ?? "",
     kickoffUtc: iso,
@@ -749,18 +1309,24 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 //
 // TheSportsDB's free key (the public 123 key) is a small shared quota:
 // parallel bursts lose tail rounds, and the worker's budget for the host
-// is finite per window, so a 46-round first sweep for a new league
-// cannot be guaranteed inside one refresh. Sweeps are therefore:
+// is finite per window, so a full first sweep for a new league is not
+// guaranteed inside one refresh. Sweeps are therefore:
 //   - sequential (one round at a time, light pacing), and
-//   - budgeted: one refresh spends at most ~44 round requests across
-//     all leagues, each attempt (including the single retry) counting
-//     against the budget, and
+//   - budgeted: one refresh spends at most ~200 round requests across
+//     all leagues (a full first sweep of all five TSDB leagues is 178
+//     rounds; at ~0.7s a round that is about two minutes, so a slow
+//     refresh may still stop short), each attempt (including the single
+//     retry) counting against the budget, and
 //   - resumable: rounds fetched for a league whose published cache is
 //     not yet complete accumulate in a staging area (fixtures rows with
 //     league "staging:<id>", invisible to every read, which all filter
 //     by exact league id). Only a complete staged set goes through the
 //     accuracy checks, and only a passing set is published — the
 //     fail-closed rule is unchanged, partial data is never shown.
+// With a football-data.org key configured the sweep never runs: one
+// call per competition returns the whole season, complete in one
+// refresh. The Champions League has no TSDB coverage, so without a
+// football-data.org key it stays unpublished rather than partial.
 // A league whose published cache IS complete only re-fetches its "live"
 // rounds (kickoffs within the last 10 days or the next 14, plus rounds
 // with an unplayed fixture in the past) and merges them over the cache;
@@ -853,25 +1419,38 @@ interface FdMatch {
   utcDate: string;
   matchday: number | null;
   status: string;
+  stage: string;
   homeTeam: { name: string; crest?: string };
   awayTeam: { name: string; crest?: string };
   score: { fullTime: { home: number | null; away: number | null } };
 }
 
-async function collectFixturesFootballData(apiKey: string): Promise<FixtureInsert[]> {
+async function collectFixturesFootballData(
+  apiKey: string,
+  league: LeagueConfig,
+): Promise<FixtureInsert[]> {
+  // One call returns the whole season for this competition — that is
+  // what makes "complete in one refresh" possible. The free tier allows
+  // 10 calls/minute; seven competitions, called sequentially, stay
+  // inside it. A 429 reads as "FD unavailable" and the caller falls
+  // back to TheSportsDB staging (Champions League has no fallback).
   const data = await fetchJson<{ matches: FdMatch[] }>(
-    `https://api.football-data.org/v4/competitions/PL/matches?season=${SEASON_YEAR}`,
+    `https://api.football-data.org/v4/competitions/${league.fdCode}/matches?season=${SEASON_YEAR}`,
     { "X-Auth-Token": apiKey },
   );
   const out: FixtureInsert[] = [];
   for (const m of data.matches ?? []) {
+    // League phase only for the Champions League: knockout ties
+    // (LAST_16, QUARTER_FINALS, …) are a different competition phase
+    // and must not count toward the 144 league-phase fixtures.
+    if (m.stage !== "REGULAR_SEASON" && m.stage !== "LEAGUE_PHASE") continue;
     const finished = m.status === "FINISHED";
     out.push({
-      league: "premier-league",
-      id: `fd-${m.id}`,
+      league: league.id,
+      id: `fd-${league.id}-${m.id}`,
       round: m.matchday ?? 0,
-      homeTeam: m.homeTeam.name.replace(/\s+FC$/i, ""),
-      awayTeam: m.awayTeam.name.replace(/\s+FC$/i, ""),
+      homeTeam: canonicalTeamName(m.homeTeam.name),
+      awayTeam: canonicalTeamName(m.awayTeam.name),
       homeBadge: m.homeTeam.crest ?? "",
       awayBadge: m.awayTeam.crest ?? "",
       kickoffUtc: m.utcDate,
@@ -893,11 +1472,11 @@ interface CrossSummary {
   note: string;
 }
 
-async function fetchApiFootballSummary(apiKey: string): Promise<CrossSummary> {
+async function fetchApiFootballSummary(apiKey: string, league: LeagueConfig): Promise<CrossSummary> {
   try {
     const data = await fetchJson<{
       response: { fixture: { id: number }; teams: { home: { name: string }; away: { name: string } } }[];
-    }>(`https://v3.football.api-sports.io/fixtures?league=39&season=${SEASON_YEAR}`, {
+    }>(`https://v3.football.api-sports.io/fixtures?league=${league.afLeagueId}&season=${SEASON_YEAR}`, {
       "x-apisports-key": apiKey,
     });
     const rows = data.response ?? [];
@@ -936,7 +1515,7 @@ export interface AccuracyCheck {
   critical: boolean;
 }
 
-function runAccuracyChecks(
+export function runAccuracyChecks(
   fixtures: FixtureInsert[],
   standings: StandingInsert[],
   league: LeagueConfig,
@@ -1033,10 +1612,10 @@ function runAccuracyChecks(
   const officialPassed = missingOfficial.length === 0 && relegatedPresent.length === 0 && extra.length === 0;
   checks.push({
     id: "official_set",
-    label: "Official 2026-27 twenty — premierleague.com list",
+    label: `Official 2026-27 ${league.teamCount}-club set — ${league.label}`,
     passed: officialPassed,
     detail: officialPassed
-      ? "Set matches premierleague.com exactly — Coventry, Hull & Ipswich in; West Ham, Burnley & Wolves out"
+      ? `Set matches ${league.officialSource} exactly`
       : [
           missingOfficial.length ? `Missing: ${missingOfficial.join(", ")}` : "",
           relegatedPresent.length ? `Relegated present: ${relegatedPresent.join(", ")}` : "",
@@ -1328,13 +1907,13 @@ function rowToRun(r: typeof schema.accuracyRuns.$inferSelect): z.infer<typeof ru
 // Actions
 // ---------------------------------------------------------------------------
 
-const leagueArg = z.enum(["premier-league"]).optional();
+const leagueArg = z.enum(["premier-league", "la-liga", "serie-a", "bundesliga", "ligue-1", "primeira-liga", "champions-league"]).optional();
 
 
 
 export const Actions = {
   getNews: defineAction({
-    description: "Returns cached spoiler-free Premier League news, newest first, and only stories mentioning the chosen club when `team` is given (the tailored team feed).",
+    description: "Returns cached spoiler-free news, newest first, merged across all seven leagues (or one league when `league` is given), and only stories mentioning the chosen club when `team` is given (the tailored team feed).",
     request: z.object({
       league: leagueArg,
       team: z.string().trim().min(1).max(60).optional(),
@@ -1342,14 +1921,15 @@ export const Actions = {
     response: z.object({ articles: z.array(articleOut), updated_at: z.string().nullable() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.articles);
       const rows = (
-        await db.select().from(schema.articles).where(eq(schema.articles.league, "premier-league"))
+        args.league ? all.filter((r) => r.league === args.league) : all
       ).sort((a, b) => b.publishedAt - a.publishedAt);
       const filtered = args.team
         ? rows.filter((r) => mentionsTeam(`${r.headline} ${r.snippet}`, args.team as string))
         : rows;
       return {
-        articles: filtered.slice(0, 20).map((r) => ({
+        articles: filtered.slice(0, 30).map((r) => ({
           id: r.id,
           headline: r.headline,
           snippet: r.snippet,
@@ -1391,12 +1971,12 @@ export const Actions = {
   }),
 
   getFixtures: defineAction({
-    description: "Returns every cached Premier League fixture and result for the current season.",
+    description: "Returns every cached fixture and result for the requested league (Premier League by default) for the current season.",
     request: z.object({ league: leagueArg }),
     response: z.object({ fixtures: z.array(fixtureOut), updated_at: z.string().nullable() }),
-    async handler(ctx, _args) {
+    async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const league = "premier-league";
+      const league = args.league ?? "premier-league";
       const rows = await db
         .select()
         .from(schema.fixtures)
@@ -1423,12 +2003,12 @@ export const Actions = {
   }),
 
   getStandings: defineAction({
-    description: "Returns the Premier League table in position order, computed from all played fixtures in the cache.",
+    description: "Returns the requested league's table in position order, computed from all played fixtures in the cache (Premier League by default).",
     request: z.object({ league: leagueArg }),
     response: z.object({ standings: z.array(standingOut), updated_at: z.string().nullable() }),
-    async handler(ctx, _args) {
+    async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const league = "premier-league";
+      const league = args.league ?? "premier-league";
       const rows = await db
         .select()
         .from(schema.standings)
@@ -1458,7 +2038,7 @@ export const Actions = {
   }),
 
   getTransfers: defineAction({
-    description: "Returns Premier League Transfers data as three separate lists: confirmed transfer news, rumours (each with who reported it), and completed deals — one merged Premier League list, no league filter.",
+    description: "Returns the combined all-league Transfers tracker as three separate lists: confirmed transfer news, rumours (each with who reported it), and completed deals from BBC Sport's done-deals list. Transfers are never filtered by league — every league's rows are merged and deduped into one list. (A `league` argument is still accepted for older clients and ignored.)",
     request: z.object({ league: leagueArg }),
     response: z.object({
       news: z.array(articleOut),
@@ -1466,16 +2046,41 @@ export const Actions = {
       completed: z.array(completedOut),
       updated_at: z.string().nullable(),
     }),
-    async handler(ctx, _args) {
+    async handler(ctx) {
       const db = ctx.db<typeof schema>();
-      const league = "premier-league";
+      // One combined tracker across ALL leagues: the refresh stores
+      // transfer rows per league (the same story can land in several
+      // leagues' caches), so reads merge every league and dedupe —
+      // news/rumours by article URL, completed deals by
+      // player + clubs + date — then cap each list.
       const [newsRows, rumourRows, dealRows] = await Promise.all([
-        db.select().from(schema.transferNews).where(eq(schema.transferNews.league, league)).orderBy(desc(schema.transferNews.publishedAt)).limit(20),
-        db.select().from(schema.rumours).where(eq(schema.rumours.league, league)).orderBy(desc(schema.rumours.publishedAt)).limit(20),
-        db.select().from(schema.completedTransfers).where(eq(schema.completedTransfers.league, league)).orderBy(desc(schema.completedTransfers.dealDateIso)).limit(80),
+        db.select().from(schema.transferNews).orderBy(desc(schema.transferNews.publishedAt)),
+        db.select().from(schema.rumours).orderBy(desc(schema.rumours.publishedAt)),
+        db.select().from(schema.completedTransfers).orderBy(desc(schema.completedTransfers.dealDateIso)),
       ]);
+      const seenNews = new Set<string>();
+      const news = newsRows
+        .filter((r) => (seenNews.has(r.url) ? false : (seenNews.add(r.url), true)))
+        .slice(0, 30);
+      const seenRumours = new Set<string>();
+      const rumours = rumourRows
+        .filter((r) => (seenRumours.has(r.url) ? false : (seenRumours.add(r.url), true)))
+        .slice(0, 30);
+      const seenDeals = new Set<string>();
+      const completed = dealRows
+        .filter((r) => {
+          const key = `${r.player}|${r.fromClub}|${r.toClub}|${r.dealDate}`;
+          return seenDeals.has(key) ? false : (seenDeals.add(key), true);
+        })
+        .slice(0, 80);
+      // Freshest per-league transfers stamp wins for the combined list.
+      let updatedAt = await getSetting(db, "transfers_updated");
+      for (const league of LEAGUES) {
+        const stamp = await getSetting(db, `transfers_updated_${league.id}`);
+        if (stamp && (!updatedAt || stamp > updatedAt)) updatedAt = stamp;
+      }
       return {
-        news: newsRows.map((r) => ({
+        news: news.map((r) => ({
           id: r.id,
           headline: r.headline,
           snippet: r.snippet,
@@ -1483,7 +2088,7 @@ export const Actions = {
           url: r.url,
           published_at: new Date(r.publishedAt).toISOString(),
         })),
-        rumours: rumourRows.map((r) => ({
+        rumours: rumours.map((r) => ({
           id: r.id,
           headline: r.headline,
           snippet: r.snippet,
@@ -1492,7 +2097,7 @@ export const Actions = {
           url: r.url,
           published_at: new Date(r.publishedAt).toISOString(),
         })),
-        completed: dealRows.map((r) => ({
+        completed: completed.map((r) => ({
           id: r.id,
           player: r.player,
           from_club: r.fromClub,
@@ -1501,9 +2106,7 @@ export const Actions = {
           deal_date: r.dealDate,
           source_url: r.sourceUrl,
         })),
-        updated_at:
-          (await getSetting(db, `transfers_updated_${league}`)) ??
-          (await getSetting(db, "transfers_updated")),
+        updated_at: updatedAt,
       };
     },
   }),
@@ -1544,14 +2147,14 @@ export const Actions = {
       const db = getDb(ctx);
       let runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(8);
 
-      // First open after the accuracy system ships: audit the existing
-      // Premier League cache so there is a real verdict on the data
-      // already live. (refreshData validates every league on each run.)
+      // First open after the accuracy system ships: audit every cached
+      // league so there is a real verdict on the data already live.
+      // (refreshData validates every league on each run.)
       if (runs.length === 0) {
-        const pl = leagueConfig("premier-league");
-        const fixtureRows = await db.select().from(schema.fixtures).where(eq(schema.fixtures.league, pl.id));
-        const standingRows = await db.select().from(schema.standings).where(eq(schema.standings.league, pl.id)).orderBy(asc(schema.standings.rank));
-        if (fixtureRows.length > 0) {
+        for (const pl of LEAGUES) {
+          const fixtureRows = await db.select().from(schema.fixtures).where(eq(schema.fixtures.league, pl.id));
+          const standingRows = await db.select().from(schema.standings).where(eq(schema.standings.league, pl.id)).orderBy(asc(schema.standings.rank));
+          if (fixtureRows.length === 0) continue;
           const fixtures: FixtureInsert[] = fixtureRows.map((r) => ({
             league: r.league, id: r.id, round: r.round, homeTeam: r.homeTeam, awayTeam: r.awayTeam,
             homeBadge: r.homeBadge, awayBadge: r.awayBadge, kickoffUtc: r.kickoffUtc,
@@ -1573,12 +2176,12 @@ export const Actions = {
             fixtures, standings, checks, blockedOverwrite: false,
             league: pl,
           });
-          if (!criticalFailed) {
+          if (pl.id === "premier-league" && !criticalFailed) {
             await setSetting(db, "accuracy_status", "verified");
             await setSetting(db, "last_verified_at", new Date().toISOString());
           }
-          runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(8);
         }
+        runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(8);
       }
 
       const settings = await getAllSettings(db);
@@ -1779,11 +2382,16 @@ export const Actions = {
 
       // One shared budget of TheSportsDB round requests for the whole
       // refresh (see the sweeping notes above collectFixtures helpers).
-      const roundBudget: RoundBudget = { left: 44 };
+      const roundBudget: RoundBudget = { left: 200 };
       const loadFixturesFor = async (key: string): Promise<FixtureInsert[]> => {
         const rows = await db.select().from(schema.fixtures).where(eq(schema.fixtures.league, key));
+        // Canonicalise on load: rows cached by older builds can carry a
+        // legacy spelling ("Brighton and Hove Albion") while fresh fetches
+        // canonicalise to the display name ("Brighton"). Without this the
+        // merge splits one club into two and the guards block the league.
         return rows.map((r) => ({
-          league: r.league, id: r.id, round: r.round, homeTeam: r.homeTeam, awayTeam: r.awayTeam,
+          league: r.league, id: r.id, round: r.round,
+          homeTeam: canonicalTeamName(r.homeTeam), awayTeam: canonicalTeamName(r.awayTeam),
           homeBadge: r.homeBadge, awayBadge: r.awayBadge, kickoffUtc: r.kickoffUtc,
           venue: r.venue, homeScore: r.homeScore, awayScore: r.awayScore,
         }));
@@ -1810,16 +2418,26 @@ export const Actions = {
       let plChecksTotal = 0;
       let plPrimary = "TheSportsDB (working primary)";
 
+      // Completed deals are fetched once (BBC's done-deals articles) and
+      // filtered per league below — fetching them per league would fetch
+      // the same articles seven times.
+      const allCompletedDeals = await collectAllCompletedDeals().catch(
+        () => [] as TaggedDeal[],
+      );
+
       for (const league of LEAGUES) {
-        // Layer 1 — primary fetch. football-data.org covers the Premier
-        // League only; every league otherwise runs on TheSportsDB
-        // round-by-round (the working primary), recorded honestly.
+        // Layer 1 — primary fetch. football-data.org covers all seven
+        // competitions on its free tier (PL, PD, SA, BL1, FL1, PPL, CL);
+        // every league otherwise runs on TheSportsDB round-by-round
+        // (the working primary), recorded honestly. Champions League
+        // has no TheSportsDB coverage, so without a football-data.org
+        // key it stays unpublished.
         let primarySource = "TheSportsDB (working primary)";
         let fixtures: FixtureInsert[] = [];
         let primaryError = "";
-        if (league.id === "premier-league" && fdKey) {
+        if (fdKey) {
           try {
-            fixtures = await collectFixturesFootballData(fdKey);
+            fixtures = await collectFixturesFootballData(fdKey, league);
             if (fixtures.length > 0) primarySource = "Football-Data.org";
             else primaryError = "football-data.org returned no matches";
           } catch (e) {
@@ -1831,7 +2449,7 @@ export const Actions = {
         // yet, and its (empty or previous) published cache stays as is.
         let staged = false;
         let fromStaging = false;
-        if (fixtures.length === 0) {
+        if (fixtures.length === 0 && league.tsdbId) {
           const published = await loadFixturesFor(league.id);
           if (isCompleteSet(published, league)) {
             const live = liveRoundsFor(published);
@@ -1857,27 +2475,32 @@ export const Actions = {
               fixtures = res.rows;
             }
           }
-          if (league.id === "premier-league" && fdKey) {
+          if (fdKey) {
             primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
           }
+        } else if (fixtures.length === 0 && !league.tsdbId) {
+          primaryError =
+            "No TheSportsDB coverage for this competition — football-data.org key required";
         }
 
-        // Layer 2b — API-Football cross-check, Premier League only.
+        // Layer 2b — API-Football cross-check, every league.
         let external: CrossSummary | null = null;
         let crosscheckSource = "Recomputed table from fixtures";
-        if (league.id === "premier-league" && afKey) {
-          external = await fetchApiFootballSummary(afKey);
+        if (afKey) {
+          external = await fetchApiFootballSummary(afKey, league);
           crosscheckSource = external.ok
             ? "API-Football + recomputed table"
             : "Recomputed table from fixtures (API-Football unavailable)";
         }
 
-        const [news, transferNews, rumourItems, completedDeals] = await Promise.all([
+        const [news, transferNews, rumourItems] = await Promise.all([
           collectNews(league).catch(() => [] as RawArticle[]),
           collectTransferNews(league).catch(() => [] as RawArticle[]),
           collectRumours(league).catch(() => [] as RumourItem[]),
-          collectCompletedTransfers(league).catch(() => [] as CompletedDeal[]),
         ]);
+        const completedDeals = allCompletedDeals.filter((d) =>
+          d.leagueIds.includes(league.id),
+        );
         const standings: StandingInsert[] =
           fixtures.length > 0
             ? computeStandings(
@@ -1979,7 +2602,9 @@ export const Actions = {
         db.select().from(schema.rumours),
         db.select().from(schema.completedTransfers),
       ]);
-      const fixtureRows = allFixtureRows.filter((r) => r.league === "premier-league");
+      const fixtureRows = allFixtureRows.filter(
+        (r) => !r.league.startsWith("staging:") && r.league !== "championship",
+      );
       ctx.invalidateQueries();
       return {
         ok: true,

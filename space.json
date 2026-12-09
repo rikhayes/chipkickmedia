@@ -1,5 +1,5 @@
 {
-  "description": "ChipKick \u2014 Premier League football only: spoiler-free news with a searchable team filter for the 20 clubs, fixtures, results, standings and transfers, refreshed daily through a layered accuracy system.",
+  "description": "ChipKick \u2014 seven leagues (Premier League, La Liga, Serie A, Bundesliga, Ligue 1, Primeira Liga, Champions League): spoiler-free news with a searchable team filter for every club, fixtures, results, standings and transfers per league, refreshed daily through a layered accuracy system.",
   "entry": "client/dist/index.html",
   "managedCronJobs": [
     {

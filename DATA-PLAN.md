@@ -136,3 +136,61 @@ Imagery: no photos in news (the user's standing rule for ChipKickMedia is text-o
 - `refreshData` purges any leftover Championship rows on every run: deletes from articles, fixtures (including `staging:championship`), standings, transfer_news, rumours, completed_transfers and accuracy_runs where league = championship / staging:championship.
 - Client: LeagueFilter component and all league state removed; Fixtures tab is Premier League only with Fixtures | Results | Standings sub-tabs and no league choice; Transfers has no league filter and shows Premier League only; News team filter shows only the 20 Premier League clubs, searchable with Clear; Championship staging probe and auto-refresh trigger removed so Premier League loads cleanly on open.
 - Header, Midnight Badge theme, footer News | Fixtures | Transfers, transfer sub-tabs and PL mini jerseys unchanged.
+
+## Seven-league build (2026-12-09, prototype — not pushed)
+- Leagues: Premier League (first/default), La Liga, Serie A, Bundesliga,
+  Ligue 1, Primeira Liga, Champions League. No Championship (removed),
+  no A-League/Scottish (need API-Football, separate job). Eredivisie is
+  in football-data.org's free set (DED) but not on Rik's list — left out,
+  one config entry away.
+- football-data.org (free tier, 10 req/min) is primary for ALL leagues:
+  PD, SA, BL1, FL1, PPL, CL — one call per competition returns the whole
+  season, so a league loads complete in one refresh. TheSportsDB is the
+  fallback (La Liga 4335, Serie A 4332, Bundesliga 4331, Ligue 1 4334,
+  Primeira 4344; no TSDB Champions League exists, so CL is FD-only).
+  Verified 2026-12-09 against TheSportsDB round-by-round: La Liga
+  380/380 (20 clubs), Serie A 380/380 (20), Bundesliga 306/306 (18),
+  Ligue 1 306/306 (18), Primeira Liga 306/306 (18) — every round
+  complete, no bad rounds. Champions League: 144 fixtures (8 matchdays
+  x 18), 36 clubs as drawn by UEFA 27 Aug 2026. TSDB fallback keeps the
+  staging design (incomplete leagues accumulate, never publish partial);
+  round budget raised 44 -> 200.
+- Accuracy guards run per league (exact fixture total, per-round count,
+  round coverage, team count, standings rows, table maths, official
+  club set, recomputed-table cross-check, API-Football cross-check).
+  Team names are canonicalised at ingest (football-data.org and
+  TheSportsDB spell clubs differently) so the official-set check
+  compares one name per club.
+- News: 20 stories per league from BBC Sport, The Guardian, Sky Sports,
+  ESPN (global feed, club-filtered), Football Italia, Bundesliga.com,
+  Bulinews, Football España, Notícias ao Minuto. Spoiler-free, paywall
+  markers dropped, stub articles (<200 words) dropped. Blocked: Code
+  Sports, Herald Sun, Daily Telegraph, The Australian, The Athletic,
+  The Times. Fox Sports RSS is unreachable (503) and Get French Football
+  News returns 520 — neither added.
+- Transfers cover all seven leagues: confirmed news, rumours labelled
+  RUMOUR with reported-by, completed deals from BBC Sport's done-deals
+  list (Premier League section + International section, assigned to
+  every league whose clubs are involved). Nothing invented.
+- Standings: P/W/D/L/Pts visible, GD/GF/GA/Form on horizontal scroll.
+- First-load Fixtures race: views show "Loading…" while any
+  fixtures/standings query or the auto-refresh is in flight, and retry
+  twice when a read settles empty — no empty state on first load.
+- Jerseys: verified library first (136/150 clubs across the seven
+  leagues); 14 clubs are library "needs check, no hex" (Augsburg,
+  Le Mans, Académico de Viseu, Alverca, Casa Pia, Estrela Amadora,
+  Bodø/Glimt, Shakhtar, Galatasaray, Slavia Praha, Slovan Bratislava,
+  AEK Athens, Viking, Sabah) and use the deterministic auto-generated
+  jersey, marked data-jersey-source="auto-generated".
+- Hamburger menu is admin-only now: How to use, About. No Support link
+  yet. Headphones button top right is a placeholder for podcasts.
+
+## Transfers — combined all-league tracker, league filter removed (2026-12-09, user request)
+- The league filter is gone from Transfers. Transfers is one combined tracker for ALL seven leagues: Transfer News, Rumours and Completed together, no league picker, no filtering by league. The league filter stays on the Fixtures tab only (Fixtures / Results / Standings still switch by league).
+- Server: `getTransfers` no longer scopes by league. Refresh still stores transfer rows per league (the same story can land in several leagues' caches), so the read merges every league's rows and dedupes — news/rumours by article URL, completed deals by player + from/to club + date — newest first, capped at 30 news / 30 rumours / 80 completed. `updated_at` is the freshest per-league transfers stamp. The `league` argument is still accepted (and ignored) so older clients don't break. Mirrored in `netlify/functions/data.js` (not pushed, not deployed).
+- Client: `TransfersView` takes no league props and renders no `LeagueFilter`; the transfers query is keyed `["transfers"]` (not per league) and the persisted view key is `transfers:<mode>`. A prominent header — "The Transfer Tracker / Every league, one list" — sits above the window countdown and the Transfer News | Rumours | Completed sub-tabs. Empty states and the completed-deals footer now speak of all leagues, not one league. The How to use menu text matches.
+
+## Seven-league build applied to the app space (2026-12-09, user request: "put it into the app now")
+- The prototype above is now the published build of this space (still no GitHub push, no Netlify deploy).
+- **Bug found and fixed while applying it**: the published Premier League cache was written by the older PL-only build and stores the legacy spelling "Brighton and Hove Albion", while the new ingest canonicalises to "Brighton". The refresh merge (live rounds over the cache) split Brighton into two clubs — 21 unique clubs, 21 table rows — and the fail-closed guards blocked every PL refresh (last good cache stayed live, so nothing wrong ever displayed). Fix: cached fixture rows are canonicalised on load (`loadFixturesFor` in `server/src/actions.ts`, mirrored in `loadPublishedFixtures` / `loadStagingFixtures` in `netlify/functions/refresh.js`), so legacy-spelling cache rows merge cleanly with fresh fetches. Verified in the sandbox after the fix: PL refresh run 2026-12-09 11:58 UTC — verified, 8/8 checks, 380 fixtures, 20 clubs, is_stale false.
+- Sandbox refresh runs also confirmed the staging path live: La Liga accumulated 50 → 100 staged fixtures across refreshes and Serie A reached 100 staged, neither publishing partial data. In this space (no football-data.org key stored) the five domestic leagues publish once their staged sweep completes via the auto-refresh on open and the daily 06:00 cron; Champions League stays unpublished until a football-data.org key is stored (no TheSportsDB fallback exists for it).

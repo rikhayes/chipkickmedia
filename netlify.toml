@@ -1,4 +1,5 @@
-# ChipKick — Netlify export configuration (Premier League only).
+# ChipKick — Netlify export configuration (seven leagues: Premier League,
+# La Liga, Serie A, Bundesliga, Ligue 1, Primeira Liga, Champions League).
 #
 # Build: Netlify runs the repo's Bun package manager, installs the
 # dependencies from package.json (the Muse-only @hatch/space-sdk

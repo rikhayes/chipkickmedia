@@ -17,24 +17,32 @@
  *
  *   Layer 1 — Primary source: football-data.org v4 (season-pinned
  *             2026) when FOOTBALL_DATA_API_KEY is set in the
- *             Netlify site environment; otherwise TheSportsDB
- *             round-by-round feed as the working primary. Keys are
- *             read ONLY from process.env — never from the app
- *             settings, never in code. The source that actually
- *             supplied the data is always recorded and reported.
+ *             Netlify site environment — one call per competition
+ *             returns the whole season, so a league loads COMPLETE
+ *             in one refresh; otherwise TheSportsDB round-by-round
+ *             feed as the working primary, with incomplete leagues
+ *             accumulating in per-league staging caches and never
+ *             publishing partial. Keys are read ONLY from
+ *             process.env — never from the app settings, never in
+ *             code. The source that actually supplied the data is
+ *             always recorded and reported. Champions League has
+ *             no TheSportsDB coverage, so it loads only via
+ *             football-data.org.
  *   Layer 2 — Independent cross-check: the league table is
  *             recomputed from the fixture results by a separate
  *             calculation and compared row-by-row. When
  *             API_FOOTBALL_KEY is set, API-Football is also
  *             fetched and its team set / fixture count compared.
  *   Layer 3 — Official arbiter: the team set must exactly match
- *             the official 2026-27 Premier League twenty as
- *             published on premierleague.com (Coventry City, Hull
- *             City and Ipswich Town promoted; West Ham United,
- *             Burnley and Wolverhampton Wanderers relegated and
- *             must not appear).
- *   Layer 4 — Fail-closed guards: 380 fixtures, 10 per matchday,
- *             rounds 1-38, 20 teams, 20 standings rows,
+ *             the official 2026-27 club list for that league
+ *             (Premier League twenty as published on
+ *             premierleague.com; the other five domestic leagues
+ *             as verified against TheSportsDB's 2026-2027 season
+ *             data on 2026-12-09; Champions League 36 as drawn by
+ *             UEFA, 27 August 2026).
+ *   Layer 4 — Fail-closed guards, per league: exact fixture
+ *             total, exact per-round count, full round coverage,
+ *             exact team count, exact standings rows,
  *             Pts = 3W + D, P = W + D + L, GD = GF - GA. If ANY
  *             critical check fails the cache is NOT overwritten —
  *             the last verified data stays live.
@@ -43,20 +51,25 @@
  *             getAccuracyStatus (netlify/functions/data.js).
  *
  * News and transfers remain RSS-only (BBC Sport, The Guardian,
- * Sky Sports), spoiler-free, and publish independently of the
- * fixture guards — each non-empty list replaces its own cache.
+ * Sky Sports, ESPN, plus reputable free league sources — Football
+ * Italia, Bundesliga.com, Bulinews, Football España, Notícias ao
+ * Minuto), spoiler-free, and publish independently of the
+ * fixture guards — each non-empty list replaces its own league's
+ * cache. Blocked outright: Code Sports, Herald Sun, Daily
+ * Telegraph, The Australian, The Athletic, The Times, and
+ * anything paywalled / members-only.
  *
  * TheSportsDB's free key is a small shared quota, so sweeps are
- * sequential and budgeted (~44 round requests per refresh, one
+ * sequential and budgeted (~200 round requests per refresh, one
  * retry each), exactly as in the Muse app: a league with a
  * complete published cache only re-fetches its "live" rounds; a
  * league whose cache is incomplete accumulates rounds in a
- * staging cache (staging-fixtures.json, invisible to every read)
- * across as many refreshes as it takes, and only a complete
- * staged set is checked and published. A soft deadline (24s,
- * the pattern the old ChipKickMedia export uses) stops a sweep
- * starting new rounds so a function invocation is never killed
- * mid-write; staged progress is persisted either way.
+ * per-league staging cache (staging-fixtures-<league>.json,
+ * invisible to every read) across as many refreshes as it takes,
+ * and only a complete staged set is checked and published. A soft
+ * deadline (24s, the pattern the old ChipKickMedia export uses)
+ * stops a sweep starting new rounds so a function invocation is
+ * never killed mid-write; staged progress is persisted either way.
  */
 import { getStore } from "@netlify/blobs";
 
@@ -67,16 +80,33 @@ const STORE_NAME = "chipkick-football";
 const RUN_DEADLINE_MS = 24000;
 
 /* ------------------------------------------------------------------ */
-/* League config — Premier League only (Championship was removed    */
-/* from the app on 2026-12-09 and is purged on every refresh).      */
+/* League configs — seven leagues, Premier League first / default.  */
+/* Championship was removed from the app on 2026-12-09 and is       */
+/* purged on every refresh. A-League and Scottish Premiership are   */
+/* NOT here (not in football-data.org's free set; separate job).    */
+/* Eredivisie IS in the free set (DED) but not on Rik's list.       */
 /* ------------------------------------------------------------------ */
+
+const ESPN_SOCCER_FEED = {
+  source: "ESPN",
+  url: "https://www.espn.com/espn/rss/soccer/news",
+  global: true,
+};
 
 const PL_NEWS_FEEDS = [
   { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/premier-league/rss.xml" },
   { source: "The Guardian", url: "https://www.theguardian.com/football/premierleague/rss" },
   { source: "Sky Sports", url: "https://www.skysports.com/rss/11661" },
+  ESPN_SOCCER_FEED,
 ];
 
+// Premier League only — Championship removed 2026-12-09 per owner request.
+// A-League Men/Women and Scottish Premiership are NOT here: they are not
+// in football-data.org's free set and need API-Football (separate job).
+// Eredivisie IS in football-data.org's free set (DED) but is not on Rik's
+// intended list, so it stays out — one config entry away if he asks.
+
+// --- Official 2026-27 twenty (premierleague.com, verified) -----------------
 export const OFFICIAL_TEAMS_DISPLAY = [
   "Arsenal",
   "Aston Villa",
@@ -102,6 +132,63 @@ export const OFFICIAL_TEAMS_DISPLAY = [
 
 const RELEGATED_DISPLAY = ["West Ham United", "Burnley", "Wolverhampton Wanderers"];
 
+// --- Official 2026-27 club lists, other leagues ---------------------------
+// Domestic lists are the team sets verified against TheSportsDB's
+// 2026-2027 season data on 2026-12-09: every round fetched, every round
+// complete (La Liga 380, Serie A 380, Bundesliga 306, Ligue 1 306,
+// Primeira Liga 306), team counts exact. Display names are canonicalised
+// (Athletic Club Bilbao, RCD Espanyol, VfB Stuttgart, Mainz 05, …) so
+// football-data.org's and TheSportsDB's different name spellings map to
+// the same club — see TEAM_CANONICAL below. Champions League 36 are the
+// clubs as drawn by UEFA, 27 August 2026 (UEFA draw procedure).
+const LA_LIGA_TEAMS = [
+  "Athletic Club Bilbao", "Atlético Madrid", "Barcelona", "Celta Vigo",
+  "Deportivo Alavés", "Deportivo La Coruña", "Elche", "RCD Espanyol",
+  "Getafe", "Levante", "Málaga", "Osasuna", "Racing Santander",
+  "Rayo Vallecano", "Real Betis", "Real Madrid", "Real Sociedad",
+  "Sevilla", "Valencia", "Villarreal",
+];
+
+const SERIE_A_TEAMS = [
+  "AC Milan", "Atalanta", "Bologna", "Cagliari", "Como", "Fiorentina",
+  "Frosinone", "Genoa", "Inter Milan", "Juventus", "Lazio", "Lecce",
+  "Monza", "Napoli", "Parma", "Roma", "Sassuolo", "Torino", "Udinese",
+  "Venezia",
+];
+
+const BUNDESLIGA_TEAMS = [
+  "Augsburg", "Bayer Leverkusen", "Bayern Munich", "Borussia Dortmund",
+  "Borussia Mönchengladbach", "Eintracht Frankfurt", "SV Elversberg",
+  "Freiburg", "Hamburg", "Hoffenheim", "Köln", "Mainz 05",
+  "SC Paderborn", "RB Leipzig", "Schalke 04", "VfB Stuttgart",
+  "Union Berlin", "Werder Bremen",
+];
+
+const LIGUE_1_TEAMS = [
+  "Angers", "Auxerre", "Brest", "Le Havre", "Le Mans", "Lens", "Lille",
+  "Lorient", "Lyon", "Marseille", "Monaco", "Nice", "Paris FC",
+  "Paris Saint-Germain", "Rennes", "Strasbourg", "Toulouse", "Troyes",
+];
+
+const PRIMEIRA_LIGA_TEAMS = [
+  "Académico de Viseu", "Alverca", "Arouca", "Benfica", "Braga",
+  "Casa Pia", "Estoril Praia", "Estrela Amadora", "Famalicão",
+  "Gil Vicente", "Marítimo", "Moreirense", "Nacional", "Porto",
+  "Rio Ave", "Santa Clara", "Sporting CP", "Vitória Guimarães",
+];
+
+const CHAMPIONS_LEAGUE_TEAMS = [
+  "Paris Saint-Germain", "Bayern Munich", "Real Madrid", "Liverpool",
+  "Inter Milan", "Manchester City", "Arsenal", "Barcelona",
+  "Atlético Madrid", "Borussia Dortmund", "Roma", "Sporting CP",
+  "Aston Villa", "Porto", "Manchester United", "Club Brugge",
+  "Real Betis", "PSV Eindhoven", "Feyenoord", "Lille", "Bodø/Glimt",
+  "Napoli", "RB Leipzig", "Villarreal", "Fenerbahçe",
+  "Shakhtar Donetsk", "Galatasaray", "Slavia Praha",
+  "Slovan Bratislava", "VfB Stuttgart", "AEK Athens", "LASK", "Como",
+  "Lens", "Viking", "Sabah",
+];
+
 const PL_CLUB_TERMS = [
   "premier league", "arsenal", "aston villa", "bournemouth", "brentford",
   "brighton", "chelsea", "coventry", "crystal palace", "everton", "fulham",
@@ -110,49 +197,443 @@ const PL_CLUB_TERMS = [
   "sunderland", "tottenham", "spurs",
 ];
 
-const LEAGUE = {
-  id: "premier-league",
-  label: "Premier League",
-  tsdbId: "4328",
-  rounds: 38,
-  perRound: 10,
-  teamCount: 20,
-  totalFixtures: 380,
-  newsFeeds: PL_NEWS_FEEDS,
-  clubTerms: PL_CLUB_TERMS,
-  officialTeams: OFFICIAL_TEAMS_DISPLAY,
-  officialSource: "premierleague.com — official 2026-27 club list",
-  zoneForRank: (rank) =>
-    rank <= 4
-      ? "Promotion - Champions League (League phase)"
-      : rank === 5
-        ? "Promotion - Europa League (League phase)"
-        : rank >= 18
-          ? "Relegation - Championship"
-          : "",
-};
+const LA_LIGA_CLUB_TERMS = [
+  "la liga", "athletic", "atletico", "barcelona", "barca", "celta",
+  "alaves", "deportivo", "elche", "espanyol", "getafe", "levante",
+  "malaga", "osasuna", "racing", "rayo", "betis", "real madrid",
+  "real sociedad", "sevilla", "valencia", "villarreal",
+];
 
-function normalizeTeam(name) {
-  let n = String(name)
+const SERIE_A_CLUB_TERMS = [
+  "serie a", "milan", "atalanta", "bologna", "cagliari", "como",
+  "fiorentina", "frosinone", "genoa", "inter", "juventus", "lazio",
+  "lecce", "monza", "napoli", "parma", "roma", "sassuolo", "torino",
+  "udinese", "venezia",
+];
+
+const BUNDESLIGA_CLUB_TERMS = [
+  "bundesliga", "augsburg", "leverkusen", "bayern", "dortmund",
+  "monchengladbach", "frankfurt", "elversberg", "freiburg", "hamburg",
+  "hoffenheim", "koln", "mainz", "paderborn", "leipzig", "schalke",
+  "stuttgart", "union berlin", "werder",
+];
+
+const LIGUE_1_CLUB_TERMS = [
+  "ligue 1", "angers", "auxerre", "brest", "le havre", "le mans", "lens",
+  "lille", "lorient", "lyon", "marseille", "monaco", "nice", "paris fc",
+  "paris saint-germain", "psg", "rennes", "strasbourg", "toulouse",
+  "troyes",
+];
+
+const PRIMEIRA_LIGA_CLUB_TERMS = [
+  "primeira liga", "academico", "viseu", "alverca", "arouca", "benfica",
+  "braga", "casa pia", "estoril", "estrela", "famalicao", "gil vicente",
+  "maritimo", "moreirense", "nacional", "porto", "rio ave",
+  "santa clara", "sporting", "vitoria",
+];
+
+const CHAMPIONS_LEAGUE_CLUB_TERMS = [
+  "champions league", "paris saint-germain", "psg", "bayern",
+  "real madrid", "liverpool", "inter", "manchester city", "arsenal",
+  "barcelona", "atletico", "dortmund", "roma", "sporting", "aston villa",
+  "porto", "manchester united", "club brugge", "betis", "psv",
+  "feyenoord", "lille", "bodo", "napoli", "leipzig", "villarreal",
+  "fenerbahce", "shakhtar", "galatasaray", "slavia", "slovan",
+  "stuttgart", "aek", "lask", "como", "lens", "viking", "sabah",
+];
+
+export const LEAGUES = [
+  {
+    id: "premier-league",
+    label: "Premier League",
+    fdCode: "PL",
+    afLeagueId: 39,
+    tsdbId: "4328",
+    rounds: 38,
+    perRound: 10,
+    teamCount: 20,
+    totalFixtures: 380,
+    newsFeeds: PL_NEWS_FEEDS,
+    clubTerms: PL_CLUB_TERMS,
+    officialTeams: OFFICIAL_TEAMS_DISPLAY,
+    officialSource: "premierleague.com — official 2026-27 club list",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank >= 18
+            ? "Relegation - Championship"
+            : "",
+  },
+  {
+    id: "la-liga",
+    label: "La Liga",
+    fdCode: "PD",
+    afLeagueId: 140,
+    tsdbId: "4335",
+    rounds: 38,
+    perRound: 10,
+    teamCount: 20,
+    totalFixtures: 380,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/spanish-la-liga/rss.xml" },
+      { source: "Football España", url: "https://www.football-espana.net/feed/" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: LA_LIGA_CLUB_TERMS,
+    officialTeams: LA_LIGA_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 38 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank === 6
+            ? "Promotion - Conference League (Qualification)"
+            : rank >= 18
+              ? "Relegation - Segunda División"
+              : "",
+  },
+  {
+    id: "serie-a",
+    label: "Serie A",
+    fdCode: "SA",
+    afLeagueId: 135,
+    tsdbId: "4332",
+    rounds: 38,
+    perRound: 10,
+    teamCount: 20,
+    totalFixtures: 380,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/italian-serie-a/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/serieafootball/rss" },
+      { source: "Football Italia", url: "https://football-italia.net/feed/" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: SERIE_A_CLUB_TERMS,
+    officialTeams: SERIE_A_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 38 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank === 6
+            ? "Promotion - Conference League (Qualification)"
+            : rank >= 18
+              ? "Relegation - Serie B"
+              : "",
+  },
+  {
+    id: "bundesliga",
+    label: "Bundesliga",
+    fdCode: "BL1",
+    afLeagueId: 78,
+    tsdbId: "4331",
+    rounds: 34,
+    perRound: 9,
+    teamCount: 18,
+    totalFixtures: 306,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/german-bundesliga/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/bundesligafootball/rss" },
+      { source: "Bundesliga.com", url: "https://www.bundesliga.com/en/rss" },
+      { source: "Bulinews", url: "https://bulinews.com/feed/" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: BUNDESLIGA_CLUB_TERMS,
+    officialTeams: BUNDESLIGA_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 34 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 4
+        ? "Promotion - Champions League (League phase)"
+        : rank === 5
+          ? "Promotion - Europa League (League phase)"
+          : rank === 6
+            ? "Promotion - Conference League (Qualification)"
+            : rank === 16
+              ? "Relegation - Play-off"
+              : rank >= 17
+                ? "Relegation - 2. Bundesliga"
+                : "",
+  },
+  {
+    id: "ligue-1",
+    label: "Ligue 1",
+    fdCode: "FL1",
+    afLeagueId: 61,
+    tsdbId: "4334",
+    rounds: 34,
+    perRound: 9,
+    teamCount: 18,
+    totalFixtures: 306,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/french-ligue-one/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/ligue1football/rss" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: LIGUE_1_CLUB_TERMS,
+    officialTeams: LIGUE_1_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 34 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 3
+        ? "Promotion - Champions League (League phase)"
+        : rank === 4
+          ? "Promotion - Champions League (Qualification)"
+          : rank === 5
+            ? "Promotion - Europa League (League phase)"
+            : rank === 6
+              ? "Promotion - Conference League (Qualification)"
+              : rank === 16
+                ? "Relegation - Play-off"
+                : rank >= 17
+                  ? "Relegation - Ligue 2"
+                  : "",
+  },
+  {
+    id: "primeira-liga",
+    label: "Primeira Liga",
+    fdCode: "PPL",
+    afLeagueId: 94,
+    tsdbId: "4344",
+    rounds: 34,
+    perRound: 9,
+    teamCount: 18,
+    totalFixtures: 306,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/portuguese-primeira-liga/rss.xml" },
+      { source: "Notícias ao Minuto", url: "https://www.noticiasaominuto.com/rss/desporto", global: true },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: PRIMEIRA_LIGA_CLUB_TERMS,
+    officialTeams: PRIMEIRA_LIGA_TEAMS,
+    officialSource: "TheSportsDB 2026-2027 season data — verified 2026-12-09, all 34 rounds complete",
+    zoneForRank: (rank) =>
+      rank <= 2
+        ? "Promotion - Champions League (League phase)"
+        : rank === 3
+          ? "Promotion - Champions League (Qualification)"
+          : rank === 4
+            ? "Promotion - Europa League (Qualification)"
+            : rank === 5
+              ? "Promotion - Conference League (Qualification)"
+              : rank === 16
+                ? "Relegation - Play-off"
+                : rank >= 17
+                  ? "Relegation - Liga Portugal 2"
+                  : "",
+  },
+  {
+    id: "champions-league",
+    label: "Champions League",
+    fdCode: "CL",
+    afLeagueId: 2,
+    tsdbId: null,
+    rounds: 8,
+    perRound: 18,
+    teamCount: 36,
+    totalFixtures: 144,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/champions-league/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/championsleague/rss" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: CHAMPIONS_LEAGUE_CLUB_TERMS,
+    officialTeams: CHAMPIONS_LEAGUE_TEAMS,
+    officialSource: "UEFA — 2026-27 league phase draw, 27 August 2026 (36 clubs, 8 matchdays)",
+    zoneForRank: (rank) =>
+      rank <= 8
+        ? "Round of 16"
+        : rank <= 24
+          ? "Knockout play-offs"
+          : "Eliminated",
+  },
+];
+
+
+function leagueConfig(id) {
+  return LEAGUES.find((l) => l.id === id) ?? LEAGUES[0];
+}
+
+// --- Canonical team names -------------------------------------------------
+// football-data.org and TheSportsDB spell the same club differently
+// ("FC Bayern München" vs "Bayern Munich", "Club Atlético de Madrid" vs
+// "Atlético Madrid", "1. FSV Mainz 05" vs "Mainz 05"). Every team name is
+// canonicalised at ingest to the display name in the league's official
+// list above, so fixtures, standings, news filters, transfer lists and
+// jerseys all agree on one name per club. Keys are accent-folded,
+// lower-cased, punctuation-stripped; anything not listed falls back to
+// the source name with a trailing " FC" stripped (previous behaviour).
+function teamKey(name) {
+  return name
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/&/g, " and ")
-    .replace(/\b(fc|afc)\b/g, " ")
     .replace(/[^a-z0-9 ]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  const aliases = {
-    "brighton and hove albion": "brighton",
-    "tottenham hotspur": "tottenham",
-    "wolverhampton wanderers": "wolves",
-    "west ham united": "west ham",
-    "afc bournemouth": "bournemouth",
-    "bournemouth": "bournemouth",
-  };
-  if (aliases[n]) n = aliases[n];
-  return n;
+}
+
+const TEAM_CANONICAL = {
+  "brighton and hove albion": "Brighton",
+  "tottenham hotspur": "Tottenham Hotspur",
+  "wolverhampton wanderers": "Wolverhampton Wanderers",
+  "west ham united": "West Ham United",
+  "afc bournemouth": "Bournemouth",
+  "man city": "Manchester City",
+  "man utd": "Manchester United",
+  "man united": "Manchester United",
+  "spurs": "Tottenham Hotspur",
+  "fc bayern munchen": "Bayern Munich",
+  "bayern munchen": "Bayern Munich",
+  "bayer 04 leverkusen": "Bayer Leverkusen",
+  "1 fc koln": "Köln",
+  "fc koln": "Köln",
+  "1 fsv mainz 05": "Mainz 05",
+  "mainz": "Mainz 05",
+  "tsg 1899 hoffenheim": "Hoffenheim",
+  "sv werder bremen": "Werder Bremen",
+  "werder bremen": "Werder Bremen",
+  "hamburger sv": "Hamburg",
+  "1 fc union berlin": "Union Berlin",
+  "sc freiburg": "Freiburg",
+  "fc augsburg": "Augsburg",
+  "vfb stuttgart": "VfB Stuttgart",
+  "stuttgart": "VfB Stuttgart",
+  "sc paderborn": "SC Paderborn",
+  "paderborn": "SC Paderborn",
+  "sv elversberg": "SV Elversberg",
+  "elversberg": "SV Elversberg",
+  "borussia monchengladbach": "Borussia Mönchengladbach",
+  "real madrid cf": "Real Madrid",
+  "fc barcelona": "Barcelona",
+  "club atletico de madrid": "Atlético Madrid",
+  "atletico de madrid": "Atlético Madrid",
+  "athletic club": "Athletic Club Bilbao",
+  "athletic bilbao": "Athletic Club Bilbao",
+  "real sociedad de futbol": "Real Sociedad",
+  "real betis balompie": "Real Betis",
+  "villarreal cf": "Villarreal",
+  "sevilla fc": "Sevilla",
+  "valencia cf": "Valencia",
+  "getafe cf": "Getafe",
+  "rcd espanyol de barcelona": "RCD Espanyol",
+  "rcd espanyol": "RCD Espanyol",
+  "espanyol": "RCD Espanyol",
+  "rc celta de vigo": "Celta Vigo",
+  "celta de vigo": "Celta Vigo",
+  "rayo vallecano de madrid": "Rayo Vallecano",
+  "ca osasuna": "Osasuna",
+  "deportivo alaves": "Deportivo Alavés",
+  "levante ud": "Levante",
+  "elche cf": "Elche",
+  "deportivo de la coruna": "Deportivo La Coruña",
+  "racing de santander": "Racing Santander",
+  "malaga cf": "Málaga",
+  "ac milan": "AC Milan",
+  "milan": "AC Milan",
+  "fc internazionale milano": "Inter Milan",
+  "internazionale": "Inter Milan",
+  "inter": "Inter Milan",
+  "juventus fc": "Juventus",
+  "ssc napoli": "Napoli",
+  "as roma": "Roma",
+  "atalanta bc": "Atalanta",
+  "ss lazio": "Lazio",
+  "acf fiorentina": "Fiorentina",
+  "torino fc": "Torino",
+  "bologna fc 1909": "Bologna",
+  "udinese calcio": "Udinese",
+  "genoa cfc": "Genoa",
+  "us lecce": "Lecce",
+  "parma calcio 1913": "Parma",
+  "cagliari calcio": "Cagliari",
+  "como 1907": "Como",
+  "us sassuolo calcio": "Sassuolo",
+  "frosinone calcio": "Frosinone",
+  "ac monza": "Monza",
+  "venezia fc": "Venezia",
+  "paris saint germain fc": "Paris Saint-Germain",
+  "psg": "Paris Saint-Germain",
+  "olympique de marseille": "Marseille",
+  "as monaco fc": "Monaco",
+  "olympique lyonnais": "Lyon",
+  "losc lille": "Lille",
+  "stade rennais fc 1901": "Rennes",
+  "ogc nice": "Nice",
+  "rc strasbourg alsace": "Strasbourg",
+  "toulouse fc": "Toulouse",
+  "stade brestois 29": "Brest",
+  "rc lens": "Lens",
+  "aj auxerre": "Auxerre",
+  "angers sco": "Angers",
+  "le havre ac": "Le Havre",
+  "paris fc": "Paris FC",
+  "fc lorient": "Lorient",
+  "estac troyes": "Troyes",
+  "le mans fc": "Le Mans",
+  "sl benfica": "Benfica",
+  "fc porto": "Porto",
+  "sporting clube de portugal": "Sporting CP",
+  "sporting lisbon": "Sporting CP",
+  "sc braga": "Braga",
+  "vitoria sc": "Vitória Guimarães",
+  "vitoria de guimaraes": "Vitória Guimarães",
+  "moreirense fc": "Moreirense",
+  "fc famalicao": "Famalicão",
+  "rio ave fc": "Rio Ave",
+  "gil vicente fc": "Gil Vicente",
+  "fc arouca": "Arouca",
+  "casa pia ac": "Casa Pia",
+  "cd santa clara": "Santa Clara",
+  "cd nacional": "Nacional",
+  "nacional de madeira": "Nacional",
+  "cf estrela da amadora": "Estrela Amadora",
+  "fc alverca": "Alverca",
+  "academico de viseu": "Académico de Viseu",
+  "academico viseu": "Académico de Viseu",
+  "cs maritimo": "Marítimo",
+  "liverpool fc": "Liverpool",
+  "manchester city fc": "Manchester City",
+  "arsenal fc": "Arsenal",
+  "manchester united fc": "Manchester United",
+  "aston villa fc": "Aston Villa",
+  "club brugge kv": "Club Brugge",
+  "psv": "PSV Eindhoven",
+  "feyenoord rotterdam": "Feyenoord",
+  "fk bodo glimt": "Bodø/Glimt",
+  "bodo glimt": "Bodø/Glimt",
+  "fk bod glimt": "Bodø/Glimt",
+  "bod glimt": "Bodø/Glimt",
+  "famalicao": "Famalicão",
+  "deportivo de a coruna": "Deportivo La Coruña",
+  "fenerbahce sk": "Fenerbahçe",
+  "fc shakhtar donetsk": "Shakhtar Donetsk",
+  "galatasaray as": "Galatasaray",
+  "sk slavia praha": "Slavia Praha",
+  "sk slovan bratislava": "Slovan Bratislava",
+  "aek athens fc": "AEK Athens",
+  "viking fk": "Viking",
+  "sabah fc": "Sabah",
+};
+
+export function canonicalTeamName(name) {
+  const hit = TEAM_CANONICAL[teamKey(name)];
+  if (hit) return hit;
+  return name.replace(/\s+FC$/i, "").trim();
+}
+function normalizeTeam(name) {
+  // Compare on canonical keys: "FC Bayern München", "Bayern Munich" and
+  // "Bayern" all land on the same club.
+  return teamKey(canonicalTeamName(name));
 }
 
 const RELEGATED_KEYS = new Set(RELEGATED_DISPLAY.map((t) => normalizeTeam(t)));
+
+export const LEAGUE = LEAGUES[0];
+
 
 /* ------------------------------------------------------------------ */
 /* API keys — process.env ONLY (Netlify site settings). Never read  */
@@ -310,7 +791,12 @@ function cleanSnippet(raw) {
   return s;
 }
 
-function parseFeed(xml, source) {
+/* Paywall / members-only markers — an item carrying one is dropped, never
+   linked. (The allowlist is free-to-read only; this is the backstop.) */
+const PAYWALL_MARKER =
+  /\b(subscribe to continue reading|subscribe to read|members only|sign in to read|for subscribers only|this article is for subscribers)\b/i;
+
+function parseFeed(xml, source, league, feed) {
   const out = [];
   const blocks = xml.split(/<item[\s>]/).slice(1);
   for (const block of blocks) {
@@ -321,7 +807,16 @@ function parseFeed(xml, source) {
     if (!headline || !url || Number.isNaN(publishedAt)) continue;
     if (isSpoiler(headline)) continue;
     const rawDescription = tagText(block, "description");
-    if (OTHER_COMPETITION.test(headline) || OTHER_COMPETITION.test(stripHtml(rawDescription))) {
+    if (PAYWALL_MARKER.test(headline) || PAYWALL_MARKER.test(stripHtml(rawDescription))) continue;
+    /* A global feed (ESPN, Notícias) covers all of football: an item only
+       counts for this league when it actually mentions one of its clubs. */
+    if (feed.global && !mentionsLeagueClub(`${headline} ${stripHtml(rawDescription)}`, league)) {
+      continue;
+    }
+    if (
+      league.id === "premier-league" &&
+      (OTHER_COMPETITION.test(headline) || OTHER_COMPETITION.test(stripHtml(rawDescription)))
+    ) {
       continue;
     }
     out.push({ headline, snippet: cleanSnippet(rawDescription), source, url, publishedAt });
@@ -329,11 +824,49 @@ function parseFeed(xml, source) {
   return out;
 }
 
-async function collectNews() {
+/* Stub guard: an item whose RSS description is missing or a stub is only
+   kept when the linked article itself carries at least 200 words of real
+   text. Bounded (at most 10 checks per league per refresh, 6s each) and
+   keep-on-error — a source hiccup must never nuke the news feed. */
+async function articleWordCount(url) {
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "ChipKickMedia (news reader)" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const text = stripHtml(html);
+    if (PAYWALL_MARKER.test(text)) return 0;
+    return text.split(/\s+/).filter(Boolean).length;
+  } catch {
+    return null;
+  }
+}
+
+async function dropStubs(items) {
+  const kept = [];
+  const checks = items.filter((a) => stripHtml(a.snippet).length < 40).slice(0, 10);
+  const counts = new Map();
+  await Promise.all(
+    checks.map(async (a) => counts.set(a.url, await articleWordCount(a.url))),
+  );
+  for (const a of items) {
+    if (!counts.has(a.url)) {
+      kept.push(a);
+      continue;
+    }
+    const words = counts.get(a.url);
+    if (words == null || words >= 200) kept.push(a);
+  }
+  return kept;
+}
+
+async function collectNews(league) {
   const perFeed = await Promise.all(
-    LEAGUE.newsFeeds.map(async (feed) => {
+    league.newsFeeds.map(async (feed) => {
       try {
-        return parseFeed(await fetchText(feed.url), feed.source);
+        return parseFeed(await fetchText(feed.url), feed.source, league, feed);
       } catch {
         return [];
       }
@@ -349,7 +882,8 @@ async function collectNews() {
     merged.push(item);
   }
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
-  return merged.slice(0, 20);
+  const kept = await dropStubs(merged.slice(0, 30)).catch(() => merged.slice(0, 20));
+  return kept.slice(0, 20);
 }
 
 /* Search terms for the News team filter: the full club name plus the
@@ -387,9 +921,9 @@ export function mentionsTeam(text, team) {
   return teamSearchTerms(team).some((term) => t.includes(term));
 }
 
-function mentionsLeagueClub(text) {
+function mentionsLeagueClub(text, league) {
   const t = text.toLowerCase();
-  return LEAGUE.clubTerms.some((term) => t.includes(term));
+  return league.clubTerms.some((term) => t.includes(term));
 }
 
 function dedupeArticles(items) {
@@ -436,6 +970,7 @@ function parseFeedLoose(xml, source) {
     const publishedAt = Date.parse(dateRaw);
     if (!headline || !url || Number.isNaN(publishedAt)) continue;
     if (isSpoiler(headline)) continue;
+    if (PAYWALL_MARKER.test(headline)) continue;
     out.push({
       headline,
       snippet: cleanSnippet(tagText(block, "description")),
@@ -462,59 +997,67 @@ const CONFIRMED_WORDING =
 const RUMOUR_WORDING =
   /\b(gossip|rumours?|rumors?|paper talk|papers:|keen (on|to)|eyeing|eyes (a |the )?(move|deal|signing)|targets?|targeting|linked with|on (the|their|his|her) radar|interested in|interest in|wants? to (join|sign|leave)|could (join|move|sign|leave)|may (join|move|sign)|preparing (a )?bid|ready to (bid|move)|weighing up|monitoring|tracking|in talks|talks (over|for|under way)|race (for|to sign)|battle (for|to sign)|step up (their )?interest|future (uncertain|in doubt)|fight to keep|determined to keep|refuse to rule out)\b/i;
 
-async function collectTransferNews() {
+async function collectTransferNews(league) {
   const [bbcTransfers, ...mainFeeds] = await Promise.all([
     fetchFeedLoose(BBC_TRANSFERS_FEED),
-    ...LEAGUE.newsFeeds.map((f) => fetchFeedLoose(f)),
+    ...league.newsFeeds.map(async (f) => ({ feed: f, items: await fetchFeedLoose(f) })),
   ]);
   /* BBC's dedicated transfers feed is factual transfer coverage by
-     design; taken as-is for the Premier League, minus rumour wording. */
-  const fromTransfersFeed = bbcTransfers.filter((a) => !RUMOUR_WORDING.test(a.headline));
+     design. It covers all of football, so for every league an item
+     must actually mention one of that league's clubs. */
+  const fromTransfersFeed = bbcTransfers.filter((a) => {
+    if (RUMOUR_WORDING.test(a.headline)) return false;
+    return mentionsLeagueClub(`${a.headline} ${a.snippet}`, league);
+  });
   /* From the league's own news feeds, only stories whose own wording
      reports a confirmed/agreed move — and never anything with rumour
-     wording. A Premier League club mention is required (the Sky feed
-     mixes topics). */
-  const fromMainFeeds = mainFeeds.flat().filter((a) => {
-    const text = `${a.headline} ${a.snippet}`;
-    return (
-      mentionsLeagueClub(text) &&
-      TRANSFER_CONTEXT.test(text) &&
-      CONFIRMED_WORDING.test(text) &&
-      !RUMOUR_WORDING.test(text)
-    );
-  });
+     wording. A club mention is required only for global feeds (ESPN,
+     Notícias); league-specific feeds are league content by construction. */
+  const fromMainFeeds = mainFeeds.flatMap(({ feed, items }) =>
+    items.filter((a) => {
+      const text = `${a.headline} ${a.snippet}`;
+      return (
+        (!feed.global || mentionsLeagueClub(text, league)) &&
+        TRANSFER_CONTEXT.test(text) &&
+        CONFIRMED_WORDING.test(text) &&
+        !RUMOUR_WORDING.test(text)
+      );
+    }),
+  );
   const merged = dedupeArticles([...fromTransfersFeed, ...fromMainFeeds]);
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
   return merged.slice(0, 20);
 }
 
-async function collectRumours() {
+async function collectRumours(league) {
   const [gossip, skyGeneral, ...mainFeeds] = await Promise.all([
     fetchFeedLoose(BBC_GOSSIP_FEED),
     fetchFeedLoose(SKY_GENERAL_FEED),
-    ...LEAGUE.newsFeeds.map((f) => fetchFeedLoose(f)),
+    ...league.newsFeeds.map(async (f) => ({ feed: f, items: await fetchFeedLoose(f) })),
   ]);
   const items = [];
   /* BBC's daily gossip column is a roundup of other outlets' reports —
      unconfirmed by definition, and labelled that way in the app. */
   for (const a of gossip) {
-    if (!mentionsLeagueClub(`${a.headline} ${a.snippet}`)) continue;
+    if (!mentionsLeagueClub(`${a.headline} ${a.snippet}`, league)) continue;
     items.push({ ...a, reportedBy: "BBC Sport — Football Gossip" });
   }
   /* Sky's Paper Talk is the same kind of newspaper roundup. */
   for (const a of skyGeneral) {
     if (!/paper talk|papers:/i.test(a.headline)) continue;
-    if (!mentionsLeagueClub(`${a.headline} ${a.snippet}`)) continue;
+    if (!mentionsLeagueClub(`${a.headline} ${a.snippet}`, league)) continue;
     items.push({ ...a, reportedBy: "Sky Sports — Paper Talk" });
   }
   /* Allowlisted-feed stories whose own wording is explicitly speculative. */
-  for (const a of mainFeeds.flat()) {
-    const text = `${a.headline} ${a.snippet}`;
-    if (!mentionsLeagueClub(text)) continue;
-    if (!TRANSFER_CONTEXT.test(text)) continue;
-    if (!RUMOUR_WORDING.test(text)) continue;
-    if (CONFIRMED_WORDING.test(a.headline) && !/gossip|rumour|paper/i.test(a.headline)) continue;
-    items.push({ ...a, reportedBy: a.source });
+  for (const { feed, items: feedItems } of mainFeeds) {
+    for (const a of feedItems) {
+      const text = `${a.headline} ${a.snippet}`;
+      if (feed.global && !mentionsLeagueClub(text, league)) continue;
+      if (!TRANSFER_CONTEXT.test(text)) continue;
+      if (!RUMOUR_WORDING.test(text)) continue;
+      if (CONFIRMED_WORDING.test(a.headline) && !/gossip|rumour|paper/i.test(a.headline)) continue;
+      items.push({ ...a, reportedBy: a.source });
+    }
   }
   const merged = dedupeArticles(items);
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
@@ -565,7 +1108,25 @@ function parseDealLine(t) {
   return { player, fromClub, toClub, fee: (m[4] ?? "").trim() };
 }
 
-async function collectCompletedTransfers() {
+/* Completed transfers for EVERY league, from BBC Sport's own done-deals
+   articles — nothing invented, fees exactly as BBC printed them. The
+   article carries a "Premier League" section and an "International"
+   section: Premier League-section deals belong to the Premier League;
+   International-section deals are assigned to every league whose clubs
+   are involved. A deal touching no club in any of the seven leagues is
+   dropped. Fetched once per refresh, then filtered per league. */
+function leaguesForDeal(fromClub, toClub) {
+  const fromKey = normalizeTeam(fromClub);
+  const toKey = normalizeTeam(toClub);
+  const ids = [];
+  for (const league of LEAGUES) {
+    const keys = new Set(league.officialTeams.map((t) => normalizeTeam(t)));
+    if (keys.has(fromKey) || keys.has(toKey)) ids.push(league.id);
+  }
+  return ids;
+}
+
+async function collectAllCompletedDeals() {
   const feedItems = await fetchFeedLoose(BBC_TRANSFERS_FEED);
   const dealArticles = feedItems.filter((a) => /done deals/i.test(a.headline));
   const deals = [];
@@ -597,22 +1158,41 @@ async function collectCompletedTransfers() {
       if (!dateLabel) continue;
       const deal = parseDealLine(t);
       if (!deal) continue;
-      if (section !== "Premier League") continue;
+      const leagueIds =
+        section === "Premier League"
+          ? ["premier-league"]
+          : section === "International"
+            ? leaguesForDeal(deal.fromClub, deal.toClub)
+            : [];
+      if (leagueIds.length === 0) continue;
       const key = `${deal.player}|${deal.fromClub}|${deal.toClub}|${dateLabel}`.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      deals.push({ ...deal, dealDate: dateLabel, dealDateIso: dateIso, sourceUrl: art.url });
+      deals.push({
+        ...deal,
+        fromClub: canonicalTeamName(deal.fromClub),
+        toClub: canonicalTeamName(deal.toClub),
+        dealDate: dateLabel,
+        dealDateIso: dateIso,
+        sourceUrl: art.url,
+        leagueIds,
+      });
     }
   }
   deals.sort((a, b) => b.dealDateIso.localeCompare(a.dealDateIso));
   return deals.slice(0, 80);
 }
 
+async function collectCompletedTransfers(league) {
+  const all = await collectAllCompletedDeals();
+  return all.filter((d) => d.leagueIds.includes(league.id));
+}
+
 /* ------------------------------------------------------------------ */
 /* Fixtures + standings computation                                 */
 /* ------------------------------------------------------------------ */
 
-function computeStandings(fixtures) {
+function computeStandings(fixtures, league) {
   const map = new Map();
   const acc = (team, badge) => {
     let a = map.get(team);
@@ -661,7 +1241,7 @@ function computeStandings(fixtures) {
   return rows.map((r, i) => {
     const rank = i + 1;
     return {
-      league: LEAGUE.id,
+      league: league.id,
       team: r.team,
       rank,
       badge: r.badge,
@@ -674,7 +1254,7 @@ function computeStandings(fixtures) {
       goalDifference: r.goalsFor - r.goalsAgainst,
       points: r.points,
       form: r.results.slice(-5).join(""),
-      zone: LEAGUE.zoneForRank(rank),
+      zone: league.zoneForRank(rank),
     };
   });
 }
@@ -692,17 +1272,17 @@ function toInt(v) {
 
 /* --- Layer 1a: TheSportsDB ---------------------------------------- */
 
-function eventToFixture(ev) {
+function eventToFixture(ev, league) {
   const kickoff = ev.strTimestamp ?? (ev.dateEvent ? `${ev.dateEvent}T${ev.strTime ?? "00:00:00"}` : null);
   if (!kickoff) return null;
   const iso = kickoff.endsWith("Z") ? kickoff : `${kickoff}Z`;
   if (Number.isNaN(Date.parse(iso))) return null;
   return {
-    league: LEAGUE.id,
-    id: ev.idEvent,
+    league: league.id,
+    id: `${league.id}:${ev.idEvent}`,
     round: toInt(ev.intRound) ?? 0,
-    homeTeam: ev.strHomeTeam,
-    awayTeam: ev.strAwayTeam,
+    homeTeam: canonicalTeamName(ev.strHomeTeam),
+    awayTeam: canonicalTeamName(ev.strAwayTeam),
     homeBadge: ev.strHomeTeamBadge ?? "",
     awayBadge: ev.strAwayTeamBadge ?? "",
     kickoffUtc: iso,
@@ -713,27 +1293,27 @@ function eventToFixture(ev) {
 }
 
 /* --- Round sweeping -------------------------------------------------
-   Sequential, budgeted (~44 round requests per refresh, one retry
-   each), resumable via the staging cache — see the header comment.
-   A soft deadline additionally stops the sweep starting new rounds
-   so an invocation is never killed mid-write. */
+   Sequential, budgeted (~200 round requests per refresh, one retry
+   each), resumable via the per-league staging cache — see the header
+   comment. A soft deadline additionally stops the sweep starting new
+   rounds so an invocation is never killed mid-write. */
 
-function isCompleteSet(rows) {
-  if (rows.length !== LEAGUE.totalFixtures) return false;
+function isCompleteSet(rows, league) {
+  if (rows.length !== league.totalFixtures) return false;
   const perRoundCount = new Map();
   for (const f of rows) perRoundCount.set(f.round, (perRoundCount.get(f.round) ?? 0) + 1);
   return (
-    perRoundCount.size === LEAGUE.rounds &&
-    [...perRoundCount.values()].every((c) => c === LEAGUE.perRound)
+    perRoundCount.size === league.rounds &&
+    [...perRoundCount.values()].every((c) => c === league.perRound)
   );
 }
 
-function missingRoundsFor(rows) {
+function missingRoundsFor(rows, league) {
   const perRoundCount = new Map();
   for (const f of rows) perRoundCount.set(f.round, (perRoundCount.get(f.round) ?? 0) + 1);
   const missing = [];
-  for (let r = 1; r <= LEAGUE.rounds; r++) {
-    if ((perRoundCount.get(r) ?? 0) !== LEAGUE.perRound) missing.push(r);
+  for (let r = 1; r <= league.rounds; r++) {
+    if ((perRoundCount.get(r) ?? 0) !== league.perRound) missing.push(r);
   }
   return missing;
 }
@@ -750,7 +1330,7 @@ function liveRoundsFor(rows) {
   return [...live].sort((a, b) => a - b);
 }
 
-async function sweepRounds(season, base, rounds, budget, deadlineAt) {
+async function sweepRounds(league, season, base, rounds, budget, deadlineAt) {
   const merged = new Map();
   for (const f of base) merged.set(f.id, f);
   let fetchedRounds = 0;
@@ -764,7 +1344,7 @@ async function sweepRounds(season, base, rounds, budget, deadlineAt) {
       budget.left -= 1;
       try {
         const data = await fetchJson(
-          `${TSDB}/eventsround.php?id=${LEAGUE.tsdbId}&r=${r}&s=${season}`,
+          `${TSDB}/eventsround.php?id=${league.tsdbId}&r=${r}&s=${season}`,
         );
         if (data.events && data.events.length > 0) {
           events = data.events;
@@ -781,7 +1361,7 @@ async function sweepRounds(season, base, rounds, budget, deadlineAt) {
         if (f.round === r) merged.delete(id);
       }
       for (const ev of events) {
-        const row = eventToFixture(ev);
+        const row = eventToFixture(ev, league);
         if (row) merged.set(row.id, row);
       }
     }
@@ -792,20 +1372,29 @@ async function sweepRounds(season, base, rounds, budget, deadlineAt) {
 
 /* --- Layer 1b: football-data.org v4 (when its key is configured) --- */
 
-async function collectFixturesFootballData(apiKey) {
+async function collectFixturesFootballData(apiKey, league) {
+  /* One call returns the whole season for this competition — that is
+     what makes "complete in one refresh" possible. The free tier allows
+     10 calls/minute; seven competitions, called sequentially, stay
+     inside it. A 429 reads as "FD unavailable" and the caller falls
+     back to TheSportsDB staging (Champions League has no fallback). */
   const data = await fetchJson(
-    `https://api.football-data.org/v4/competitions/PL/matches?season=${SEASON_YEAR}`,
+    `https://api.football-data.org/v4/competitions/${league.fdCode}/matches?season=${SEASON_YEAR}`,
     { "X-Auth-Token": apiKey },
   );
   const out = [];
   for (const m of data.matches ?? []) {
+    /* League phase only for the Champions League: knockout ties
+       (LAST_16, QUARTER_FINALS, …) are a different competition phase
+       and must not count toward the 144 league-phase fixtures. */
+    if (m.stage !== "REGULAR_SEASON" && m.stage !== "LEAGUE_PHASE") continue;
     const finished = m.status === "FINISHED";
     out.push({
-      league: "premier-league",
-      id: `fd-${m.id}`,
+      league: league.id,
+      id: `fd-${league.id}-${m.id}`,
       round: m.matchday ?? 0,
-      homeTeam: m.homeTeam.name.replace(/\s+FC$/i, ""),
-      awayTeam: m.awayTeam.name.replace(/\s+FC$/i, ""),
+      homeTeam: canonicalTeamName(m.homeTeam.name),
+      awayTeam: canonicalTeamName(m.awayTeam.name),
       homeBadge: m.homeTeam.crest ?? "",
       awayBadge: m.awayTeam.crest ?? "",
       kickoffUtc: m.utcDate,
@@ -819,10 +1408,10 @@ async function collectFixturesFootballData(apiKey) {
 
 /* --- Layer 2b: API-Football cross-check summary (when configured) -- */
 
-async function fetchApiFootballSummary(apiKey) {
+async function fetchApiFootballSummary(apiKey, league) {
   try {
     const data = await fetchJson(
-      `https://v3.football.api-sports.io/fixtures?league=39&season=${SEASON_YEAR}`,
+      `https://v3.football.api-sports.io/fixtures?league=${league.afLeagueId}&season=${SEASON_YEAR}`,
       { "x-apisports-key": apiKey },
     );
     const rows = data.response ?? [];
@@ -853,47 +1442,47 @@ async function fetchApiFootballSummary(apiKey) {
 /* Layer 4 — Accuracy checks (fail-closed guards)                   */
 /* ------------------------------------------------------------------ */
 
-export function runAccuracyChecks(fixtures, standings, external) {
+export function runAccuracyChecks(fixtures, standings, league, external) {
   const checks = [];
 
   /* 1 — total fixtures */
   checks.push({
     id: "fixtures_total",
-    label: `Exactly ${LEAGUE.totalFixtures} fixtures`,
-    passed: fixtures.length === LEAGUE.totalFixtures,
-    detail: `${fixtures.length} fixtures loaded (expected ${LEAGUE.totalFixtures})`,
+    label: `Exactly ${league.totalFixtures} fixtures`,
+    passed: fixtures.length === league.totalFixtures,
+    detail: `${fixtures.length} fixtures loaded (expected ${league.totalFixtures})`,
     critical: true,
   });
 
-  /* 2 — 10 per matchday */
+  /* 2 — per-matchday count */
   const perRound = new Map();
   for (const f of fixtures) perRound.set(f.round, (perRound.get(f.round) ?? 0) + 1);
-  const badRounds = [...perRound.entries()].filter(([, c]) => c !== LEAGUE.perRound).map(([r, c]) => `R${r}:${c}`);
+  const badRounds = [...perRound.entries()].filter(([, c]) => c !== league.perRound).map(([r, c]) => `R${r}:${c}`);
   checks.push({
     id: "per_round",
-    label: `${LEAGUE.perRound} fixtures in every matchday`,
-    passed: perRound.size === LEAGUE.rounds && badRounds.length === 0,
+    label: `${league.perRound} fixtures in every matchday`,
+    passed: perRound.size === league.rounds && badRounds.length === 0,
     detail:
-      badRounds.length === 0 && perRound.size === LEAGUE.rounds
-        ? `All ${LEAGUE.rounds} matchdays have exactly ${LEAGUE.perRound} fixtures`
+      badRounds.length === 0 && perRound.size === league.rounds
+        ? `All ${league.rounds} matchdays have exactly ${league.perRound} fixtures`
         : badRounds.length === 0
-          ? `Only ${perRound.size} of ${LEAGUE.rounds} matchdays came back`
+          ? `Only ${perRound.size} of ${league.rounds} matchdays came back`
           : `Offending rounds — ${badRounds.slice(0, 8).join(", ")}`,
     critical: true,
   });
 
-  /* 3 — rounds 1-38 coverage */
+  /* 3 — round coverage */
   const roundsPresent = new Set(fixtures.map((f) => f.round));
-  const missingRounds = Array.from({ length: LEAGUE.rounds }, (_, i) => i + 1).filter((r) => !roundsPresent.has(r));
+  const missingRounds = Array.from({ length: league.rounds }, (_, i) => i + 1).filter((r) => !roundsPresent.has(r));
   checks.push({
     id: "rounds_coverage",
-    label: `Matchdays 1–${LEAGUE.rounds} all present`,
+    label: `Matchdays 1–${league.rounds} all present`,
     passed: missingRounds.length === 0,
-    detail: missingRounds.length === 0 ? `Rounds 1–${LEAGUE.rounds} covered, no gaps` : `Missing rounds: ${missingRounds.join(", ")}`,
+    detail: missingRounds.length === 0 ? `Rounds 1–${league.rounds} covered, no gaps` : `Missing rounds: ${missingRounds.join(", ")}`,
     critical: true,
   });
 
-  /* 4 — 20 unique teams */
+  /* 4 — team count */
   const teamSet = new Set();
   for (const f of fixtures) {
     teamSet.add(f.homeTeam);
@@ -901,18 +1490,18 @@ export function runAccuracyChecks(fixtures, standings, external) {
   }
   checks.push({
     id: "teams_count",
-    label: `Exactly ${LEAGUE.teamCount} clubs in fixtures`,
-    passed: teamSet.size === LEAGUE.teamCount,
-    detail: `${teamSet.size} unique clubs found (expected ${LEAGUE.teamCount})`,
+    label: `Exactly ${league.teamCount} clubs in fixtures`,
+    passed: teamSet.size === league.teamCount,
+    detail: `${teamSet.size} unique clubs found (expected ${league.teamCount})`,
     critical: true,
   });
 
   /* 5 — standings rows */
   checks.push({
     id: "standings_count",
-    label: `Exactly ${LEAGUE.teamCount} rows in the table`,
-    passed: standings.length === LEAGUE.teamCount,
-    detail: `${standings.length} standings rows (expected ${LEAGUE.teamCount})`,
+    label: `Exactly ${league.teamCount} rows in the table`,
+    passed: standings.length === league.teamCount,
+    detail: `${standings.length} standings rows (expected ${league.teamCount})`,
     critical: true,
   });
 
@@ -931,19 +1520,23 @@ export function runAccuracyChecks(fixtures, standings, external) {
     critical: true,
   });
 
-  /* 7 — official club set (+ the relegated three must not appear) */
-  const officialKeys = new Set(LEAGUE.officialTeams.map((t) => normalizeTeam(t)));
+  /* 7 — official club set (+ the relegated three must not appear in the
+     Premier League — they are Championship clubs now) */
+  const officialKeys = new Set(league.officialTeams.map((t) => normalizeTeam(t)));
   const fixtureKeys = new Set([...teamSet].map((t) => normalizeTeam(t)));
   const missingOfficial = [...officialKeys].filter((k) => !fixtureKeys.has(k));
-  const relegatedPresent = [...fixtureKeys].filter((k) => RELEGATED_KEYS.has(k));
+  const relegatedPresent =
+    league.id === "premier-league"
+      ? [...fixtureKeys].filter((k) => RELEGATED_KEYS.has(k))
+      : [];
   const extra = [...fixtureKeys].filter((k) => !officialKeys.has(k));
   const officialPassed = missingOfficial.length === 0 && relegatedPresent.length === 0 && extra.length === 0;
   checks.push({
     id: "official_set",
-    label: "Official 2026-27 twenty — premierleague.com list",
+    label: `Official 2026-27 ${league.teamCount}-club set — ${league.label}`,
     passed: officialPassed,
     detail: officialPassed
-      ? "Set matches premierleague.com exactly — Coventry, Hull & Ipswich in; West Ham, Burnley & Wolves out"
+      ? `Set matches ${league.officialSource} exactly`
       : [
           missingOfficial.length ? `Missing: ${missingOfficial.join(", ")}` : "",
           relegatedPresent.length ? `Relegated present: ${relegatedPresent.join(", ")}` : "",
@@ -953,7 +1546,7 @@ export function runAccuracyChecks(fixtures, standings, external) {
   });
 
   /* 8 — cross-check: recomputed table vs published standings */
-  const recomputed = computeStandings(fixtures);
+  const recomputed = computeStandings(fixtures, league);
   const recByKey = new Map(recomputed.map((r) => [normalizeTeam(r.team), r]));
   const crossBad = [];
   for (const s of standings) {
@@ -973,7 +1566,7 @@ export function runAccuracyChecks(fixtures, standings, external) {
     id: "crosscheck_table",
     label: "Cross-check — table recomputed from results matches",
     passed: crossBad.length === 0 && recomputed.length === standings.length,
-    detail: crossBad.length === 0 ? `Independent recomputation agrees on P/W/D/L/GF/GA/Pts for all ${LEAGUE.teamCount} clubs` : `Disagrees on: ${crossBad.slice(0, 6).join(", ")}`,
+    detail: crossBad.length === 0 ? `Independent recomputation agrees on P/W/D/L/GF/GA/Pts for all ${league.teamCount} clubs` : `Disagrees on: ${crossBad.slice(0, 6).join(", ")}`,
     critical: true,
   });
 
@@ -1031,7 +1624,7 @@ export async function readRuns() {
   return Array.isArray(cache?.runs) ? cache.runs : [];
 }
 
-async function recordRun({ startedAt, status, primarySource, crosscheckSource, fixtures, standings, checks, blockedOverwrite }) {
+async function recordRun({ startedAt, status, primarySource, crosscheckSource, fixtures, standings, checks, blockedOverwrite, league }) {
   const passed = checks.filter((c) => c.passed).length;
   const failedCritical = checks.filter((c) => c.critical && !c.passed);
   const teamSet = new Set();
@@ -1041,13 +1634,13 @@ async function recordRun({ startedAt, status, primarySource, crosscheckSource, f
   }
   const run = {
     id: `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    league: LEAGUE.id,
+    league: league.id,
     startedAt,
     finishedAt: new Date().toISOString(),
     status,
     primarySource,
     crosscheckSource,
-    officialSource: LEAGUE.officialSource,
+    officialSource: league.officialSource,
     fixturesCount: fixtures.length,
     teamsCount: teamSet.size,
     standingsCount: standings.length,
@@ -1063,7 +1656,7 @@ async function recordRun({ startedAt, status, primarySource, crosscheckSource, f
   return runToOut(run);
 }
 
-export { runToOut, recordRun, computeStandings, LEAGUE, DEFAULT_TEAM };
+export { runToOut, recordRun, computeStandings, leagueConfig, DEFAULT_TEAM };
 
 /* ------------------------------------------------------------------ */
 /* Publishers — each writes only its own cache; an empty list keeps */
@@ -1071,8 +1664,9 @@ export { runToOut, recordRun, computeStandings, LEAGUE, DEFAULT_TEAM };
 /* it publishes only when non-empty — mirrored here).               */
 /* ------------------------------------------------------------------ */
 
-const articleRow = (a) => ({
-  id: `${LEAGUE.id}:${a.url}`,
+const articleRow = (a, league) => ({
+  league: league.id,
+  id: `${league.id}:${a.url}`,
   headline: a.headline,
   snippet: a.snippet,
   source: a.source,
@@ -1080,79 +1674,108 @@ const articleRow = (a) => ({
   publishedAt: a.publishedAt,
 });
 
-async function publishNews(items, nowIso) {
-  await writeCache("news.json", { articles: items.map(articleRow), updatedAt: nowIso });
-  await setSettings({ [`news_updated_${LEAGUE.id}`]: nowIso, news_updated: nowIso });
+/* Every cache file holds all seven leagues' rows, each tagged with its
+   league; a publish only ever replaces its own league's rows. */
+async function publishNews(league, items, nowIso) {
+  const existing = (await readCache("news.json")) ?? { articles: [] };
+  const rows = (Array.isArray(existing.articles) ? existing.articles : []).filter(
+    (r) => r.league !== league.id,
+  );
+  rows.push(...items.map((a) => articleRow(a, league)));
+  await writeCache("news.json", { articles: rows, updatedAt: nowIso });
+  await setSettings({ [`news_updated_${league.id}`]: nowIso, news_updated: nowIso });
 }
 
-async function publishTransfers(transferNews, rumourItems, completedDeals, nowIso) {
+async function publishTransfers(league, transferNews, rumourItems, completedDeals, nowIso) {
   const existing = (await readCache("transfers.json")) ?? { news: [], rumours: [], completed: [] };
-  let changed = false;
+  const keep = (list) => (Array.isArray(list) ? list : []).filter((r) => r.league !== league.id);
   const next = {
-    news: Array.isArray(existing.news) ? existing.news : [],
-    rumours: Array.isArray(existing.rumours) ? existing.rumours : [],
-    completed: Array.isArray(existing.completed) ? existing.completed : [],
+    news: keep(existing.news),
+    rumours: keep(existing.rumours),
+    completed: keep(existing.completed),
     updatedAt: existing.updatedAt ?? null,
   };
+  let changed = false;
   if (transferNews.length > 0) {
-    next.news = transferNews.map(articleRow);
+    next.news.push(...transferNews.map((a) => articleRow(a, league)));
     changed = true;
   }
   if (rumourItems.length > 0) {
-    next.rumours = rumourItems.map((a) => ({ ...articleRow(a), reportedBy: a.reportedBy }));
+    next.rumours.push(...rumourItems.map((a) => ({ ...articleRow(a, league), reportedBy: a.reportedBy })));
     changed = true;
   }
   if (completedDeals.length > 0) {
-    next.completed = completedDeals.map((d) => ({
-      id: `${LEAGUE.id}:${d.player}|${d.fromClub}|${d.toClub}|${d.dealDate}`,
-      player: d.player,
-      fromClub: d.fromClub,
-      toClub: d.toClub,
-      fee: d.fee,
-      dealDate: d.dealDate,
-      dealDateIso: d.dealDateIso,
-      sourceUrl: d.sourceUrl,
-    }));
+    next.completed.push(
+      ...completedDeals.map((d) => ({
+        league: league.id,
+        id: `${league.id}:${d.player}|${d.fromClub}|${d.toClub}|${d.dealDate}`,
+        player: d.player,
+        fromClub: d.fromClub,
+        toClub: d.toClub,
+        fee: d.fee,
+        dealDate: d.dealDate,
+        dealDateIso: d.dealDateIso,
+        sourceUrl: d.sourceUrl,
+      })),
+    );
     changed = true;
   }
   if (changed) {
     next.updatedAt = nowIso;
     await writeCache("transfers.json", next);
-    await setSettings({ [`transfers_updated_${LEAGUE.id}`]: nowIso, transfers_updated: nowIso });
+    await setSettings({ [`transfers_updated_${league.id}`]: nowIso, transfers_updated: nowIso });
   }
 }
 
-async function publishLeagueData(fixtures, standings, nowIso) {
+async function publishLeagueData(league, fixtures, standings, nowIso) {
   if (fixtures.length > 0) {
-    await writeCache("fixtures.json", { fixtures, updatedAt: nowIso });
-    await setSettings({ [`fixtures_updated_${LEAGUE.id}`]: nowIso, fixtures_updated: nowIso });
+    const existing = (await readCache("fixtures.json")) ?? { fixtures: [] };
+    const rows = (Array.isArray(existing.fixtures) ? existing.fixtures : []).filter(
+      (r) => r.league !== league.id,
+    );
+    rows.push(...fixtures);
+    await writeCache("fixtures.json", { fixtures: rows, updatedAt: nowIso });
+    await setSettings({ [`fixtures_updated_${league.id}`]: nowIso, fixtures_updated: nowIso });
   }
   if (standings.length > 0) {
-    await writeCache("standings.json", { standings, updatedAt: nowIso });
-    await setSettings({ [`standings_updated_${LEAGUE.id}`]: nowIso, standings_updated: nowIso });
+    const existing = (await readCache("standings.json")) ?? { standings: [] };
+    const rows = (Array.isArray(existing.standings) ? existing.standings : []).filter(
+      (r) => r.league !== league.id,
+    );
+    rows.push(...standings);
+    await writeCache("standings.json", { standings: rows, updatedAt: nowIso });
+    await setSettings({ [`standings_updated_${league.id}`]: nowIso, standings_updated: nowIso });
   }
 }
 
-async function loadPublishedFixtures() {
+async function loadPublishedFixtures(league) {
   const cache = await readCache("fixtures.json");
-  return Array.isArray(cache?.fixtures) ? cache.fixtures : [];
+  const rows = Array.isArray(cache?.fixtures) ? cache.fixtures : [];
+  // Canonicalise on load: cached rows from older builds can carry a
+  // legacy spelling while fresh fetches use the canonical display name;
+  // merging the two spellings splits one club into two and the accuracy
+  // guards block the league.
+  return rows
+    .filter((r) => r.league === league.id)
+    .map((r) => ({ ...r, homeTeam: canonicalTeamName(r.homeTeam), awayTeam: canonicalTeamName(r.awayTeam) }));
 }
 
-async function loadStagingFixtures() {
-  const cache = await readCache("staging-fixtures.json");
-  return Array.isArray(cache?.fixtures) ? cache.fixtures : [];
+async function loadStagingFixtures(league) {
+  const cache = await readCache(`staging-fixtures-${league.id}.json`);
+  const rows = Array.isArray(cache?.fixtures) ? cache.fixtures : [];
+  return rows.map((r) => ({ ...r, homeTeam: canonicalTeamName(r.homeTeam), awayTeam: canonicalTeamName(r.awayTeam) }));
 }
 
-async function persistStaging(rows) {
+async function persistStaging(league, rows) {
   if (rows.length > 0) {
-    await writeCache("staging-fixtures.json", { fixtures: rows });
+    await writeCache(`staging-fixtures-${league.id}.json`, { fixtures: rows });
   } else {
-    await store().delete("staging-fixtures.json").catch(() => {});
+    await store().delete(`staging-fixtures-${league.id}.json`).catch(() => {});
   }
 }
 
-async function clearStaging() {
-  await store().delete("staging-fixtures.json").catch(() => {});
+async function clearStaging(league) {
+  await store().delete(`staging-fixtures-${league.id}.json`).catch(() => {});
 }
 
 /* ------------------------------------------------------------------ */
@@ -1163,25 +1786,28 @@ async function clearStaging() {
 export async function runNewsRefresh() {
   const nowIso = new Date().toISOString();
   await purgeChampionship();
-  const [news, transferNews, rumourItems, completedDeals] = await Promise.all([
-    collectNews().catch(() => []),
-    collectTransferNews().catch(() => []),
-    collectRumours().catch(() => []),
-    collectCompletedTransfers().catch(() => []),
-  ]);
+  const allCompleted = await collectAllCompletedDeals().catch(() => []);
   const updated = [];
   const failed = [];
-  if (news.length > 0) {
-    await publishNews(news, nowIso);
-    updated.push("news");
-  } else {
-    failed.push("news");
+  for (const league of LEAGUES) {
+    const [news, transferNews, rumourItems] = await Promise.all([
+      collectNews(league).catch(() => []),
+      collectTransferNews(league).catch(() => []),
+      collectRumours(league).catch(() => []),
+    ]);
+    const completedDeals = allCompleted.filter((d) => d.leagueIds.includes(league.id));
+    if (news.length > 0) {
+      await publishNews(league, news, nowIso);
+      updated.push(`news:${league.id}`);
+    } else {
+      failed.push(`news:${league.id}`);
+    }
+    const before = await readCache("transfers.json");
+    await publishTransfers(league, transferNews, rumourItems, completedDeals, nowIso);
+    const after = await readCache("transfers.json");
+    if ((after?.updatedAt ?? null) !== (before?.updatedAt ?? null)) updated.push(`transfers:${league.id}`);
+    else if (transferNews.length === 0 && rumourItems.length === 0 && completedDeals.length === 0) failed.push(`transfers:${league.id}`);
   }
-  const before = await readCache("transfers.json");
-  await publishTransfers(transferNews, rumourItems, completedDeals, nowIso);
-  const after = await readCache("transfers.json");
-  if ((after?.updatedAt ?? null) !== (before?.updatedAt ?? null)) updated.push("transfers");
-  else if (transferNews.length === 0 && rumourItems.length === 0 && completedDeals.length === 0) failed.push("transfers");
   return { updated, failed };
 }
 
@@ -1200,138 +1826,163 @@ export async function runFullRefresh() {
   await setSettings({ last_attempt_at: nowIso });
 
   const { fd: fdKey, af: afKey } = configuredKeys();
+  const roundBudget = { left: 200 };
+  const allCompleted = await collectAllCompletedDeals().catch(() => []);
+  let anyBlocked = false;
+  let anyData = false;
+  let plStatus = "verified";
+  let plChecksPassed = 0;
+  let plChecksTotal = 0;
+  let plPrimary = "TheSportsDB (working primary)";
 
-  /* Layer 1 — primary fetch. football-data.org when its key is set;
-     otherwise TheSportsDB round-by-round (the working primary),
-     recorded honestly. */
-  let primarySource = "TheSportsDB (working primary)";
-  let fixtures = [];
-  let primaryError = "";
-  if (fdKey) {
-    try {
-      fixtures = await collectFixturesFootballData(fdKey);
-      if (fixtures.length > 0) primarySource = "Football-Data.org";
-      else primaryError = "football-data.org returned no matches";
-    } catch (e) {
-      primaryError = e instanceof Error ? e.message : "football-data.org failed";
-    }
-  }
-  /* `staged` means the first sweep is still accumulating in the
-     staging cache: nothing is checked or published yet, and the
-     published cache stays as is. */
-  let staged = false;
-  let fromStaging = false;
-  if (fixtures.length === 0) {
-    const roundBudget = { left: 44 };
-    const published = await loadPublishedFixtures();
-    if (isCompleteSet(published)) {
-      const live = liveRoundsFor(published);
-      const res = await sweepRounds(season, published, live, roundBudget, deadlineAt).catch(
-        () => ({ rows: published, fetchedRounds: 0 }),
-      );
-      /* Rounds were due but every fetch failed: the source is
-         unreachable, which must read as a failed fetch (blocked,
-         cache kept), never as "nothing changed". */
-      fixtures = live.length > 0 && res.fetchedRounds === 0 ? [] : res.rows;
-    } else {
-      const base = await loadStagingFixtures();
-      const res = await sweepRounds(season, base, missingRoundsFor(base), roundBudget, deadlineAt).catch(
-        () => ({ rows: base, fetchedRounds: 0 }),
-      );
-      await persistStaging(res.rows);
-      if (isCompleteSet(res.rows)) {
-        fixtures = res.rows;
-        fromStaging = true;
-      } else {
-        staged = true;
-        fixtures = res.rows;
+  for (const league of LEAGUES) {
+    /* Layer 1 — primary fetch. football-data.org covers all seven
+       competitions on its free tier; otherwise TheSportsDB
+       round-by-round (the working primary), recorded honestly.
+       Champions League has no TheSportsDB coverage, so without a
+       football-data.org key it stays unpublished. */
+    let primarySource = "TheSportsDB (working primary)";
+    let fixtures = [];
+    let primaryError = "";
+    if (fdKey) {
+      try {
+        fixtures = await collectFixturesFootballData(fdKey, league);
+        if (fixtures.length > 0) primarySource = "Football-Data.org";
+        else primaryError = "football-data.org returned no matches";
+      } catch (e) {
+        primaryError = e instanceof Error ? e.message : "football-data.org failed";
       }
     }
-    if (fdKey) {
-      primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
+    /* `staged` means the first sweep is still accumulating in the
+       staging cache: nothing is checked or published yet, and the
+       published cache stays as is. */
+    let staged = false;
+    let fromStaging = false;
+    if (fixtures.length === 0 && league.tsdbId) {
+      const published = await loadPublishedFixtures(league);
+      if (isCompleteSet(published, league)) {
+        const live = liveRoundsFor(published);
+        const res = await sweepRounds(league, season, published, live, roundBudget, deadlineAt).catch(
+          () => ({ rows: published, fetchedRounds: 0 }),
+        );
+        /* Rounds were due but every fetch failed: the source is
+           unreachable, which must read as a failed fetch (blocked,
+           cache kept), never as "nothing changed". */
+        fixtures = live.length > 0 && res.fetchedRounds === 0 ? [] : res.rows;
+      } else {
+        const base = await loadStagingFixtures(league);
+        const res = await sweepRounds(league, season, base, missingRoundsFor(base, league), roundBudget, deadlineAt).catch(
+          () => ({ rows: base, fetchedRounds: 0 }),
+        );
+        await persistStaging(league, res.rows);
+        if (isCompleteSet(res.rows, league)) {
+          fixtures = res.rows;
+          fromStaging = true;
+        } else {
+          staged = true;
+          fixtures = res.rows;
+        }
+      }
+      if (fdKey) {
+        primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
+      }
+    } else if (fixtures.length === 0 && !league.tsdbId) {
+      primaryError =
+        "No TheSportsDB coverage for this competition — football-data.org key required";
     }
-  }
 
-  /* Layer 2b — API-Football cross-check, when its key is set. */
-  let external = null;
-  let crosscheckSource = "Recomputed table from fixtures";
-  if (afKey) {
-    external = await fetchApiFootballSummary(afKey);
-    crosscheckSource = external.ok
-      ? "API-Football + recomputed table"
-      : "Recomputed table from fixtures (API-Football unavailable)";
-  }
+    /* Layer 2b — API-Football cross-check, every league. */
+    let external = null;
+    let crosscheckSource = "Recomputed table from fixtures";
+    if (afKey) {
+      external = await fetchApiFootballSummary(afKey, league);
+      crosscheckSource = external.ok
+        ? "API-Football + recomputed table"
+        : "Recomputed table from fixtures (API-Football unavailable)";
+    }
 
-  const [news, transferNews, rumourItems, completedDeals] = await Promise.all([
-    collectNews().catch(() => []),
-    collectTransferNews().catch(() => []),
-    collectRumours().catch(() => []),
-    collectCompletedTransfers().catch(() => []),
-  ]);
-  const standings = fixtures.length > 0 ? computeStandings(fixtures) : [];
+    const [news, transferNews, rumourItems] = await Promise.all([
+      collectNews(league).catch(() => []),
+      collectTransferNews(league).catch(() => []),
+      collectRumours(league).catch(() => []),
+    ]);
+    const completedDeals = allCompleted.filter((d) => d.leagueIds.includes(league.id));
+    const standings = fixtures.length > 0 ? computeStandings(fixtures, league) : [];
 
-  /* Layers 3 + 4 — official club set and fail-closed guards. */
-  const checks = fixtures.length > 0 ? runAccuracyChecks(fixtures, standings, external) : [];
-  const criticalFailed = fixtures.length === 0 || checks.some((c) => c.critical && !c.passed);
-  const anyData = news.length > 0 || fixtures.length > 0;
-  const checksPassed = checks.filter((c) => c.passed).length;
-  let plStatus = "verified";
-  let anyBlocked = false;
+    /* Layers 3 + 4 — official club set and fail-closed guards. */
+    const checks = fixtures.length > 0 ? runAccuracyChecks(fixtures, standings, league, external) : [];
+    const criticalFailed = fixtures.length === 0 || checks.some((c) => c.critical && !c.passed);
+    if (news.length > 0 || fixtures.length > 0) anyData = true;
+    if (league.id === "premier-league") {
+      plPrimary = primarySource;
+      plChecksPassed = checks.filter((c) => c.passed).length;
+      plChecksTotal = checks.length;
+    }
 
-  /* News and transfers are independent of the fixture guards: each
-     non-empty list replaces its own cache either way. */
-  if (news.length > 0) await publishNews(news, nowIso);
-  await publishTransfers(transferNews, rumourItems, completedDeals, nowIso);
+    /* News and transfers are independent of the fixture guards: each
+       non-empty list replaces its own league's cache either way. */
+    if (news.length > 0) await publishNews(league, news, nowIso);
+    await publishTransfers(league, transferNews, rumourItems, completedDeals, nowIso);
 
-  if (staged) {
-    /* First sweep still accumulating: record the progress honestly
-       but do not flag blocked and do not touch the published cache.
-       The next refresh resumes the sweep. */
-    await recordRun({
-      startedAt, status: "blocked", primarySource, crosscheckSource,
-      fixtures, standings, checks, blockedOverwrite: false,
-    });
-    await setSettings({ [`accuracy_status_${LEAGUE.id}`]: "loading" });
-  } else if (criticalFailed) {
-    /* Fail-closed: the last verified fixtures/standings stay live.
-       A complete staged set that failed the checks is discarded —
-       it may have been fetched from a stale source cache, and
-       keeping it would block the league forever. */
-    if (fromStaging) await clearStaging();
-    anyBlocked = true;
-    plStatus = "blocked";
-    await recordRun({
-      startedAt, status: "blocked", primarySource, crosscheckSource,
-      fixtures, standings, checks, blockedOverwrite: fixtures.length > 0,
-    });
-    await setSettings({
-      [`accuracy_status_${LEAGUE.id}`]: "blocked",
-      accuracy_status: "blocked",
-      is_stale: "1",
-      primary_source: primarySource,
-      crosscheck_source: crosscheckSource,
-    });
-  } else {
+    if (staged) {
+      /* First sweep still accumulating: record the progress honestly
+         but do not flag blocked and do not touch the published cache.
+         The next refresh resumes the sweep. */
+      await recordRun({
+        startedAt, status: "blocked", primarySource, crosscheckSource,
+        fixtures, standings, checks, blockedOverwrite: false, league,
+      });
+      await setSettings({ [`accuracy_status_${league.id}`]: "loading" });
+      continue;
+    }
+
+    if (criticalFailed) {
+      /* Fail-closed for this league only: its last verified
+         fixtures/standings stay live; the other leagues are unaffected.
+         A complete staged set that failed the checks is discarded —
+         it may have been fetched from a stale source cache, and
+         keeping it would block the league forever. */
+      if (fromStaging) await clearStaging(league);
+      anyBlocked = true;
+      await recordRun({
+        startedAt, status: "blocked", primarySource, crosscheckSource,
+        fixtures, standings, checks, blockedOverwrite: fixtures.length > 0, league,
+      });
+      await setSettings({ [`accuracy_status_${league.id}`]: "blocked" });
+      if (league.id === "premier-league") {
+        plStatus = "blocked";
+        await setSettings({
+          accuracy_status: "blocked",
+          is_stale: "1",
+          primary_source: primarySource,
+          crosscheck_source: crosscheckSource,
+        });
+      }
+      continue;
+    }
+
     /* Staging is cleared BEFORE publishing: staged rows share event
        ids with the rows about to be published. */
-    await clearStaging();
-    await publishLeagueData(fixtures, standings, nowIso);
+    await clearStaging(league);
+    await publishLeagueData(league, fixtures, standings, nowIso);
     const status = checks.some((c) => !c.critical && !c.passed) ? "degraded" : "verified";
-    plStatus = status;
     await recordRun({
       startedAt, status, primarySource, crosscheckSource,
-      fixtures, standings, checks, blockedOverwrite: false,
+      fixtures, standings, checks, blockedOverwrite: false, league,
     });
-    const patch = {
-      [`accuracy_status_${LEAGUE.id}`]: status,
-      last_verified_at: nowIso,
-      accuracy_status: status,
-      is_stale: "0",
-      primary_source: primarySource,
-      crosscheck_source: crosscheckSource,
-    };
-    if (primaryError) patch.primary_note = primaryError;
-    await setSettings(patch);
+    await setSettings({ [`accuracy_status_${league.id}`]: status });
+    if (league.id === "premier-league") {
+      plStatus = status;
+      const patch = {
+        last_verified_at: nowIso,
+        accuracy_status: status,
+        is_stale: "0",
+        primary_source: primarySource,
+        crosscheck_source: crosscheckSource,
+      };
+      if (primaryError) patch.primary_note = primaryError;
+      await setSettings(patch);
+    }
   }
 
   if (!anyData) {
@@ -1357,10 +2008,10 @@ export async function runFullRefresh() {
     completed: Array.isArray(transfersCache?.completed) ? transfersCache.completed.length : 0,
     refreshed_at: nowIso,
     accuracy_status: anyBlocked ? "blocked" : plStatus,
-    checks_passed: checksPassed,
-    checks_total: checks.length,
+    checks_passed: plChecksPassed,
+    checks_total: plChecksTotal,
     blocked: anyBlocked,
-    primary_source: primarySource,
+    primary_source: plPrimary,
   };
 }
 

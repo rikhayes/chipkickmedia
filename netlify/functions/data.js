@@ -43,6 +43,7 @@
  */
 import {
   LEAGUE,
+  LEAGUES,
   OFFICIAL_TEAMS_DISPLAY,
   configuredKeys,
   mentionsTeam,
@@ -124,15 +125,16 @@ const articleOut = (r) => ({
 async function getNews(args) {
   const cache = await healCache("news.json", "news", runNewsRefresh);
   const settings = await readSettings();
-  const rows = (Array.isArray(cache?.articles) ? [...cache.articles] : []).sort(
-    (a, b) => b.publishedAt - a.publishedAt,
-  );
+  const league = typeof args?.league === "string" ? args.league : "";
+  const rows = (Array.isArray(cache?.articles) ? [...cache.articles] : [])
+    .filter((r) => !league || r.league === league)
+    .sort((a, b) => b.publishedAt - a.publishedAt);
   const team = typeof args?.team === "string" ? args.team.trim() : "";
   const filtered = team
     ? rows.filter((r) => mentionsTeam(`${r.headline} ${r.snippet}`, team))
     : rows;
   return {
-    articles: filtered.slice(0, 20).map(articleOut),
+    articles: filtered.slice(0, 30).map(articleOut),
     updated_at: settings.news_updated ?? settings[`news_updated_${LEAGUE.id}`] ?? null,
   };
 }
@@ -140,24 +142,28 @@ async function getNews(args) {
 async function getTeams() {
   const cache = await readCache("standings.json");
   const rows = Array.isArray(cache?.standings) ? cache.standings : [];
-  const cached = rows.map((r) => r.team).sort((a, b) => a.localeCompare(b));
   return {
-    leagues: [
-      {
-        id: LEAGUE.id,
-        label: LEAGUE.label,
-        teams: cached.length > 0 ? cached : [...LEAGUE.officialTeams].sort(),
-      },
-    ],
+    leagues: LEAGUES.map((league) => {
+      const cached = rows
+        .filter((r) => r.league === league.id)
+        .map((r) => r.team)
+        .sort((a, b) => a.localeCompare(b));
+      return {
+        id: league.id,
+        label: league.label,
+        teams: cached.length > 0 ? cached : [...league.officialTeams].sort(),
+      };
+    }),
   };
 }
 
-async function getFixtures() {
+async function getFixtures(args) {
   const cache = await healCache("fixtures.json", "fixtures", runFullRefresh);
   const settings = await readSettings();
-  const rows = (Array.isArray(cache?.fixtures) ? [...cache.fixtures] : []).sort(
-    (a, b) => a.round - b.round || a.kickoffUtc.localeCompare(b.kickoffUtc),
-  );
+  const league = typeof args?.league === "string" ? args.league : LEAGUE.id;
+  const rows = (Array.isArray(cache?.fixtures) ? [...cache.fixtures] : [])
+    .filter((r) => r.league === league)
+    .sort((a, b) => a.round - b.round || a.kickoffUtc.localeCompare(b.kickoffUtc));
   return {
     fixtures: rows.map((r) => ({
       id: r.id,
@@ -171,16 +177,17 @@ async function getFixtures() {
       home_score: r.homeScore,
       away_score: r.awayScore,
     })),
-    updated_at: settings[`fixtures_updated_${LEAGUE.id}`] ?? settings.fixtures_updated ?? null,
+    updated_at: settings[`fixtures_updated_${league}`] ?? settings.fixtures_updated ?? null,
   };
 }
 
-async function getStandings() {
+async function getStandings(args) {
   const cache = await healCache("standings.json", "fixtures", runFullRefresh);
   const settings = await readSettings();
-  const rows = (Array.isArray(cache?.standings) ? [...cache.standings] : []).sort(
-    (a, b) => a.rank - b.rank,
-  );
+  const league = typeof args?.league === "string" ? args.league : LEAGUE.id;
+  const rows = (Array.isArray(cache?.standings) ? [...cache.standings] : [])
+    .filter((r) => r.league === league)
+    .sort((a, b) => a.rank - b.rank);
   return {
     standings: rows.map((r) => ({
       rank: r.rank,
@@ -197,22 +204,47 @@ async function getStandings() {
       form: r.form,
       zone: r.zone,
     })),
-    updated_at: settings[`standings_updated_${LEAGUE.id}`] ?? settings.standings_updated ?? null,
+    updated_at: settings[`standings_updated_${league}`] ?? settings.standings_updated ?? null,
   };
 }
 
 async function getTransfers() {
+  // One combined all-league tracker — Transfers never filters by
+  // league. Rows are stored per league (the same story can land in
+  // several leagues' caches), so reads merge every league and dedupe:
+  // news/rumours by article URL, completed deals by player+clubs+date.
   const cache = await healCache("transfers.json", "news", runNewsRefresh);
   const settings = await readSettings();
-  const news = (Array.isArray(cache?.news) ? [...cache.news] : [])
-    .sort((a, b) => b.publishedAt - a.publishedAt)
-    .slice(0, 20);
-  const rumours = (Array.isArray(cache?.rumours) ? [...cache.rumours] : [])
-    .sort((a, b) => b.publishedAt - a.publishedAt)
-    .slice(0, 20);
-  const completed = (Array.isArray(cache?.completed) ? [...cache.completed] : [])
-    .sort((a, b) => String(b.dealDateIso ?? "").localeCompare(String(a.dealDateIso ?? "")))
-    .slice(0, 80);
+  const dedupe = (rows, keyOf) => {
+    const seen = new Set();
+    return rows.filter((r) => {
+      const key = keyOf(r);
+      return seen.has(key) ? false : (seen.add(key), true);
+    });
+  };
+  const news = dedupe(
+    (Array.isArray(cache?.news) ? [...cache.news] : []).sort(
+      (a, b) => b.publishedAt - a.publishedAt,
+    ),
+    (r) => r.url,
+  ).slice(0, 30);
+  const rumours = dedupe(
+    (Array.isArray(cache?.rumours) ? [...cache.rumours] : []).sort(
+      (a, b) => b.publishedAt - a.publishedAt,
+    ),
+    (r) => r.url,
+  ).slice(0, 30);
+  const completed = dedupe(
+    (Array.isArray(cache?.completed) ? [...cache.completed] : []).sort((a, b) =>
+      String(b.dealDateIso ?? "").localeCompare(String(a.dealDateIso ?? "")),
+    ),
+    (r) => `${r.player}|${r.fromClub}|${r.toClub}|${r.dealDate}`,
+  ).slice(0, 80);
+  const updatedStamps = Object.keys(settings)
+    .filter((k) => k === "transfers_updated" || k.startsWith("transfers_updated_"))
+    .map((k) => settings[k])
+    .filter((v) => typeof v === "string")
+    .sort();
   return {
     news: news.map(articleOut),
     rumours: rumours.map((r) => ({ ...articleOut(r), reported_by: r.reportedBy })),
@@ -225,7 +257,7 @@ async function getTransfers() {
       deal_date: r.dealDate,
       source_url: r.sourceUrl,
     })),
-    updated_at: settings[`transfers_updated_${LEAGUE.id}`] ?? settings.transfers_updated ?? null,
+    updated_at: updatedStamps[updatedStamps.length - 1] ?? null,
   };
 }
 
@@ -246,15 +278,17 @@ async function setFollowedTeam(args) {
   return { ok: true, team };
 }
 
-async function loadCachedFixturesAndStandings() {
+async function loadCachedFixturesAndStandings(leagueId) {
   const [fixturesCache, standingsCache] = await Promise.all([
     readCache("fixtures.json"),
     readCache("standings.json"),
   ]);
-  const fixtures = Array.isArray(fixturesCache?.fixtures) ? fixturesCache.fixtures : [];
-  const standings = (Array.isArray(standingsCache?.standings) ? [...standingsCache.standings] : []).sort(
-    (a, b) => a.rank - b.rank,
+  const fixtures = (Array.isArray(fixturesCache?.fixtures) ? fixturesCache.fixtures : []).filter(
+    (r) => !leagueId || r.league === leagueId,
   );
+  const standings = (Array.isArray(standingsCache?.standings) ? [...standingsCache.standings] : [])
+    .filter((r) => !leagueId || r.league === leagueId)
+    .sort((a, b) => a.rank - b.rank);
   return { fixtures, standings };
 }
 
@@ -266,9 +300,10 @@ async function getAccuracyStatus() {
      cache so there is a real verdict on the data already live.
      (refreshData validates on each run.) */
   if (runs.length === 0) {
-    const { fixtures, standings } = await loadCachedFixturesAndStandings();
-    if (fixtures.length > 0) {
-      const checks = runAccuracyChecks(fixtures, standings, null);
+    for (const league of LEAGUES) {
+      const { fixtures, standings } = await loadCachedFixturesAndStandings(league.id);
+      if (fixtures.length === 0) continue;
+      const checks = runAccuracyChecks(fixtures, standings, league, null);
       const criticalFailed = checks.some((c) => c.critical && !c.passed);
       const primary = settings.primary_source ?? "TheSportsDB (working primary)";
       await recordRun({
@@ -280,14 +315,15 @@ async function getAccuracyStatus() {
         standings,
         checks,
         blockedOverwrite: false,
+        league,
       });
-      if (!criticalFailed) {
+      if (league.id === LEAGUE.id && !criticalFailed) {
         settings.accuracy_status = "verified";
         settings.last_verified_at = new Date().toISOString();
         await writeSettings(settings);
       }
-      runs = await readRuns();
     }
+    runs = await readRuns();
   }
 
   const latest = runs[0] ? runToOut(runs[0]) : null;
@@ -312,32 +348,41 @@ async function getAccuracyStatus() {
 async function runValidation() {
   const settings = await readSettings();
   const primary = settings.primary_source ?? "TheSportsDB (working primary)";
-  const { fixtures, standings } = await loadCachedFixturesAndStandings();
-  const checks = runAccuracyChecks(fixtures, standings, null);
-  const criticalFailed = checks.some((c) => c.critical && !c.passed);
-  const status = criticalFailed ? "blocked" : "verified";
-  const run = await recordRun({
-    startedAt: new Date().toISOString(),
-    status,
-    primarySource: primary,
-    crosscheckSource: "Recomputed table from fixtures",
-    fixtures,
-    standings,
-    checks,
-    blockedOverwrite: false,
-  });
-  const patch = { [`accuracy_status_${LEAGUE.id}`]: status };
-  if (!criticalFailed) {
-    patch.accuracy_status = "verified";
-    patch.last_verified_at = new Date().toISOString();
-    patch.is_stale = "0";
-  } else {
-    patch.accuracy_status = "blocked";
-    patch.is_stale = "1";
+  let plRun = null;
+  let plStatus = "verified";
+  for (const league of LEAGUES) {
+    const { fixtures, standings } = await loadCachedFixturesAndStandings(league.id);
+    const checks = runAccuracyChecks(fixtures, standings, league, null);
+    const criticalFailed = checks.some((c) => c.critical && !c.passed);
+    const status = criticalFailed ? "blocked" : "verified";
+    const run = await recordRun({
+      startedAt: new Date().toISOString(),
+      status,
+      primarySource: primary,
+      crosscheckSource: "Recomputed table from fixtures",
+      fixtures,
+      standings,
+      checks,
+      blockedOverwrite: false,
+      league,
+    });
+    const patch = { [`accuracy_status_${league.id}`]: status };
+    if (league.id === LEAGUE.id) {
+      plRun = run;
+      plStatus = status;
+      if (!criticalFailed) {
+        patch.accuracy_status = "verified";
+        patch.last_verified_at = new Date().toISOString();
+        patch.is_stale = "0";
+      } else {
+        patch.accuracy_status = "blocked";
+        patch.is_stale = "1";
+      }
+    }
+    Object.assign(settings, patch);
   }
-  Object.assign(settings, patch);
   await writeSettings(settings);
-  return { run, status };
+  return { run: plRun, status: plStatus };
 }
 
 export default async (req) => {

@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   ArrowRight,
   CalendarDays,
+  Headphones,
   Menu,
   Newspaper,
   Search,
@@ -20,6 +21,109 @@ type CompletedDeal = ApiResponse<typeof api, "getTransfers">["completed"][number
 
 type Tab = "news" | "fixtures" | "transfers";
 type LeagueTeams = ApiResponse<typeof api, "getTeams">["leagues"][number];
+
+// The seven leagues, Premier League first / default. The filter choice is
+// shared: Fixtures, Results, Standings and Transfers all follow it.
+type LeagueId =
+  | "premier-league"
+  | "la-liga"
+  | "serie-a"
+  | "bundesliga"
+  | "ligue-1"
+  | "primeira-liga"
+  | "champions-league";
+
+const LEAGUES: { id: LeagueId; label: string }[] = [
+  { id: "premier-league", label: "Premier League" },
+  { id: "la-liga", label: "La Liga" },
+  { id: "serie-a", label: "Serie A" },
+  { id: "bundesliga", label: "Bundesliga" },
+  { id: "ligue-1", label: "Ligue 1" },
+  { id: "primeira-liga", label: "Primeira Liga" },
+  { id: "champions-league", label: "Champions League" },
+];
+
+function leagueLabel(id: string): string {
+  return LEAGUES.find((l) => l.id === id)?.label ?? "Premier League";
+}
+
+type FixturesMode = "fixtures" | "results" | "standings";
+type TransfersMode = "news" | "rumours" | "completed";
+
+// ---------------------------------------------------------------------------
+// View-state persistence — a refresh must never throw the user back to
+// News. The app's own background refresh only refetches data (it never
+// touches view state), and the footer tab, both sub-tabs, the selected
+// league, the News team filter and the scroll position are saved to
+// localStorage as the user moves around and restored on load. So a
+// browser reload, a pull-to-refresh or the webview reopening the page
+// lands the user exactly where they were, with fresh data in place.
+// ---------------------------------------------------------------------------
+
+const VIEW_STATE_KEY = "chipkick:view-state:v1";
+
+interface ViewState {
+  tab: Tab;
+  league: LeagueId;
+  fixturesMode: FixturesMode;
+  transfersMode: TransfersMode;
+  newsTeam: string | null;
+  scrollByView: Record<string, number>;
+}
+
+const DEFAULT_VIEW_STATE: ViewState = {
+  tab: "news",
+  league: "premier-league",
+  fixturesMode: "fixtures",
+  transfersMode: "news",
+  newsTeam: null,
+  scrollByView: {},
+};
+
+function isTabValue(v: unknown): v is Tab {
+  return v === "news" || v === "fixtures" || v === "transfers";
+}
+function isLeagueValue(v: unknown): v is LeagueId {
+  return typeof v === "string" && LEAGUES.some((l) => l.id === v);
+}
+function isFixturesModeValue(v: unknown): v is FixturesMode {
+  return v === "fixtures" || v === "results" || v === "standings";
+}
+function isTransfersModeValue(v: unknown): v is TransfersMode {
+  return v === "news" || v === "rumours" || v === "completed";
+}
+
+function loadViewState(): ViewState {
+  try {
+    const raw = window.localStorage.getItem(VIEW_STATE_KEY);
+    if (!raw) return DEFAULT_VIEW_STATE;
+    const parsed = JSON.parse(raw) as Partial<ViewState>;
+    const scrollByView: Record<string, number> = {};
+    if (parsed.scrollByView && typeof parsed.scrollByView === "object") {
+      for (const [k, v] of Object.entries(parsed.scrollByView)) {
+        if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+          scrollByView[k] = v;
+        }
+      }
+    }
+    return {
+      tab: isTabValue(parsed.tab) ? parsed.tab : DEFAULT_VIEW_STATE.tab,
+      league: isLeagueValue(parsed.league)
+        ? parsed.league
+        : DEFAULT_VIEW_STATE.league,
+      fixturesMode: isFixturesModeValue(parsed.fixturesMode)
+        ? parsed.fixturesMode
+        : DEFAULT_VIEW_STATE.fixturesMode,
+      transfersMode: isTransfersModeValue(parsed.transfersMode)
+        ? parsed.transfersMode
+        : DEFAULT_VIEW_STATE.transfersMode,
+      newsTeam: typeof parsed.newsTeam === "string" ? parsed.newsTeam : null,
+      scrollByView,
+    };
+  } catch {
+    return DEFAULT_VIEW_STATE;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
@@ -123,6 +227,16 @@ const NAME_ALIASES: Record<string, string> = {
   "man united": "manchester united",
   spurs: "tottenham",
   "barca": "barcelona",
+  "athletic bilbao": "athletic club bilbao",
+  "deportivo de a coruna": "deportivo la coruna",
+  "espanyol": "rcd espanyol",
+  "racing de santander": "racing santander",
+  "nacional de madeira": "nacional",
+  "vitoria de guimaraes": "vitoria guimaraes",
+  "stuttgart": "vfb stuttgart",
+  "mainz": "mainz 05",
+  "elversberg": "sv elversberg",
+  "paderborn": "sc paderborn",
 };
 
 function normaliseClubName(name: string): string {
@@ -363,10 +477,10 @@ function ArticleRow({ article }: { article: Article }) {
   );
 }
 
-// Searchable team filter for News — Premier League clubs only (20).
-// Type to search, tap a club and News becomes a tailored feed of stories
-// about that club only; Clear returns to all news. Filtering happens
-// server-side (getNews with `team`).
+// Searchable team filter for News — every club in all seven leagues,
+// grouped by league. Type to search, tap a club and News becomes a
+// tailored feed of stories about that club only; Clear returns to all
+// news. Filtering happens server-side (getNews with `team`).
 function TeamFilter({
   leagues,
   selected,
@@ -381,14 +495,19 @@ function TeamFilter({
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const q = query.trim().toLowerCase();
-  const allTeams = leagues.flatMap((l) => l.teams);
-  // Premier League only — dedupe and keep the 20 PL clubs.
-  const plTeams = [...new Set(allTeams)].filter(
-    (team) => q === "" || team.toLowerCase().includes(q),
-  );
-  const groups = plTeams.length > 0 ? [{ id: "premier-league", label: "Premier League", teams: plTeams }] : [];
+  const groups = leagues
+    .map((l) => ({
+      id: l.id,
+      label: l.label,
+      teams: [...new Set(l.teams)].filter(
+        (team) => q === "" || team.toLowerCase().includes(q),
+      ),
+    }))
+    .filter((g) => g.teams.length > 0);
 
   if (selected) {
+    const selectedLeague =
+      leagues.find((l) => l.teams.includes(selected))?.label ?? "";
     return (
       <div className="mb-4 flex items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
         <TeamAvatar name={selected} size={30} />
@@ -397,7 +516,7 @@ function TeamFilter({
             {selected}
           </span>
           <span className="block text-xs text-[var(--dim)]">
-            Premier League news only
+            {selectedLeague ? `${selectedLeague} news only` : "News only"}
           </span>
         </span>
         <button
@@ -472,6 +591,44 @@ function TeamFilter({
           )}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+// League filter — one shared choice for Fixtures, Results, Standings
+// and Transfers. Premier League first / default.
+function LeagueFilter({
+  selected,
+  onSelect,
+}: {
+  selected: LeagueId;
+  onSelect: (league: LeagueId) => void;
+}) {
+  return (
+    <div
+      role="tablist"
+      aria-label="Choose a league"
+      className="mb-4 flex gap-1.5 overflow-x-auto pb-1"
+    >
+      {LEAGUES.map((l) => {
+        const active = selected === l.id;
+        return (
+          <button
+            key={l.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onSelect(l.id)}
+            className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap sm:text-[13px] ${
+              active
+                ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
+            }`}
+          >
+            {l.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -579,10 +736,16 @@ function FixturesView({
   fixtures,
   followed,
   mode,
+  league,
+  loading,
+  onRetry,
 }: {
   fixtures: Fixture[];
   followed: string;
   mode: "upcoming" | "results";
+  league: LeagueId;
+  loading: boolean;
+  onRetry: () => void;
 }) {
   const upcoming = fixtures
     .filter((f) => f.home_score == null)
@@ -602,11 +765,26 @@ function FixturesView({
   return (
     <div className="mx-auto w-full max-w-xl">
       {list.length === 0 ? (
-        <p className="py-12 text-center text-sm text-[var(--dim)]">
-          {mode === "upcoming"
-            ? "No upcoming fixtures loaded yet — the app refreshes itself, check back shortly."
-            : "No results loaded yet — the app refreshes itself, check back shortly."}
-        </p>
+        loading ? (
+          <p className="py-12 text-center text-sm text-[var(--dim)]">
+            Loading {leagueLabel(league)} fixtures…
+          </p>
+        ) : (
+          <div className="py-12 text-center">
+            <p className="text-sm text-[var(--dim)]">
+              {mode === "upcoming"
+                ? `No upcoming ${leagueLabel(league)} fixtures loaded yet.`
+                : `No ${leagueLabel(league)} results loaded yet.`}
+            </p>
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-4 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+            >
+              Try again
+            </button>
+          </div>
+        )
       ) : (
         [...groups.entries()].map(([round, matches]) => (
           <section key={round} className="mb-5">
@@ -617,7 +795,7 @@ function FixturesView({
                   className="inline-block h-4 w-1 rounded-full"
                   style={{ background: "var(--accent)" }}
                 />
-                Round {round}
+                {league === "champions-league" ? `Matchday ${round}` : `Round ${round}`}
               </span>
               {mode === "upcoming" && matches[0] ? (
                 <span className="text-xs font-sans font-normal text-[var(--dim)]">
@@ -643,6 +821,9 @@ function FixturesView({
 
 function zoneColor(zone: string): string | null {
   const z = zone.toLowerCase();
+  if (z.includes("round of 16")) return "var(--accent)";
+  if (z.includes("knockout")) return "var(--border)";
+  if (z.includes("eliminated")) return "var(--loss)";
   if (z.includes("champions league")) return "var(--accent)";
   if (z.includes("europa league")) return "var(--border)";
   if (z.includes("conference")) return "var(--dim)";
@@ -679,34 +860,70 @@ function StandingsView({
   standings,
   followed,
   updatedAt,
+  league,
+  loading,
+  onRetry,
 }: {
   standings: Standing[];
   followed: string;
   updatedAt: string | null;
+  league: LeagueId;
+  loading: boolean;
+  onRetry: () => void;
 }) {
   if (standings.length === 0) {
+    if (loading) {
+      return (
+        <p className="py-12 text-center text-sm text-[var(--dim)]">
+          Loading the {leagueLabel(league)} table…
+        </p>
+      );
+    }
     return (
-      <p className="py-12 text-center text-sm text-[var(--dim)]">
-        The table hasn't loaded yet — the app refreshes itself, check back
-        shortly.
-      </p>
+      <div className="py-12 text-center">
+        <p className="text-sm text-[var(--dim)]">
+          The {leagueLabel(league)} table hasn't loaded yet.
+        </p>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="mt-4 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+        >
+          Try again
+        </button>
+      </div>
     );
+  }
+  // Legend from the zones actually present in this league's table, in
+  // rank order — each league qualifies for different competitions.
+  const legend: { label: string; color: string }[] = [];
+  for (const s of standings) {
+    if (!s.zone) continue;
+    const color = zoneColor(s.zone);
+    if (!color) continue;
+    if (!legend.some((l) => l.label === s.zone)) {
+      legend.push({ label: s.zone, color });
+    }
   }
   return (
     <div>
-      <div className="overflow-hidden rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)]">
-        <table className="w-full border-collapse text-sm">
+      {/* P / W / D / L / Pts are visible by default; slide sideways for
+          GD / GF / GA / Form. */}
+      <div className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)]">
+        <table className="w-full min-w-[36rem] border-collapse text-sm">
           <thead>
             <tr className="border-b border-[var(--border-soft)] text-left text-xs text-[var(--dim)]">
               <th scope="col" className="py-2 pl-3 pr-1 font-medium">#</th>
               <th scope="col" className="py-2 pr-2 font-medium">Team</th>
               <th scope="col" className="w-8 py-2 text-center font-medium">P</th>
-              <th scope="col" className="hidden w-8 py-2 text-center font-medium sm:table-cell">W</th>
-              <th scope="col" className="hidden w-8 py-2 text-center font-medium sm:table-cell">D</th>
-              <th scope="col" className="hidden w-8 py-2 text-center font-medium sm:table-cell">L</th>
-              <th scope="col" className="w-10 py-2 text-center font-medium">GD</th>
+              <th scope="col" className="w-8 py-2 text-center font-medium">W</th>
+              <th scope="col" className="w-8 py-2 text-center font-medium">D</th>
+              <th scope="col" className="w-8 py-2 text-center font-medium">L</th>
               <th scope="col" className="w-9 py-2 text-center font-medium">Pts</th>
-              <th scope="col" className="hidden py-2 pr-3 font-medium md:table-cell">Form</th>
+              <th scope="col" className="w-10 py-2 text-center font-medium">GD</th>
+              <th scope="col" className="w-10 py-2 text-center font-medium">GF</th>
+              <th scope="col" className="w-10 py-2 text-center font-medium">GA</th>
+              <th scope="col" className="py-2 pr-3 font-medium">Form</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-soft)]">
@@ -728,20 +945,22 @@ function StandingsView({
                   <td className="py-2 pr-2">
                     <span className="flex items-center gap-2">
                       <TeamAvatar name={s.team} size={30} />
-                      <span className={mine ? "font-bold text-[var(--accent)]" : "text-[var(--text)]"}>
+                      <span className={`whitespace-nowrap ${mine ? "font-bold text-[var(--accent)]" : "text-[var(--text)]"}`}>
                         {s.team}
                       </span>
                     </span>
                   </td>
                   <td className="py-2 text-center text-[var(--dim)]">{s.played}</td>
-                  <td className="hidden py-2 text-center text-[var(--dim)] sm:table-cell">{s.won}</td>
-                  <td className="hidden py-2 text-center text-[var(--dim)] sm:table-cell">{s.drawn}</td>
-                  <td className="hidden py-2 text-center text-[var(--dim)] sm:table-cell">{s.lost}</td>
+                  <td className="py-2 text-center text-[var(--dim)]">{s.won}</td>
+                  <td className="py-2 text-center text-[var(--dim)]">{s.drawn}</td>
+                  <td className="py-2 text-center text-[var(--dim)]">{s.lost}</td>
+                  <td className="py-2 text-center font-bold text-[var(--text)]">{s.points}</td>
                   <td className="py-2 text-center text-[var(--dim)]">
                     {s.goal_difference > 0 ? `+${s.goal_difference}` : s.goal_difference}
                   </td>
-                  <td className="py-2 text-center font-bold text-[var(--text)]">{s.points}</td>
-                  <td className="hidden py-2 pr-3 md:table-cell">
+                  <td className="py-2 text-center text-[var(--dim)]">{s.goals_for}</td>
+                  <td className="py-2 text-center text-[var(--dim)]">{s.goals_against}</td>
+                  <td className="py-2 pr-3">
                     <FormDots form={s.form} />
                   </td>
                 </tr>
@@ -750,11 +969,16 @@ function StandingsView({
           </tbody>
         </table>
       </div>
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--dim)]">
-        <span><span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ background: "var(--accent)" }} />Champions League</span>
-        <span><span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ background: "var(--border)" }} />Europa League</span>
-        <span><span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ background: "var(--loss)" }} />Relegation</span>
-      </div>
+      {legend.length > 0 ? (
+        <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--dim)]">
+          {legend.map((l) => (
+            <span key={l.label}>
+              <span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ background: l.color }} />
+              {l.label}
+            </span>
+          ))}
+        </div>
+      ) : null}
       {updatedAt ? (
         <p className="mt-2 text-xs text-[var(--dim)]">
           Table updated{" "}
@@ -783,13 +1007,26 @@ function FixturesTabView({
   standings,
   followed,
   standingsUpdatedAt,
+  league,
+  onLeagueChange,
+  mode,
+  onModeChange,
+  loading,
+  onRetry,
 }: {
   fixtures: Fixture[];
   standings: Standing[];
   followed: string;
   standingsUpdatedAt: string | null;
+  league: LeagueId;
+  onLeagueChange: (league: LeagueId) => void;
+  // Sub-tab lives in App state (persisted), so a data refresh or a tab
+  // switch away and back never resets it to "Fixtures".
+  mode: FixturesMode;
+  onModeChange: (mode: FixturesMode) => void;
+  loading: boolean;
+  onRetry: () => void;
 }) {
-  const [mode, setMode] = useState<"fixtures" | "results" | "standings">("fixtures");
   const modes = [
     { id: "fixtures", label: "Fixtures" },
     { id: "results", label: "Results" },
@@ -797,6 +1034,7 @@ function FixturesTabView({
   ] as const;
   return (
     <div>
+      <LeagueFilter selected={league} onSelect={onLeagueChange} />
       <div
         role="tablist"
         aria-label="Fixtures, results or standings"
@@ -807,7 +1045,7 @@ function FixturesTabView({
             key={m.id}
             role="tab"
             aria-selected={mode === m.id}
-            onClick={() => setMode(m.id)}
+            onClick={() => onModeChange(m.id)}
             className={`rounded-md px-1 py-2 text-[12px] font-semibold sm:text-sm ${
               mode === m.id
                 ? "bg-[var(--accent)] text-[var(--on-accent)]"
@@ -823,12 +1061,18 @@ function FixturesTabView({
           standings={standings}
           followed={followed}
           updatedAt={standingsUpdatedAt}
+          league={league}
+          loading={loading}
+          onRetry={onRetry}
         />
       ) : (
         <FixturesView
           fixtures={fixtures}
           followed={followed}
           mode={mode === "fixtures" ? "upcoming" : "results"}
+          league={league}
+          loading={loading}
+          onRetry={onRetry}
         />
       )}
     </div>
@@ -967,12 +1211,17 @@ function TransfersView({
   news,
   rumours,
   completed,
+  mode,
+  onModeChange,
 }: {
   news: Article[];
   rumours: Rumour[];
   completed: CompletedDeal[];
+  // Sub-tab lives in App state (persisted), so a data refresh or a tab
+  // switch away and back never resets it to "Transfer News".
+  mode: TransfersMode;
+  onModeChange: (mode: TransfersMode) => void;
 }) {
-  const [mode, setMode] = useState<"news" | "rumours" | "completed">("news");
   const modes = [
     { id: "news", label: "Transfer News" },
     { id: "rumours", label: "Rumours" },
@@ -980,6 +1229,17 @@ function TransfersView({
   ] as const;
   return (
     <div>
+      {/* One combined tracker for every league — no league picker here
+          by design. The header makes that clear up front. */}
+      <div className="mb-4 text-center">
+        <h2 className="font-serif text-2xl font-bold text-[var(--text)]">
+          The Transfer Tracker
+        </h2>
+        <p className="mx-auto mt-1 max-w-md text-sm leading-relaxed text-[var(--dim)]">
+          Every league, one list — confirmed moves, rumours and done
+          deals from across all seven competitions, newest first.
+        </p>
+      </div>
       <WindowCountdown />
       <div
         role="tablist"
@@ -991,7 +1251,7 @@ function TransfersView({
             key={m.id}
             role="tab"
             aria-selected={mode === m.id}
-            onClick={() => setMode(m.id)}
+            onClick={() => onModeChange(m.id)}
             className={`rounded-md px-1 py-2 text-[12px] font-semibold sm:text-sm ${
               mode === m.id
                 ? "bg-[var(--accent)] text-[var(--on-accent)]"
@@ -1009,7 +1269,7 @@ function TransfersView({
             <p className="font-serif text-xl text-[var(--text)]">No confirmed transfer news</p>
             <p className="mx-auto mt-2 max-w-xs text-sm text-[var(--dim)]">
               Nothing confirmed has been reported by the allowlisted
-              sources for the Premier League right now. Confirmed
+              sources across any league right now. Confirmed
               deals and agreed moves will land here — rumours stay in the
               Rumours tab.
             </p>
@@ -1028,9 +1288,9 @@ function TransfersView({
           <div className="py-14 text-center">
             <p className="font-serif text-xl text-[var(--text)]">No rumours doing the rounds</p>
             <p className="mx-auto mt-2 max-w-xs text-sm text-[var(--dim)]">
-              No transfer rumours from the gossip columns right now. When
-              they appear, every one is labelled RUMOUR with who reported
-              it — never presented as fact.
+              No transfer rumours from the gossip columns
+              right now, in any league. When they appear, every one is labelled RUMOUR
+              with who reported it — never presented as fact.
             </p>
           </div>
         ) : (
@@ -1053,7 +1313,7 @@ function TransfersView({
           <div className="py-14 text-center">
             <p className="font-serif text-xl text-[var(--text)]">No completed transfers listed</p>
             <p className="mx-auto mt-2 max-w-xs text-sm text-[var(--dim)]">
-              BBC Sport's done-deals list has no Premier League deals
+              BBC Sport's done-deals list has no deals
               to show right now. Done deals only here — no rumours, no
               speculation.
             </p>
@@ -1076,7 +1336,8 @@ function TransfersView({
                 >
                   BBC Sport
                 </a>{" "}
-                — fees shown exactly as reported there.
+                — deals from every league in the tracker
+                , fees shown exactly as reported there.
               </p>
             ) : null}
           </div>
@@ -1095,11 +1356,98 @@ function TransfersView({
 // ---------------------------------------------------------------------------
 
 export function App() {
-  const [tab, setTab] = useState<Tab>("news");
+  // View state is restored from localStorage on load and saved on every
+  // change, so no kind of refresh — the app's background refresh, a
+  // browser reload, pull-to-refresh — can revert the user to News.
+  const [initialView] = useState<ViewState>(loadViewState);
+  const [tab, setTab] = useState<Tab>(initialView.tab);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [newsTeam, setNewsTeam] = useState<string | null>(null);
+  const [menuSection, setMenuSection] = useState<"how" | "about" | null>(null);
+  const [podcastNote, setPodcastNote] = useState(false);
+  const [newsTeam, setNewsTeam] = useState<string | null>(initialView.newsTeam);
+  // The league choice belongs to the Fixtures tab only: Fixtures,
+  // Results and Standings follow it. Transfers is a combined
+  // all-league tracker and never filters by league.
+  // Premier League first / default.
+  const [league, setLeague] = useState<LeagueId>(initialView.league);
+  const [fixturesMode, setFixturesMode] = useState<FixturesMode>(
+    initialView.fixturesMode,
+  );
+  const [transfersMode, setTransfersMode] = useState<TransfersMode>(
+    initialView.transfersMode,
+  );
   const queryClient = useQueryClient();
   const autoRefreshed = useRef(false);
+  const emptyRetries = useRef(0);
+
+  // --- Persist the view + track scroll, restore scroll per view -------
+  const scrollByView = useRef<Record<string, number>>({
+    ...initialView.scrollByView,
+  });
+  const viewStateRef = useRef({ tab, league, fixturesMode, transfersMode, newsTeam });
+  viewStateRef.current = { tab, league, fixturesMode, transfersMode, newsTeam };
+  const viewKey =
+    tab === "fixtures"
+      ? `fixtures:${league}:${fixturesMode}`
+      : tab === "transfers"
+        ? `transfers:${transfersMode}`
+        : `news:${newsTeam ?? "all"}`;
+  const viewKeyRef = useRef(viewKey);
+  viewKeyRef.current = viewKey;
+  const suppressScrollSave = useRef(false);
+
+  const writeStoredViewState = () => {
+    try {
+      const s = viewStateRef.current;
+      window.localStorage.setItem(
+        VIEW_STATE_KEY,
+        JSON.stringify({ ...s, scrollByView: scrollByView.current }),
+      );
+    } catch {
+      // Storage unavailable (private mode, webview limits) — the
+      // in-memory state still keeps the view steady during the session.
+    }
+  };
+
+  // Save whenever any part of the view changes.
+  useEffect(() => {
+    writeStoredViewState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, league, fixturesMode, transfersMode, newsTeam]);
+
+  // Record the scroll position for the current view as the user scrolls,
+  // and make sure the latest position is saved before the page goes away.
+  useEffect(() => {
+    let raf = 0;
+    const onScroll = () => {
+      if (suppressScrollSave.current) return;
+      scrollByView.current[viewKeyRef.current] = window.scrollY;
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        writeStoredViewState();
+      });
+    };
+    const onHide = () => {
+      if (!suppressScrollSave.current) {
+        scrollByView.current[viewKeyRef.current] = window.scrollY;
+      }
+      writeStoredViewState();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") onHide();
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("beforeunload", onHide);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("beforeunload", onHide);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (raf) cancelAnimationFrame(raf);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const news = useQuery({
     queryKey: ["news", newsTeam ?? "all"],
@@ -1107,17 +1455,19 @@ export function App() {
       newsTeam ? await api.getNews({ team: newsTeam }) : await api.getNews({}),
   });
   const fixturesQ = useQuery({
-    queryKey: ["fixtures"],
-    queryFn: () => api.getFixtures({}),
+    queryKey: ["fixtures", league],
+    queryFn: () => api.getFixtures({ league }),
   });
   const standingsQ = useQuery({
-    queryKey: ["standings"],
-    queryFn: () => api.getStandings({}),
+    queryKey: ["standings", league],
+    queryFn: () => api.getStandings({ league }),
   });
   const followedQ = useQuery({
     queryKey: ["followed-team"],
     queryFn: () => api.getFollowedTeam({}),
   });
+  // Transfers is one combined all-league tracker — it never follows
+  // the league choice, so its query is not keyed by league.
   const transfersQ = useQuery({
     queryKey: ["transfers"],
     queryFn: () => api.getTransfers({}),
@@ -1127,6 +1477,9 @@ export function App() {
     queryFn: () => api.getTeams({}),
   });
 
+  // Background data refresh only. On success it invalidates the queries
+  // so every view refetches in place — it must never touch tab, sub-tab,
+  // league or scroll state; the user stays exactly where they are.
   const refresh = useMutation({
     mutationFn: async () => await api.refreshData({}),
     onSuccess: () => {
@@ -1159,13 +1512,81 @@ export function App() {
     }
   }, [news.isSuccess, news.data, refresh, transfersQ.isSuccess, transfersQ.data]);
 
+  // First-load fix: if Fixtures / Standings settle empty while no
+  // refresh is running (a read landing mid-publish, or a cold cache),
+  // retry twice a few seconds apart instead of showing an empty state.
+  // The views themselves also show "Loading…" — never an empty list —
+  // while any fixtures/standings query or the auto-refresh is in flight.
+  useEffect(() => {
+    emptyRetries.current = 0;
+  }, [league]);
+  useEffect(() => {
+    if (
+      fixturesQ.isSuccess &&
+      standingsQ.isSuccess &&
+      (fixturesQ.data?.fixtures.length ?? 0) === 0 &&
+      (standingsQ.data?.standings.length ?? 0) === 0 &&
+      !refresh.isPending &&
+      emptyRetries.current < 2
+    ) {
+      emptyRetries.current += 1;
+      const t = setTimeout(() => {
+        void fixturesQ.refetch();
+        void standingsQ.refetch();
+      }, 2500);
+      return () => clearTimeout(t);
+    }
+  }, [fixturesQ, standingsQ, refresh.isPending]);
+
   const followed = followedQ.data?.team ?? "Aston Villa";
   const fixtures = fixturesQ.data?.fixtures ?? [];
   const articles = news.data?.articles ?? [];
   const standings = standingsQ.data?.standings ?? [];
+  const fixturesLoading =
+    fixturesQ.isPending ||
+    fixturesQ.isFetching ||
+    standingsQ.isPending ||
+    standingsQ.isFetching ||
+    refresh.isPending;
+  // The full-page "Loading…" gate only applies to the tab actually on
+  // screen, and only while that tab has nothing to show yet. A background
+  // refresh refetches with data already present (isFetching, not
+  // isPending), so it never blanks the current view or unmounts it.
   const loading =
-    (news.isPending || fixturesQ.isPending || standingsQ.isPending) &&
-    articles.length === 0;
+    (tab === "news" && news.isPending && articles.length === 0) ||
+    (tab === "fixtures" &&
+      (fixturesQ.isPending || standingsQ.isPending) &&
+      fixtures.length === 0 &&
+      standings.length === 0);
+
+  // Restore the saved scroll position once the current view has content
+  // on screen — after a reload, and when returning to a tab / sub-tab /
+  // league the user was part-way down. Runs once per view; a background
+  // refresh keeps the view mounted, so the browser holds the position
+  // itself and this does not fire again.
+  const restoredForKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (loading || transfersQ.isPending) return;
+    if (restoredForKey.current === viewKey) return;
+    restoredForKey.current = viewKey;
+    const y = scrollByView.current[viewKey];
+    if (typeof y !== "number" || y <= 0) return;
+    suppressScrollSave.current = true;
+    const raf = requestAnimationFrame(() => {
+      window.scrollTo(0, y);
+      window.setTimeout(() => {
+        suppressScrollSave.current = false;
+      }, 80);
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    viewKey,
+    loading,
+    transfersQ.isPending,
+    articles.length,
+    fixtures.length,
+    standings.length,
+  ]);
 
   const tabs: { id: Tab; label: string; Icon: typeof Newspaper }[] = [
     { id: "news", label: "News", Icon: Newspaper },
@@ -1194,49 +1615,112 @@ export function App() {
             <h1 className="wordmark whitespace-nowrap text-center text-[19px] leading-snug sm:text-[26px]">
               ChipKick
             </h1>
+            {/* Podcasts live here later — a placeholder for now: visible,
+                but it opens no page. Tapping it says when they're coming. */}
+            <button
+              type="button"
+              aria-label="Podcasts — coming soon"
+              aria-expanded={podcastNote}
+              onClick={() => setPodcastNote((v) => !v)}
+              className="absolute right-0 flex shrink-0 items-center justify-center rounded-full border border-[var(--border)] p-2 text-[var(--accent)]"
+            >
+              <Headphones size={20} aria-hidden />
+            </button>
           </div>
+
+          {podcastNote ? (
+            <div className="mt-3 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+              <Headphones size={16} aria-hidden className="shrink-0 text-[var(--accent)]" />
+              <p className="min-w-0 flex-1 text-sm text-[var(--text)]">
+                Podcasts are coming soon — listen right here when they land.
+              </p>
+              <button
+                type="button"
+                aria-label="Dismiss podcasts note"
+                onClick={() => setPodcastNote(false)}
+                className="shrink-0 text-[var(--dim)]"
+              >
+                <X size={16} aria-hidden />
+              </button>
+            </div>
+          ) : null}
 
           {menuOpen ? (
             <nav
               aria-label="Menu"
               className="mt-3 border-t border-[var(--border-soft)] pb-1 pt-2"
             >
-              {tabs.map(({ id, label, Icon }) => {
-                const active = tab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-current={active ? "page" : undefined}
-                    onClick={() => {
-                      setTab(id);
-                      setMenuOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-md px-2 py-2.5 text-left text-base font-semibold ${
-                      active ? "text-[var(--accent)]" : "text-[var(--text)]"
-                    }`}
-                  >
-                    <Icon size={20} aria-hidden />
-                    {label}
-                  </button>
-                );
-              })}
-              <div className="mt-2 border-t border-[var(--border-soft)] px-2 pb-2 pt-3 text-xs leading-relaxed text-[var(--dim)]">
-                <p>
-                  The app refreshes itself — new headlines, fixtures and the
-                  table land here automatically.
-                </p>
-                {news.data?.updated_at ? (
-                  <p className="mt-1">
-                    News updated {timeAgo(news.data.updated_at)} · BBC Sport,
-                    The Guardian, Sky Sports
+              <button
+                type="button"
+                aria-expanded={menuSection === "how"}
+                onClick={() =>
+                  setMenuSection(menuSection === "how" ? null : "how")
+                }
+                className="flex w-full items-center justify-between rounded-md px-2 py-2.5 text-left text-base font-semibold text-[var(--text)]"
+              >
+                How to use
+                <span aria-hidden className="text-[var(--dim)]">
+                  {menuSection === "how" ? "−" : "+"}
+                </span>
+              </button>
+              {menuSection === "how" ? (
+                <div className="px-2 pb-3 text-sm leading-relaxed text-[var(--dim)]">
+                  <p>
+                    News is the front page — spoiler-free headlines from
+                    every league, newest first. Search a team to see only
+                    its stories.
                   </p>
-                ) : null}
-                <p className="mt-1">
-                  ChipKickMedia is an independent fan app — not affiliated
-                  with the Premier League, the EFL or any club.
-                </p>
-              </div>
+                  <p className="mt-2">
+                    Fixtures: pick a league at the top, then switch between
+                    Fixtures, Results and the table. The table shows P, W,
+                    D, L and Pts — slide sideways for GD and GF.
+                  </p>
+                  <p className="mt-2">
+                    Transfers: one tracker for every league together —
+                    confirmed news, rumours (always labelled RUMOUR, with
+                    who reported them) and completed deals, no league
+                    filter.
+                  </p>
+                  <p className="mt-2">
+                    The app refreshes itself — new headlines, fixtures and
+                    tables land here automatically.
+                  </p>
+                </div>
+              ) : null}
+              <button
+                type="button"
+                aria-expanded={menuSection === "about"}
+                onClick={() =>
+                  setMenuSection(menuSection === "about" ? null : "about")
+                }
+                className="flex w-full items-center justify-between rounded-md px-2 py-2.5 text-left text-base font-semibold text-[var(--text)]"
+              >
+                About
+                <span aria-hidden className="text-[var(--dim)]">
+                  {menuSection === "about" ? "−" : "+"}
+                </span>
+              </button>
+              {menuSection === "about" ? (
+                <div className="px-2 pb-3 text-sm leading-relaxed text-[var(--dim)]">
+                  <p>
+                    ChipKickMedia is an independent fan app — not affiliated
+                    with the Premier League, UEFA, the EFL or any club or
+                    league.
+                  </p>
+                  <p className="mt-2">
+                    News comes from BBC Sport, The Guardian, Sky Sports,
+                    ESPN and reputable league sources — free to read, no
+                    paywalls. Fixtures and tables come from
+                    football-data.org, with TheSportsDB as fallback and
+                    API-Football as a cross-check.
+                  </p>
+                  {news.data?.updated_at ? (
+                    <p className="mt-2">
+                      News updated {timeAgo(news.data.updated_at)}.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </nav>
           ) : null}
         </div>
@@ -1278,7 +1762,7 @@ export function App() {
                 />
                 {news.data?.updated_at ? (
                   <p className="mt-4 text-xs text-[var(--dim)]">
-                    News updated {timeAgo(news.data.updated_at)} · BBC Sport, The Guardian, Sky Sports
+                    News updated {timeAgo(news.data.updated_at)} · BBC Sport, The Guardian, Sky Sports, ESPN and league sources
                   </p>
                 ) : null}
               </>
@@ -1289,6 +1773,15 @@ export function App() {
                 standings={standings}
                 followed={followed}
                 standingsUpdatedAt={standingsQ.data?.updated_at ?? null}
+                league={league}
+                onLeagueChange={setLeague}
+                mode={fixturesMode}
+                onModeChange={setFixturesMode}
+                loading={fixturesLoading}
+                onRetry={() => {
+                  void fixturesQ.refetch();
+                  void standingsQ.refetch();
+                }}
               />
             ) : null}
             {tab === "transfers" ? (
@@ -1301,6 +1794,8 @@ export function App() {
                   news={transfersQ.data?.news ?? []}
                   rumours={transfersQ.data?.rumours ?? []}
                   completed={transfersQ.data?.completed ?? []}
+                  mode={transfersMode}
+                  onModeChange={setTransfersMode}
                 />
               )
             ) : null}
