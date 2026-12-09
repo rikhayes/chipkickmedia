@@ -83,18 +83,37 @@
  * anything paywalled / members-only.
  *
  * TheSportsDB's free key is a small shared quota, so sweeps are
- * sequential and budgeted (~200 round requests per refresh, one
- * retry each), exactly as in the Muse app: a league with a
- * complete published cache only re-fetches its "live" rounds; a
- * league whose cache is incomplete accumulates rounds in a
- * per-league staging cache (staging-fixtures-<league>.json,
- * invisible to every read) across as many refreshes as it takes,
- * and only a complete staged set is checked and published. A soft
- * working deadline (~8s — Netlify's free tier kills a synchronous
- * invocation at 10s, audit fix C3) is checked before every phase
- * and call and stops new work starting, so a function invocation
- * is never killed mid-write; staged progress is persisted either
- * way.
+ * budgeted (~200 round requests per refresh, one retry each),
+ * exactly as in the Muse app: a league with a complete published
+ * cache only re-fetches its "live" rounds; a league whose cache is
+ * incomplete accumulates rounds in a per-league staging cache
+ * (staging-fixtures-<league>.json, invisible to every read) across
+ * as many refreshes as it takes, and only a complete staged set is
+ * checked and published. Sweeps fetch rounds in parallel batches
+ * of 5 (2026-12-10 per-league-2: the old sequential sweep, 5s fetch
+ * timeout + 150ms pause per round, fit ~8 rounds per 8s call, so
+ * Ligue 1's 34 rounds needed 5+ staging calls that kept colliding
+ * on the lock; Europa League's 8 rounds were equally starved
+ * whenever the API-Football attempt and Blobs overhead ate the
+ * window first). A soft working deadline (~8s — Netlify's free
+ * tier kills a synchronous invocation at 10s, audit fix C3) is
+ * checked before every batch and call and stops new work starting,
+ * so a function invocation is never killed mid-write; staged
+ * progress is persisted either way.
+ *
+ * Sequencing (2026-12-10, Rik): per-league scans are NOT run back
+ * to back in a tight loop. The scheduled refresh runs ONE league
+ * per day, rotating in popularity order — Premier League,
+ * Champions League, Europa League, La Liga, Serie A, Bundesliga,
+ * Ligue 1, Primeira Liga — from a persisted pointer in settings
+ * (scheduled_rotation_index), so over 8 days every league gets a
+ * full refresh; the hourly news refresh stays separate. Manual
+ * staggered scans use ?league=<id> in the same order, spaced a
+ * minute or two apart, never back-to-back — spacing is what keeps
+ * runs off each other's lock. A full eight-league refresh is still
+ * available by opening /.netlify/functions/refresh with no
+ * ?league= parameter (and is what runs the Listen/Watch media
+ * scan, which per-league and rotating runs never do).
  */
 import { getStore } from "@netlify/blobs";
 
@@ -116,7 +135,7 @@ const RUN_DEADLINE_MS = 8000;
    deployed code — the 09:19-09:25 live responses had no version
    field, so f34f04d0 could not be confirmed from the endpoint
    alone. Bump this string on every push that touches refresh.js. */
-const BUILD_ID = "2026-12-10-per-league-1";
+const BUILD_ID = "2026-12-10-per-league-2";
 
 /* football-data.org / API-Football season year — audit fix C6
    (2026-12-10): DERIVED from currentSeason() (July rollover), never
@@ -803,6 +822,14 @@ const TEAM_CANONICAL = {
   "az alkmaar": "AZ Alkmaar",
   "olympiacos": "Olympiacos",
   "ofi crete": "OFI Crete",
+  "ofi": "OFI Crete",
+  /* 2026-12-10 per-league-2: TSDB spells OFI Crete as bare "OFI"
+     (verified live in every 4481 round: "OFI vs Hoffenheim"
+     2026-09-17, "OFI vs Anderlecht" 2026-11-26, "OFI vs Lech
+     Poznań" 2027-01-28, …). Without this alias the league-phase
+     filter dropped one fixture per round (17/18), so isCompleteSet
+     could never pass and Europa League could never publish via
+     the TSDB sweep — that, not sweep speed, was the EL blocker. */
   "levski sofia": "Levski Sofia",
   "torreense": "Torreense",
 };
@@ -1044,11 +1071,21 @@ async function setCachedAfSummary(league, summary) {
 
 const REFRESH_LOCK_KEY = "refresh-lock.json";
 /* Overall max age of a run, and the heartbeat freshness window.
-   A live run heartbeats at every league iteration, so its heartbeat
-   is never more than a league's work old; a killed run's heartbeat
-   goes stale within 90s and the next caller can take over. */
+   A live run heartbeats at every league iteration and after every
+   sweep batch, so its heartbeat is never more than a batch old; a
+   killed run's heartbeat goes stale within 25s and the next caller
+   can take over. */
 const REFRESH_LOCK_TTL_MS = 600_000;
-const REFRESH_LOCK_HEARTBEAT_MS = 90_000;
+/* 2026-12-10 per-league-2: the heartbeat window is 25s, not 90s.
+   A live run renews at every league iteration AND after every
+   sweep batch, so its heartbeat is never more than a batch old
+   (~10s worst case inside an 8s working deadline); a run killed
+   at Netlify's 10s cap can never heartbeat again, so its lock
+   used to look live for a full 90s and ?force=1 could not clear
+   it — the "already_running 60-90s after a run" wedge. At 25s a
+   dead lock goes stale fast while a genuinely live run (heartbeat
+   <25s) is never cleared by force. */
+const REFRESH_LOCK_HEARTBEAT_MS = 25_000;
 
 /* Heartbeat instant of a lock, tolerating locks written by the old
    code (which had no heartbeatAt — startedAt doubles as the
@@ -1102,7 +1139,7 @@ async function acquireRefreshLock() {
      token as held — a write that landed is far likelier than a
      write that vanished, and the single-write publishing +
      heartbeat make a rare double-run harmless, while an orphan
-     lock wedges every later caller for 90s. */
+     lock wedges every later caller for 25s. */
   const token = { startedAt: now, heartbeatAt: now, owner: Math.random().toString(36).slice(2, 10) };
   await writeCache(REFRESH_LOCK_KEY, token);
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -1764,10 +1801,25 @@ function eventToFixture(ev, league) {
 }
 
 /* --- Round sweeping -------------------------------------------------
-   Sequential, budgeted (~200 round requests per refresh, one retry
-   each), resumable via the per-league staging cache — see the header
-   comment. A soft deadline additionally stops the sweep starting new
-   rounds so an invocation is never killed mid-write. */
+   Batched-parallel (2026-12-10 per-league-2), budgeted (~200 round
+   requests per refresh, one retry each), resumable via the
+   per-league staging cache — see the header comment. Rounds are
+   fetched in concurrent batches of 5: the old sequential loop
+   (5s fetch timeout + 150ms pause per round) fit ~8 rounds per
+   8s call, so Ligue 1's 34 rounds needed 5+ staging calls and
+   Europa League's 8 rounds were starved whenever the
+   API-Football attempt and Blobs overhead ate the window first.
+   A batch starts only while enough of the working deadline
+   remains for a useful fetch (~1.2s); the deadline is also
+   checked before every attempt inside a batch. The retry pause
+   is 250ms (was 1s). A round counts as fetched when its response
+   carried events, even if every event was a qualifier filtered
+   out below — a qualifier-only round never retries forever.
+   onBatch, when supplied, runs after each batch (the caller
+   passes a lock-heartbeat renewal, so a long sweep never looks
+   expired mid-flight). A soft deadline additionally stops the
+   sweep starting new batches so an invocation is never killed
+   mid-write. */
 
 function isCompleteSet(rows, league) {
   if (rows.length !== league.totalFixtures) return false;
@@ -1832,39 +1884,58 @@ function isLeaguePhaseTsdbEvent(ev, league) {
 
 export { isLeaguePhaseTsdbEvent };
 
-async function sweepRounds(league, season, base, rounds, budget, deadlineAt) {
+async function sweepRounds(league, season, base, rounds, budget, deadlineAt, onBatch) {
   const merged = new Map();
   for (const f of base) merged.set(f.id, f);
   let fetchedRounds = 0;
-  for (const r of rounds) {
+  /* Five concurrent round fetches per batch: TSDB's free key is a
+     small shared quota, so the batch is small and each round still
+     gets only one budgeted retry — parallelism is about latency,
+     not volume. The budget check-and-decrement runs synchronously
+     before each fetch starts, so a batch never overspends it. */
+  const BATCH_SIZE = 5;
+  for (let i = 0; i < rounds.length; i += BATCH_SIZE) {
     if (budget.left <= 0) break;
     if (Date.now() > deadlineAt) break;
-    let events = [];
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (budget.left <= 0) break;
-      if (Date.now() > deadlineAt) break;
-      budget.left -= 1;
-      try {
-        const data = await fetchJson(
-          `${TSDB}/eventsround.php?id=${league.tsdbId}&r=${r}&s=${season}`,
-        );
-        if (data.events && data.events.length > 0) {
-          events = data.events;
-          break;
+    /* Do not start a batch the deadline cannot fit: a batch waits
+       for its slowest fetch (up to the 5s fetch timeout), and a
+       batch started with <~1.2s left would be killed by Netlify's
+       10s cap before it resolves. */
+    if (deadlineAt - Date.now() < 1200) break;
+    const batch = rounds.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (r) => {
+        if (budget.left <= 0) return null;
+        let events = [];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (budget.left <= 0) break;
+          if (Date.now() > deadlineAt) break;
+          budget.left -= 1;
+          try {
+            const data = await fetchJson(
+              `${TSDB}/eventsround.php?id=${league.tsdbId}&r=${r}&s=${season}`,
+            );
+            if (data.events && data.events.length > 0) {
+              events = data.events;
+              break;
+            }
+          } catch {
+            /* fall through to the single budgeted retry */
+          }
+          /* 250ms (was 1s): the retry pause counts against this
+             runtime's ~8s working deadline (audit fix C3). */
+          if (attempt === 0) await pause(250);
         }
-      } catch {
-        /* fall through to the single budgeted retry */
-      }
-      /* 1s (the Muse build uses 3s): the retry pause counts
-         against this runtime's ~8s working deadline (audit fix C3). */
-      if (attempt === 0) await pause(1000);
-    }
-    if (events.length > 0) {
+        return { r, events };
+      }),
+    );
+    for (const res of results) {
+      if (!res || res.events.length === 0) continue;
       fetchedRounds += 1;
       for (const [id, f] of merged) {
-        if (f.round === r) merged.delete(id);
+        if (f.round === res.r) merged.delete(id);
       }
-      for (const ev of events) {
+      for (const ev of res.events) {
         /* Champions / Europa League: drop qualifying ties (see
            isLeaguePhaseTsdbEvent) before they can pollute the
            round — a round counts as fetched even if every event
@@ -1875,10 +1946,12 @@ async function sweepRounds(league, season, base, rounds, budget, deadlineAt) {
         if (row) merged.set(row.id, row);
       }
     }
-    await pause(150);
+    if (onBatch) await onBatch();
   }
   return { rows: [...merged.values()], fetchedRounds };
 }
+
+export { sweepRounds };
 
 /* --- Layer 1b: football-data.org v4 (when its key is configured) --- */
 
@@ -2029,6 +2102,26 @@ async function fetchApiFootballSummary(apiKey, league) {
 /* ------------------------------------------------------------------ */
 /* Layer 4 — Accuracy checks (fail-closed guards)                   */
 /* ------------------------------------------------------------------ */
+
+/* Cheap check-7 pre-check (2026-12-10 per-league-2): does a fetched
+   fixture set's team set exactly match the league's official club
+   list, using the same normalised comparison as check 7 in
+   runAccuracyChecks? Used to short-circuit a football-data.org
+   fetch whose real-world team set can never pass the TSDB-universe
+   arbiter, so the run goes straight to the TSDB sweep instead of
+   running standings + 8 checks on data that is already known to
+   fail. */
+function fdTeamSetMatchesOfficial(fixtures, league) {
+  const officialKeys = new Set(league.officialTeams.map((t) => normalizeTeam(t)));
+  const fixtureKeys = new Set();
+  for (const f of fixtures) {
+    fixtureKeys.add(normalizeTeam(f.homeTeam));
+    fixtureKeys.add(normalizeTeam(f.awayTeam));
+  }
+  if (fixtureKeys.size !== officialKeys.size) return false;
+  for (const k of officialKeys) if (!fixtureKeys.has(k)) return false;
+  return true;
+}
 
 export function runAccuracyChecks(fixtures, standings, league, external) {
   const checks = [];
@@ -2734,14 +2827,64 @@ export async function runFullRefresh(leagueId) {
   }
 }
 
+/* Scheduled rotation (2026-12-10, Rik): the daily scheduled
+   refresh does ONE league per run, not all eight at once, rotating
+   in popularity order so over 8 days every league gets a full
+   refresh — per-league runs spaced a day apart can never collide
+   on the lock the way back-to-back full runs did. The pointer
+   lives in settings (scheduled_rotation_index, 0-7); it is
+   advanced BEFORE the run, so a run killed at Netlify's 10s cap
+   cannot wedge the rotation on the same league forever — that
+   league simply waits for its next turn in 8 days, and a manual
+   ?league=<id> scan can fill the gap any time. A run that finds
+   the lock already held (already_running) likewise moves the
+   pointer on: the in-flight run publishes, and the rotation
+   continues tomorrow. The hourly news refresh is separate and
+   untouched. Note: a rotating run never does the Listen/Watch
+   media scan (per-league runs never do) — media is refreshed by
+   an occasional manual full refresh (no ?league=). */
+export const SCHEDULED_ROTATION = [
+  "premier-league",
+  "champions-league",
+  "europa-league",
+  "la-liga",
+  "serie-a",
+  "bundesliga",
+  "ligue-1",
+  "primeira-liga",
+];
+
+export async function runScheduledRotation() {
+  const settings = await readSettings();
+  const raw = settings.scheduled_rotation_index;
+  const index =
+    typeof raw === "number" && Number.isFinite(raw)
+      ? ((Math.floor(raw) % SCHEDULED_ROTATION.length) + SCHEDULED_ROTATION.length) % SCHEDULED_ROTATION.length
+      : 0;
+  const leagueId = SCHEDULED_ROTATION[index];
+  const nextIndex = (index + 1) % SCHEDULED_ROTATION.length;
+  await setSettings({
+    scheduled_rotation_index: nextIndex,
+    scheduled_rotation_league: leagueId,
+    scheduled_rotation_at: new Date().toISOString(),
+  });
+  const summary = await runFullRefresh(leagueId);
+  return {
+    ...summary,
+    scheduled_league: leagueId,
+    scheduled_rotation_next: SCHEDULED_ROTATION[nextIndex],
+  };
+}
+
 /* Per-league refresh (?league=<id>, 2026-12-10): one invocation
    refreshes ONE league only — its source fetch, accuracy checks
    and publish — well inside Netlify's 10s sync cap. The full
    refresh's 8s working deadline used to starve the late leagues
    (Ligue 1 seventh, Primeira Liga eighth: "skipped" while their
    caches went unverified). A per-league run has the whole window
-   to itself, so a first sweep accumulates ~8 rounds per call
-   instead of ~1. The lock is deliberately the SAME global lock:
+   to itself, and the sweep fetches rounds in parallel batches of
+   5, so a first sweep can now fetch all of a league's rounds in
+   one call instead of ~8. The lock is deliberately the SAME global lock:
    per-league runs are short, so contention is low, and a global
    lock means a per-league run can never race a full refresh (or
    another per-league run for the same league) on the shared
@@ -2832,18 +2975,18 @@ async function runFullRefreshLocked(lockToken, leagueId) {
     const published = await loadPublishedFixtures(league);
     if (isCompleteSet(published, league)) {
       const live = liveRoundsFor(published);
-      const res = await sweepRounds(league, season, published, live, roundBudget, deadlineAt).catch(
-        () => ({ rows: published, fetchedRounds: 0 }),
-      );
+      const res = await sweepRounds(league, season, published, live, roundBudget, deadlineAt, () =>
+        renewRefreshLock(lockToken),
+      ).catch(() => ({ rows: published, fetchedRounds: 0 }));
       if (live.length > 0 && res.fetchedRounds === 0) {
         return { rows: published, staged: false, fromStaging: false, liveRefreshFailed: true };
       }
       return { rows: res.rows, staged: false, fromStaging: false, liveRefreshFailed: false };
     }
     const base = await loadStagingFixtures(league);
-    const res = await sweepRounds(league, season, base, missingRoundsFor(base, league), roundBudget, deadlineAt).catch(
-      () => ({ rows: base, fetchedRounds: 0 }),
-    );
+    const res = await sweepRounds(league, season, base, missingRoundsFor(base, league), roundBudget, deadlineAt, () =>
+      renewRefreshLock(lockToken),
+    ).catch(() => ({ rows: base, fetchedRounds: 0 }));
     await persistStaging(league, res.rows);
     if (isCompleteSet(res.rows, league)) {
       return { rows: res.rows, staged: false, fromStaging: true, liveRefreshFailed: false };
@@ -2907,6 +3050,25 @@ async function runFullRefreshLocked(lockToken, leagueId) {
           else primaryError = "football-data.org returned no matches";
         } catch (e) {
           primaryError = e instanceof Error ? e.message : "football-data.org failed";
+        }
+        /* Cheap check-7 guard (2026-12-10 per-league-2): the
+           official arbiter is the TSDB 2026-2027 universe, and
+           football-data.org returns the real-world sets, which
+           differ (Ligue 1: FD has Nantes/Metz, the arbiter has
+           Troyes/Le Mans) — so an FD fetch fails check 7 for
+           every league and always falls back to the TSDB sweep.
+           When the FD team set already mismatches the official
+           list, skip the doomed full check run (standings +
+           8 checks + the FD-failure settings write) and go
+           straight to the TSDB sweep below with fixtures empty.
+           This is exactly check 7's own team-set comparison, so
+           it can only fire when check 7 would fail; a league
+           whose FD set ever matches proceeds as before. */
+        if (fixtures.length > 0 && !fdTeamSetMatchesOfficial(fixtures, league)) {
+          const note = `football-data.org team set does not match the official ${league.teamCount}-club list — falling back to TheSportsDB`;
+          primaryError = note;
+          fixtures = [];
+          await setSettings({ [`primary_note_${league.id}`]: note });
         }
       }
       /* Europa League primary / Champions League fallback

@@ -803,6 +803,13 @@ const TEAM_CANONICAL: Record<string, string> = {
   "az alkmaar": "AZ Alkmaar",
   "olympiacos": "Olympiacos",
   "ofi crete": "OFI Crete",
+  "ofi": "OFI Crete",
+  // 2026-12-10 per-league-2: TSDB spells OFI Crete as bare "OFI"
+  // (verified live in every 4481 round). Without this alias the
+  // league-phase filter dropped one fixture per round (17/18), so
+  // isCompleteSet could never pass and Europa League could never
+  // publish via the TSDB sweep. Mirrors
+  // netlify/functions/refresh.js.
   "levski sofia": "Levski Sofia",
   "torreense": "Torreense",
 };
@@ -1655,37 +1662,57 @@ async function sweepRounds(
   base: FixtureInsert[],
   rounds: number[],
   budget: RoundBudget,
+  onBatch?: () => Promise<void> | void,
 ): Promise<{ rows: FixtureInsert[]; fetchedRounds: number }> {
   const merged = new Map<string, FixtureInsert>();
   for (const f of base) merged.set(f.id, f);
   let fetchedRounds = 0;
-  for (const r of rounds) {
+  // Batched-parallel (2026-12-10 per-league-2, mirrors
+  // netlify/functions/refresh.js): rounds are fetched in concurrent
+  // batches of 5. The old sequential loop (5s fetch timeout +
+  // 150ms pause per round) fit ~8 rounds per 8s call, so Ligue 1's
+  // 34 rounds needed 5+ staging calls and Europa League's 8 rounds
+  // were starved whenever the API-Football attempt ate the window
+  // first. A batch starts only while enough of the deadline remains
+  // for a useful fetch (~1.2s); the deadline is also checked before
+  // every attempt inside a batch. The retry pause is 250ms (was 3s).
+  const BATCH_SIZE = 5;
+  for (let i = 0; i < rounds.length; i += BATCH_SIZE) {
     if (budget.left <= 0) break;
     if (Date.now() > budget.deadlineAt) break;
-    let events: TsdbEvent[] = [];
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (budget.left <= 0) break;
-      if (Date.now() > budget.deadlineAt) break;
-      budget.left -= 1;
-      try {
-        const data = await fetchJson<{ events: TsdbEvent[] | null }>(
-          `${TSDB}/eventsround.php?id=${league.tsdbId}&r=${r}&s=${season}`,
-        );
-        if (data.events && data.events.length > 0) {
-          events = data.events;
-          break;
+    if (budget.deadlineAt - Date.now() < 1200) break;
+    const batch = rounds.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (r) => {
+        if (budget.left <= 0) return null;
+        let events: TsdbEvent[] = [];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (budget.left <= 0) break;
+          if (Date.now() > budget.deadlineAt) break;
+          budget.left -= 1;
+          try {
+            const data = await fetchJson<{ events: TsdbEvent[] | null }>(
+              `${TSDB}/eventsround.php?id=${league.tsdbId}&r=${r}&s=${season}`,
+            );
+            if (data.events && data.events.length > 0) {
+              events = data.events;
+              break;
+            }
+          } catch {
+            // fall through to the single budgeted retry
+          }
+          if (attempt === 0) await pause(250);
         }
-      } catch {
-        // fall through to the single budgeted retry
-      }
-      if (attempt === 0) await pause(3000);
-    }
-    if (events.length > 0) {
+        return { r, events };
+      }),
+    );
+    for (const res of results) {
+      if (!res || res.events.length === 0) continue;
       fetchedRounds += 1;
       for (const [id, f] of merged) {
-        if (f.round === r) merged.delete(id);
+        if (f.round === res.r) merged.delete(id);
       }
-      for (const ev of events) {
+      for (const ev of res.events) {
         // Champions / Europa League: drop qualifying ties (see
         // isLeaguePhaseTsdbEvent) before they can pollute the
         // round — a round counts as fetched even if every event
@@ -1696,7 +1723,7 @@ async function sweepRounds(
         if (row) merged.set(row.id, row);
       }
     }
-    await pause(150);
+    if (onBatch) await onBatch();
   }
   return { rows: [...merged.values()], fetchedRounds };
 }
