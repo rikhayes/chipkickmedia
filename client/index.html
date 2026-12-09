@@ -13,11 +13,15 @@
     <meta name="apple-mobile-web-app-title" content="ChipKick" />
     <!-- Installed-app icon: the ChipKick Football badge (gold badge
          on a near-black background, so it never shows as a white
-         square on a dark home screen). The icon files and manifest
-         live in client/public/ and are copied into both build
-         outputs (client/dist and client/dist-netlify) by the build
-         scripts, so they survive the GitHub push and the Netlify
-         deploy. Their <link> tags are injected at runtime by
+         square on a dark home screen). The manifest lives in
+         client/public/ and is copied into both build outputs
+         (client/dist and client/dist-netlify) by the build scripts.
+         The icon PNG files are binary and are NOT carried by the
+         GitHub snapshot push, so on a fresh checkout they are
+         absent from client/public/ and the installed-app icon is
+         missing until they are added to the repo another way (a
+         known gap, tracked separately). Their <link> tags are
+         injected at runtime by
          src/main.tsx: the HTML bundler resolves static link hrefs
          as bundle assets and would rename the files, breaking the
          manifest's icon paths. The empty inline icon below just
