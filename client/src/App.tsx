@@ -1,17 +1,39 @@
 import { useEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   ArrowLeftRight,
   ArrowRight,
+  BellPlus,
   CalendarDays,
+  ChevronDown,
+  Download,
   Headphones,
   Menu,
   Newspaper,
+  Pause,
+  Play,
   Search,
   X,
 } from "lucide-react";
 import { api, type ApiResponse } from "./api";
+import appIconUrl from "./assets/chipkick-football-icon.webp";
 import { VERIFIED_JERSEYS } from "./jerseyLibrary";
+import { PODCAST_GROUPS, type PodcastShow } from "./podcasts";
+import {
+  PODCAST_EPISODES,
+  PODCAST_SUBSCRIBE_URLS,
+  type PodcastEpisode,
+} from "./podcastEpisodes";
+import { PODCAST_ARTWORK } from "./podcastArtwork";
+import {
+  PODCAST_EPISODE_LISTS,
+  type PodcastEpisodeEntry,
+} from "./podcastEpisodeLists";
 
 type Article = ApiResponse<typeof api, "getNews">["articles"][number];
 type Fixture = ApiResponse<typeof api, "getFixtures">["fixtures"][number];
@@ -19,28 +41,28 @@ type Standing = ApiResponse<typeof api, "getStandings">["standings"][number];
 type Rumour = ApiResponse<typeof api, "getTransfers">["rumours"][number];
 type CompletedDeal = ApiResponse<typeof api, "getTransfers">["completed"][number];
 
-type Tab = "news" | "fixtures" | "transfers";
+type Tab = "news" | "fixtures" | "transfers" | "podcasts";
 type LeagueTeams = ApiResponse<typeof api, "getTeams">["leagues"][number];
 
 // The seven leagues, Premier League first / default. The filter choice is
 // shared: Fixtures, Results, Standings and Transfers all follow it.
 type LeagueId =
   | "premier-league"
+  | "champions-league"
   | "la-liga"
   | "serie-a"
   | "bundesliga"
   | "ligue-1"
-  | "primeira-liga"
-  | "champions-league";
+  | "primeira-liga";
 
 const LEAGUES: { id: LeagueId; label: string }[] = [
   { id: "premier-league", label: "Premier League" },
+  { id: "champions-league", label: "Champions League" },
   { id: "la-liga", label: "La Liga" },
   { id: "serie-a", label: "Serie A" },
   { id: "bundesliga", label: "Bundesliga" },
   { id: "ligue-1", label: "Ligue 1" },
   { id: "primeira-liga", label: "Primeira Liga" },
-  { id: "champions-league", label: "Champions League" },
 ];
 
 function leagueLabel(id: string): string {
@@ -81,7 +103,9 @@ const DEFAULT_VIEW_STATE: ViewState = {
 };
 
 function isTabValue(v: unknown): v is Tab {
-  return v === "news" || v === "fixtures" || v === "transfers";
+  return (
+    v === "news" || v === "fixtures" || v === "transfers" || v === "podcasts"
+  );
 }
 function isLeagueValue(v: unknown): v is LeagueId {
   return typeof v === "string" && LEAGUES.some((l) => l.id === v);
@@ -907,22 +931,49 @@ function StandingsView({
   }
   return (
     <div>
-      {/* P / W / D / L / Pts are visible by default; slide sideways for
-          GD / GF / GA / Form. */}
-      <div className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)]">
-        <table className="w-full min-w-[36rem] border-collapse text-sm">
+      {/* Minimal ladder by default: # / Team / P / W / D / L / Pts fill
+          the screen exactly — no overflow, no squashing. The table is
+          the visible width PLUS the extra columns (GD 2.5rem + GF
+          2.5rem + GA 2.5rem + Form 7rem = 14.5rem), laid out fixed so
+          the numeric columns never shrink and the Team column absorbs
+          all the flexible space (long names truncate instead of
+          pushing Pts off screen). GD / GF / GA / Form start exactly at
+          the right edge — not visible at rest — and are only revealed
+          by sliding the table across horizontally. Same for every
+          league, since every league renders through this view. */}
+      <div
+        className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)]"
+        aria-label="League table — slide sideways for goal difference, goals for, goals against and form"
+      >
+        <table
+          className="border-collapse text-sm"
+          style={{ width: "calc(100% + 14.5rem)", tableLayout: "fixed" }}
+        >
+          <colgroup>
+            <col style={{ width: "1.75rem" }} />
+            <col />
+            <col style={{ width: "1.75rem" }} />
+            <col style={{ width: "1.75rem" }} />
+            <col style={{ width: "1.75rem" }} />
+            <col style={{ width: "1.75rem" }} />
+            <col style={{ width: "2.375rem" }} />
+            <col style={{ width: "2.5rem" }} />
+            <col style={{ width: "2.5rem" }} />
+            <col style={{ width: "2.5rem" }} />
+            <col style={{ width: "7rem" }} />
+          </colgroup>
           <thead>
             <tr className="border-b border-[var(--border-soft)] text-left text-xs text-[var(--dim)]">
               <th scope="col" className="py-2 pl-3 pr-1 font-medium">#</th>
-              <th scope="col" className="py-2 pr-2 font-medium">Team</th>
-              <th scope="col" className="w-8 py-2 text-center font-medium">P</th>
-              <th scope="col" className="w-8 py-2 text-center font-medium">W</th>
-              <th scope="col" className="w-8 py-2 text-center font-medium">D</th>
-              <th scope="col" className="w-8 py-2 text-center font-medium">L</th>
-              <th scope="col" className="w-9 py-2 text-center font-medium">Pts</th>
-              <th scope="col" className="w-10 py-2 text-center font-medium">GD</th>
-              <th scope="col" className="w-10 py-2 text-center font-medium">GF</th>
-              <th scope="col" className="w-10 py-2 text-center font-medium">GA</th>
+              <th scope="col" className="py-2 pr-1 font-medium">Team</th>
+              <th scope="col" className="py-2 text-center font-medium">P</th>
+              <th scope="col" className="py-2 text-center font-medium">W</th>
+              <th scope="col" className="py-2 text-center font-medium">D</th>
+              <th scope="col" className="py-2 text-center font-medium">L</th>
+              <th scope="col" className="py-2 text-center font-medium">Pts</th>
+              <th scope="col" className="py-2 text-center font-medium">GD</th>
+              <th scope="col" className="py-2 text-center font-medium">GF</th>
+              <th scope="col" className="py-2 text-center font-medium">GA</th>
               <th scope="col" className="py-2 pr-3 font-medium">Form</th>
             </tr>
           </thead>
@@ -942,10 +993,12 @@ function StandingsView({
                   }
                 >
                   <td className="py-2 pl-3 pr-1 font-semibold text-[var(--text)]">{s.rank}</td>
-                  <td className="py-2 pr-2">
-                    <span className="flex items-center gap-2">
-                      <TeamAvatar name={s.team} size={30} />
-                      <span className={`whitespace-nowrap ${mine ? "font-bold text-[var(--accent)]" : "text-[var(--text)]"}`}>
+                  <td className="min-w-0 py-2 pr-1">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <TeamAvatar name={s.team} size={26} />
+                      <span
+                        className={`min-w-0 truncate text-[13px] ${mine ? "font-bold text-[var(--accent)]" : "text-[var(--text)]"}`}
+                      >
                         {s.team}
                       </span>
                     </span>
@@ -969,6 +1022,9 @@ function StandingsView({
           </tbody>
         </table>
       </div>
+      <p className="mt-2 text-xs text-[var(--dim)]" aria-hidden>
+        Slide the table across for GD, GF, GA and form →
+      </p>
       {legend.length > 0 ? (
         <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--dim)]">
           {legend.map((l) => (
@@ -1348,6 +1404,526 @@ function TransfersView({
 }
 
 // ---------------------------------------------------------------------------
+// Podcasts — the verified library (27 shows, grouped by league), plus
+// the thin pill player. Listening happens via the creator's own feed:
+// "Play here" streams the latest episode's audio straight from the
+// creator's own host (the enclosure in the show's official RSS feed)
+// behind the pill — no embed card, no audio hosted by this app, and
+// the listen counts at the source. "Subscribe" goes to the show's
+// official subscribe page (Apple Podcasts / the creator's page).
+// Full credit stays with the creators / publishers named on every
+// card. A show with no verified playable feed episode gets NO Play
+// here button at all — Subscribe only.
+// ---------------------------------------------------------------------------
+
+function episodeDateLabel(iso: string): string {
+  if (!iso) return "";
+  const d = new Date(`${iso}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  }).format(d);
+}
+
+function PodcastCard({
+  show,
+  isActive,
+  activeAudioUrl,
+  onPlayHere,
+  onPlayEpisode,
+}: {
+  show: PodcastShow;
+  isActive: boolean;
+  activeAudioUrl: string | null;
+  onPlayHere: (show: PodcastShow) => void;
+  onPlayEpisode: (show: PodcastShow, entry: PodcastEpisodeEntry) => void;
+}) {
+  const episode: PodcastEpisode | undefined = PODCAST_EPISODES[show.id];
+  const subscribeUrl: string | undefined = PODCAST_SUBSCRIBE_URLS[show.id];
+  const episodes: PodcastEpisodeEntry[] =
+    PODCAST_EPISODE_LISTS[show.id] ?? [];
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div
+      className={`rounded-[var(--radius)] border bg-[var(--surface)] px-4 py-3 ${
+        isActive ? "border-[var(--border)]" : "border-[var(--border-soft)]"
+      }`}
+    >
+      {episodes.length > 0 ? (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          aria-label={`${show.name} — ${expanded ? "hide" : "show"} the 5 latest episodes`}
+          className="block w-full text-left"
+        >
+          <span className="flex items-start justify-between gap-2">
+            <span className="font-serif text-lg leading-snug text-[var(--text)]">
+              {show.name}
+            </span>
+            <span className="mt-1 flex shrink-0 items-center gap-1 text-xs font-bold whitespace-nowrap text-[var(--accent)]">
+              {expanded ? "Hide episodes" : "More episodes"}
+              <ChevronDown
+                size={15}
+                aria-hidden
+                className={`shrink-0 ${expanded ? "rotate-180" : ""}`}
+              />
+            </span>
+          </span>
+          <span className="mt-0.5 block text-sm leading-snug text-[var(--dim)]">
+            {show.hosts}
+          </span>
+          <span className="mt-1 block text-xs text-[var(--dim)]">
+            {show.publisher} · {show.frequency} · {show.latest}
+          </span>
+        </button>
+      ) : (
+        <>
+          <h3 className="font-serif text-lg leading-snug text-[var(--text)]">
+            {show.name}
+          </h3>
+          <p className="mt-0.5 text-sm leading-snug text-[var(--dim)]">
+            {show.hosts}
+          </p>
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            {show.publisher} · {show.frequency} · {show.latest}
+          </p>
+        </>
+      )}
+      <p className="mt-2 flex flex-wrap items-center gap-1.5">
+        <span className="inline-block rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-bold tracking-wide text-[var(--dim)]">
+          {show.language}
+        </span>
+        <span className="inline-block rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-bold tracking-wide text-[var(--dim)]">
+          {show.access}
+        </span>
+      </p>
+      <p className="mt-2.5 flex flex-wrap items-center gap-2">
+        {episode ? (
+          <button
+            type="button"
+            onClick={() => onPlayHere(show)}
+            aria-label={`Play the latest episode of ${show.name} here`}
+            className="flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-sm font-bold"
+            style={{ background: "var(--accent)", color: "#0e0e0e" }}
+          >
+            <Play size={15} aria-hidden />
+            Play here
+          </button>
+        ) : null}
+        {subscribeUrl ? (
+          <a
+            href={subscribeUrl}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={`Subscribe to ${show.name}`}
+            className="flex items-center gap-1.5 rounded-full border border-[var(--border-soft)] px-3.5 py-1.5 text-sm font-bold text-[var(--text)] no-underline"
+          >
+            <BellPlus size={14} aria-hidden />
+            Subscribe
+          </a>
+        ) : null}
+      </p>
+      {expanded && episodes.length > 0 ? (
+        <ul className="mt-1 divide-y divide-[var(--border-soft)] border-t border-[var(--border-soft)]">
+          {episodes.map((entry) => {
+            const isCurrent = activeAudioUrl === entry.audioUrl;
+            return (
+              <li
+                key={entry.audioUrl}
+                className="flex items-center gap-2.5 py-2"
+              >
+                <button
+                  type="button"
+                  onClick={() => onPlayEpisode(show, entry)}
+                  aria-label={`Play episode: ${entry.title}`}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                  style={
+                    isCurrent
+                      ? {
+                          background: "var(--accent)",
+                          color: "#0e0e0e",
+                        }
+                      : {
+                          border: "1px solid var(--border)",
+                          color: "var(--accent)",
+                        }
+                  }
+                >
+                  <Play size={13} aria-hidden className="ml-0.5" />
+                </button>
+                <span className="min-w-0 flex-1">
+                  <span
+                    className={`block truncate text-[13px] leading-snug ${
+                      isCurrent
+                        ? "font-bold text-[var(--accent)]"
+                        : "text-[var(--text)]"
+                    }`}
+                  >
+                    {entry.title}
+                  </span>
+                  <span className="block text-[11px] leading-snug text-[var(--dim)]">
+                    {episodeDateLabel(entry.dateIso)}
+                    {entry.durationSecs > 0
+                      ? ` · ${formatClock(entry.durationSecs)}`
+                      : ""}
+                  </span>
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function PodcastsView({
+  activeShowId,
+  activeAudioUrl,
+  onPlayHere,
+  onPlayEpisode,
+}: {
+  activeShowId: string | null;
+  activeAudioUrl: string | null;
+  onPlayHere: (show: PodcastShow) => void;
+  onPlayEpisode: (show: PodcastShow, entry: PodcastEpisodeEntry) => void;
+}) {
+  return (
+    <div>
+      <h2 className="mb-4 text-center font-serif text-2xl font-bold text-[var(--text)]">
+        Podcast Library
+      </h2>
+      {PODCAST_GROUPS.map((group) => (
+        <section key={group.id} className="mb-5">
+          <h3 className="mb-2 flex items-center gap-2 font-serif text-base text-[var(--text)]">
+            <span
+              aria-hidden
+              className="inline-block h-4 w-1 rounded-full"
+              style={{ background: "var(--accent)" }}
+            />
+            {group.label}
+          </h3>
+          {group.note ? (
+            <p className="mb-2 text-xs leading-relaxed text-[var(--dim)]">
+              {group.note}
+            </p>
+          ) : null}
+          <div className="flex flex-col gap-2.5">
+            {group.shows.map((show) => (
+              <PodcastCard
+                key={show.id}
+                show={show}
+                isActive={activeShowId === show.id}
+                activeAudioUrl={activeAudioUrl}
+                onPlayHere={onPlayHere}
+                onPlayEpisode={onPlayEpisode}
+              />
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Pill player — the ONLY player UI: one thin pill fixed just above the
+// footer tabs, Midnight Badge dark + gold. There is no embed card
+// anywhere (the Apple Podcasts embed was removed completely). The
+// audio itself is a hidden <audio> element (rendered by App, never
+// visible) streaming the episode file from the creator's own host;
+// every control here drives that real audio: play / pause, skip back
+// 10s, skip forward 30s, a seekable progress bar, and the time as
+// elapsed / total. The total is the episode's real duration — the
+// feed's itunes:duration until the audio loads, then the duration the
+// audio itself reports. Nothing is invented and no fake progress is
+// shown. The pill only exists while a show is loaded; Close stops
+// the audio and hides the pill.
+// ---------------------------------------------------------------------------
+
+function formatClock(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const h = Math.floor(s / 3600);
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+// Two-letter monogram — only the fallback for the pill's small
+// avatar if the show's own artwork image cannot load.
+function showInitials(name: string): string {
+  const words = name
+    .replace(/[^A-Za-z0-9 ]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  const first = words[0] ?? "";
+  const second = words[1] ?? "";
+  const a = first.charAt(0);
+  const b = second.charAt(0) || first.charAt(1);
+  return (a + b).toUpperCase();
+}
+
+interface PlayerEpisode {
+  title: string;
+  audioUrl: string;
+  durationSecs: number;
+}
+
+// Skip back / forward — the circular arrow is drawn large (36px in a
+// 44px button) so its ring wraps cleanly AROUND the number: the ring's
+// clear inside is about 26px across, and the number sits exactly in the
+// centre of the ring at a readable 11px, with clear space on every side
+// — the arrow never touches or overlaps it. The paths are the standard
+// rotate-ccw / rotate-cw shapes (same geometry as Lucide's icons),
+// drawn inline so the ring can be sized independently of the number.
+function SkipButton({
+  seconds,
+  direction,
+  onSkip,
+}: {
+  seconds: number; // 10 back, 30 forward
+  direction: "back" | "forward";
+  onSkip: (deltaSeconds: number) => void;
+}) {
+  const back = direction === "back";
+  return (
+    <button
+      type="button"
+      onClick={() => onSkip(back ? -seconds : seconds)}
+      aria-label={
+        back
+          ? `Skip back ${seconds} seconds`
+          : `Skip forward ${seconds} seconds`
+      }
+      className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[var(--dim)]"
+    >
+      <svg
+        viewBox="0 0 24 24"
+        width={36}
+        height={36}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden
+        focusable="false"
+      >
+        {back ? (
+          <>
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+          </>
+        ) : (
+          <>
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" />
+            <path d="M21 3v5h-5" />
+          </>
+        )}
+      </svg>
+      <span
+        aria-hidden
+        className="absolute inset-0 flex items-center justify-center text-[11px] font-extrabold leading-none text-[var(--text)]"
+      >
+        {seconds}
+      </span>
+    </button>
+  );
+}
+
+function PillPlayer({
+  show,
+  episode,
+  playing,
+  currentTime,
+  duration,
+  failed,
+  onToggle,
+  onSkip,
+  onSeek,
+  onClose,
+}: {
+  show: PodcastShow;
+  episode: PlayerEpisode;
+  playing: boolean;
+  currentTime: number;
+  duration: number;
+  failed: boolean;
+  onToggle: () => void;
+  onSkip: (deltaSeconds: number) => void;
+  onSeek: (seconds: number) => void;
+  onClose: () => void;
+}) {
+  const total = duration > 0 ? duration : episode.durationSecs;
+  const artwork: string | undefined = PODCAST_ARTWORK[show.id];
+  const [artworkFailed, setArtworkFailed] = useState(false);
+  return (
+    <div
+      role="region"
+      aria-label={`Podcast player — ${show.name}: ${episode.title}`}
+      className="pointer-events-auto flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-lg"
+    >
+      {/* Small avatar — the show's own artwork; the initials monogram
+          is just the fallback if the artwork cannot load. */}
+      {artwork && !artworkFailed ? (
+        <img
+          src={artwork}
+          alt=""
+          width={36}
+          height={36}
+          onError={() => setArtworkFailed(true)}
+          className="h-9 w-9 shrink-0 rounded-full border border-[var(--border)] object-cover"
+        />
+      ) : (
+        <span
+          aria-hidden
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-[var(--surface-2)] text-[11px] font-extrabold tracking-wide text-[var(--accent)]"
+        >
+          {showInitials(show.name)}
+        </span>
+      )}
+      <SkipButton seconds={10} direction="back" onSkip={onSkip} />
+      <button
+        type="button"
+        onClick={onToggle}
+        disabled={failed}
+        aria-label={playing ? `Pause ${show.name}` : `Play ${show.name}`}
+        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-40"
+        style={{ background: "var(--accent)", color: "#0e0e0e" }}
+      >
+        {playing ? (
+          <Pause size={18} aria-hidden />
+        ) : (
+          <Play size={18} aria-hidden className="ml-0.5" />
+        )}
+      </button>
+      <SkipButton seconds={30} direction="forward" onSkip={onSkip} />
+      {failed ? (
+        <span className="min-w-0 flex-1 truncate px-1 text-[11px] text-[var(--dim)]">
+          Couldn't play this episode
+        </span>
+      ) : (
+        <>
+          <input
+            type="range"
+            min={0}
+            max={total}
+            step={1}
+            value={Math.min(currentTime, total)}
+            onChange={(e) => onSeek(Number(e.target.value))}
+            aria-label={`Seek — ${formatClock(currentTime)} of ${formatClock(total)}`}
+            className="h-4 min-w-[2.5rem] flex-1 cursor-pointer"
+            style={{ accentColor: "var(--accent)" }}
+          />
+          <span className="shrink-0 whitespace-nowrap text-[11px] font-bold tabular-nums text-[var(--text)]">
+            {formatClock(currentTime)} / {formatClock(total)}
+          </span>
+        </>
+      )}
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Close podcast player"
+        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--dim)]"
+      >
+        <X size={16} aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Install — the ChipKick Football badge is the home-screen icon (the
+// manifest and PNG sizes live in client/public/, wired up in
+// client/index.html). Two ways in:
+//   1. A pop-up on FIRST load only. The moment it is dismissed, or the
+//      install is accepted / completes, a localStorage flag is set and
+//      it never appears again on this device.
+//   2. A permanent "Install app" button in the hamburger menu, so the
+//      app can be installed from there any time later.
+// On Chrome / Android the browser's own beforeinstallprompt event is
+// captured and fired from either control. Where the browser never
+// offers that event (iOS Safari, in-app webviews), the controls show
+// the Add to Home Screen steps instead — honest instructions, never a
+// button that pretends to install.
+// ---------------------------------------------------------------------------
+
+const INSTALL_SEEN_KEY = "chipkick:install-seen:v1";
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
+// Captured at module scope: beforeinstallprompt can fire before React
+// finishes mounting, and a listener attached in an effect could miss
+// it. The App subscribes for changes via installPromptListeners.
+let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+let installCompletedFlag = false;
+const installPromptListeners = new Set<() => void>();
+
+function notifyInstallListeners() {
+  for (const fn of installPromptListeners) fn();
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e as BeforeInstallPromptEvent;
+    notifyInstallListeners();
+  });
+  window.addEventListener("appinstalled", () => {
+    deferredInstallPrompt = null;
+    installCompletedFlag = true;
+    try {
+      window.localStorage.setItem(INSTALL_SEEN_KEY, "1");
+    } catch {
+      // Storage unavailable — nothing more we can do.
+    }
+    notifyInstallListeners();
+  });
+}
+
+function isStandaloneApp(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    if (window.matchMedia("(display-mode: standalone)").matches) return true;
+  } catch {
+    // fall through to the iOS check
+  }
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  return nav.standalone === true;
+}
+
+function isIosDevice(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    /iphone|ipad|ipod/i.test(window.navigator.userAgent) ||
+    (window.navigator.platform === "MacIntel" &&
+      window.navigator.maxTouchPoints > 1)
+  );
+}
+
+function loadInstallSeen(): boolean {
+  try {
+    return window.localStorage.getItem(INSTALL_SEEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markInstallSeen() {
+  try {
+    window.localStorage.setItem(INSTALL_SEEN_KEY, "1");
+  } catch {
+    // Storage unavailable — nothing more we can do.
+  }
+}
+
+// ---------------------------------------------------------------------------
 // App shell — wordmark header (Unbounded, exact "ChipKick" casing),
 // tab bar in the footer.
 // The layered accuracy system still runs behind every refresh on the
@@ -1362,8 +1938,297 @@ export function App() {
   const [initialView] = useState<ViewState>(loadViewState);
   const [tab, setTab] = useState<Tab>(initialView.tab);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Whole-app search — opened by the magnifying-glass button at the
+  // top right of the header (same size / position as the hamburger on
+  // the left). It searches the app's own real content only: cached
+  // news headlines, every league's fixtures, the combined transfers
+  // tracker, the team list and the podcast library.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [menuSection, setMenuSection] = useState<"how" | "about" | null>(null);
-  const [podcastNote, setPodcastNote] = useState(false);
+  // Install pop-up + menu button state (see the install section
+  // above). `installSeen` starts from the stored flag; dismissing the
+  // pop-up or completing an install sets it for good. The pop-up waits
+  // a moment after first load so the browser's deferred install
+  // prompt has a chance to arrive before the pop-up decides what its
+  // Install button can do.
+  const [installSeen, setInstallSeen] = useState<boolean>(loadInstallSeen);
+  const [installPromptReady, setInstallPromptReady] = useState(false);
+  const [popupShowSteps, setPopupShowSteps] = useState(false);
+  const [menuInstallNote, setMenuInstallNote] = useState(false);
+  const [appInstalled, setAppInstalled] = useState<boolean>(isStandaloneApp);
+  const [, setInstallUiTick] = useState(0);
+
+  useEffect(() => {
+    const onChange = () => {
+      setInstallUiTick((n) => n + 1);
+      if (installCompletedFlag) {
+        setAppInstalled(true);
+        setInstallSeen(true);
+      }
+    };
+    installPromptListeners.add(onChange);
+    return () => {
+      installPromptListeners.delete(onChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (installSeen || appInstalled) return;
+    const t = window.setTimeout(() => setInstallPromptReady(true), 1200);
+    return () => window.clearTimeout(t);
+  }, [installSeen, appInstalled]);
+
+  const showInstallPopup =
+    installPromptReady && !installSeen && !appInstalled;
+
+  const dismissInstallPopup = () => {
+    markInstallSeen();
+    setInstallSeen(true);
+  };
+
+  // Shared by the pop-up and the menu button. Resolves true when the
+  // browser's own install prompt was shown (accepting it sets the
+  // seen flag here and via the appinstalled event); false when no
+  // prompt is available and the caller should show the manual Add to
+  // Home Screen steps instead.
+  const tryNativeInstall = async (): Promise<boolean> => {
+    const promptEvent = deferredInstallPrompt;
+    if (!promptEvent) return false;
+    deferredInstallPrompt = null;
+    try {
+      await promptEvent.prompt();
+      const choice = await promptEvent.userChoice;
+      if (choice.outcome === "accepted") {
+        markInstallSeen();
+        setInstallSeen(true);
+      }
+    } catch {
+      // The browser refused the prompt — fall back to instructions.
+      notifyInstallListeners();
+      return false;
+    }
+    notifyInstallListeners();
+    return true;
+  };
+
+  const onPopupInstall = async () => {
+    const shown = await tryNativeInstall();
+    if (!shown) setPopupShowSteps(true);
+  };
+
+  const onMenuInstall = async () => {
+    const shown = await tryNativeInstall();
+    if (!shown) setMenuInstallNote((v) => !v);
+  };
+  // Podcast pill player — a show is loaded only while the pill is on
+  // screen (playing or paused); closing the pill stops the audio and
+  // unloads it. The hidden <audio> element (rendered with the pill)
+  // streams the episode from the creator's own host; `playerPlaying`,
+  // `playerTime` and `playerDuration` are driven by that element's
+  // real events, never by a timer.
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playerShow, setPlayerShow] = useState<PodcastShow | null>(null);
+  const [playerEpisodeObj, setPlayerEpisodeObj] =
+    useState<PlayerEpisode | null>(null);
+  const [playerPlaying, setPlayerPlaying] = useState(false);
+  const [playerTime, setPlayerTime] = useState(0);
+  const [playerDuration, setPlayerDuration] = useState(0);
+  const [playerFailed, setPlayerFailed] = useState(false);
+
+  const startEpisode = (show: PodcastShow, episode: PlayerEpisode) => {
+    setPlayerShow(show);
+    setPlayerEpisodeObj(episode);
+    setPlayerTime(0);
+    setPlayerDuration(episode.durationSecs);
+    setPlayerFailed(false);
+    setPlayerPlaying(false);
+    // The <audio> element mounts with the pill; start it once it is
+    // in the DOM (next frame). If the browser refuses, the pill stays
+    // paused and honest — pressing Play starts it from the tap.
+    requestAnimationFrame(() => {
+      const el = audioRef.current;
+      if (!el) return;
+      el.play().catch(() => setPlayerPlaying(false));
+    });
+  };
+  const playShowHere = (show: PodcastShow) => {
+    const episode = PODCAST_EPISODES[show.id];
+    if (!episode) return; // no verified playable episode — no player
+    startEpisode(show, {
+      title: episode.episodeTitle,
+      audioUrl: episode.audioUrl,
+      durationSecs: episode.durationSecs,
+    });
+  };
+  const playEpisodeHere = (
+    show: PodcastShow,
+    entry: PodcastEpisodeEntry,
+  ) => {
+    startEpisode(show, {
+      title: entry.title,
+      audioUrl: entry.audioUrl,
+      durationSecs: entry.durationSecs,
+    });
+  };
+  const togglePlayer = () => {
+    const el = audioRef.current;
+    if (!el || playerFailed) return;
+    if (el.paused) {
+      el.play().catch(() => setPlayerPlaying(false));
+    } else {
+      el.pause();
+    }
+  };
+  const skipPlayer = (deltaSeconds: number) => {
+    const el = audioRef.current;
+    if (!el) return;
+    const total =
+      Number.isFinite(el.duration) && el.duration > 0
+        ? el.duration
+        : playerDuration;
+    el.currentTime = Math.min(
+      Math.max(0, el.currentTime + deltaSeconds),
+      total > 0 ? total : el.currentTime + deltaSeconds,
+    );
+  };
+  const seekPlayer = (seconds: number) => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.currentTime = seconds;
+    setPlayerTime(seconds);
+  };
+  const closePlayer = () => {
+    const el = audioRef.current;
+    if (el) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    }
+    setPlayerShow(null);
+    setPlayerEpisodeObj(null);
+    setPlayerPlaying(false);
+    setPlayerTime(0);
+    setPlayerDuration(0);
+    setPlayerFailed(false);
+  };
+
+  // Background playback — the audio keeps playing when the phone
+  // sleeps / the screen locks or the user swaps to another app: the
+  // <audio> element is never paused on visibility changes, and the
+  // Media Session API registers it with the OS (lock-screen /
+  // notification controls: play, pause, back 10, forward 30, seek)
+  // so the system treats it as background media instead of a web page
+  // making noise. Closing the app for real still stops it: a pagehide
+  // that isn't a bfcache freeze pauses and unloads the audio, and the
+  // element itself dies with the page — nothing keeps playing after
+  // the app is gone.
+  useEffect(() => {
+    if (!playerShow || !playerEpisodeObj) return;
+    if (!("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      const artworkSrc = PODCAST_ARTWORK[playerShow.id];
+      ms.metadata = new MediaMetadata({
+        title: playerEpisodeObj.title,
+        artist: playerShow.name,
+        album: "ChipKick Podcasts",
+        artwork: artworkSrc
+          ? [
+              {
+                src: new URL(artworkSrc, window.location.href).href,
+                sizes: "512x512",
+                type: "image/jpeg",
+              },
+            ]
+          : [],
+      });
+    } catch {
+      // Metadata is a nicety — playback itself doesn't depend on it.
+    }
+    const setHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Unsupported action on this browser — skip it.
+      }
+    };
+    setHandler("play", () => {
+      audioRef.current?.play().catch(() => setPlayerPlaying(false));
+    });
+    setHandler("pause", () => {
+      audioRef.current?.pause();
+    });
+    setHandler("seekbackward", (details) => {
+      skipPlayer(-(details.seekOffset || 10));
+    });
+    setHandler("seekforward", (details) => {
+      skipPlayer(details.seekOffset || 30);
+    });
+    setHandler("seekto", (details) => {
+      if (details.seekTime != null) seekPlayer(details.seekTime);
+    });
+    return () => {
+      setHandler("play", null);
+      setHandler("pause", null);
+      setHandler("seekbackward", null);
+      setHandler("seekforward", null);
+      setHandler("seekto", null);
+      try {
+        ms.metadata = null;
+      } catch {
+        // ignore
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playerShow, playerEpisodeObj]);
+
+  // Keep the OS media controls in sync with the real playback state
+  // and position, from the audio element's own events.
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      ms.playbackState = playerShow
+        ? playerPlaying
+          ? "playing"
+          : "paused"
+        : "none";
+    } catch {
+      // ignore
+    }
+    if (playerShow && playerDuration > 0) {
+      try {
+        ms.setPositionState({
+          duration: playerDuration,
+          position: Math.min(playerTime, playerDuration),
+          playbackRate: 1,
+        });
+      } catch {
+        // Position state is best-effort.
+      }
+    }
+  }, [playerShow, playerPlaying, playerTime, playerDuration]);
+
+  // Full app close stops the audio. pagehide with persisted=false
+  // means the page is really going away (tab/app closed, navigation);
+  // a bfcache freeze (persisted=true) leaves the element untouched.
+  useEffect(() => {
+    const onPageHide = (e: PageTransitionEvent) => {
+      if (e.persisted) return;
+      const el = audioRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      }
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
   const [newsTeam, setNewsTeam] = useState<string | null>(initialView.newsTeam);
   // The league choice belongs to the Fixtures tab only: Fixtures,
   // Results and Standings follow it. Transfers is a combined
@@ -1391,7 +2256,9 @@ export function App() {
       ? `fixtures:${league}:${fixturesMode}`
       : tab === "transfers"
         ? `transfers:${transfersMode}`
-        : `news:${newsTeam ?? "all"}`;
+        : tab === "podcasts"
+          ? "podcasts"
+          : `news:${newsTeam ?? "all"}`;
   const viewKeyRef = useRef(viewKey);
   viewKeyRef.current = viewKey;
   const suppressScrollSave = useRef(false);
@@ -1475,6 +2342,23 @@ export function App() {
   const teamsQ = useQuery({
     queryKey: ["teams"],
     queryFn: () => api.getTeams({}),
+  });
+  // Search-only data: the unfiltered all-league news list (the main
+  // news query may be narrowed to one team) and every league's
+  // fixtures (the main fixtures query follows the selected league
+  // only). Both only fetch while the search panel is open, and share
+  // the React Query cache with the main queries.
+  const searchNewsQ = useQuery({
+    queryKey: ["news", "all"],
+    queryFn: () => api.getNews({}),
+    enabled: searchOpen,
+  });
+  const searchFixturesQs = useQueries({
+    queries: LEAGUES.map((l) => ({
+      queryKey: ["fixtures", l.id] as const,
+      queryFn: () => api.getFixtures({ league: l.id }),
+      enabled: searchOpen,
+    })),
   });
 
   // Background data refresh only. On success it invalidates the queries
@@ -1588,10 +2472,134 @@ export function App() {
     standings.length,
   ]);
 
+  // --- Whole-app search results --------------------------------------
+  // Plain substring matching over the app's real content, grouped as
+  // News / Fixtures / Transfers / Podcasts. A team name (e.g. "Villa")
+  // matches its team-news entry, its fixtures, transfer stories and
+  // deals naming it, and any podcast about it; a player matches
+  // transfer news, rumours and completed deals; a league matches its
+  // fixtures entry. Nothing is searched that the app doesn't hold.
+  const sq = searchQuery.trim().toLowerCase();
+  const sqActive = searchOpen && sq.length >= 2;
+  const sqHit = (...texts: (string | null | undefined)[]) =>
+    texts.some((t) => !!t && t.toLowerCase().includes(sq));
+  const searchTeams = sqActive
+    ? (teamsQ.data?.leagues ?? [])
+        .flatMap((l) =>
+          l.teams.map((team) => ({ team, leagueId: l.id as LeagueId, leagueLabel: l.label })),
+        )
+        .filter((r) => sqHit(r.team))
+        .slice(0, 4)
+    : [];
+  const searchNewsArticles = sqActive
+    ? (searchNewsQ.data?.articles ?? [])
+        .filter((a) => sqHit(a.headline, a.snippet, a.source))
+        .slice(0, 6)
+    : [];
+  const searchLeagueRows = sqActive
+    ? LEAGUES.filter((l) => sqHit(l.label)).map((l) => ({
+        leagueId: l.id,
+        leagueLabel: l.label,
+      }))
+    : [];
+  const searchFixtureRows = sqActive
+    ? LEAGUES.flatMap((l, i) =>
+        (searchFixturesQs[i]?.data?.fixtures ?? []).map((f) => ({
+          fixture: f,
+          leagueId: l.id,
+          leagueLabel: l.label,
+        })),
+      )
+        .filter((r) =>
+          sqHit(r.fixture.home_team, r.fixture.away_team, r.fixture.venue),
+        )
+        .sort((a, b) =>
+          a.fixture.kickoff_utc.localeCompare(b.fixture.kickoff_utc),
+        )
+        .slice(0, 6)
+    : [];
+  const searchTransferRows: {
+    key: string;
+    mode: TransfersMode;
+    title: string;
+    sub: string;
+    rumour: boolean;
+  }[] = [];
+  if (sqActive && transfersQ.data) {
+    for (const a of transfersQ.data.news) {
+      if (sqHit(a.headline, a.snippet, a.source)) {
+        searchTransferRows.push({
+          key: `news:${a.id}`,
+          mode: "news",
+          title: a.headline,
+          sub: `${a.source} · ${timeAgo(a.published_at)}`,
+          rumour: false,
+        });
+      }
+    }
+    for (const r of transfersQ.data.rumours) {
+      if (sqHit(r.headline, r.snippet, r.reported_by, r.source)) {
+        searchTransferRows.push({
+          key: `rumour:${r.id}`,
+          mode: "rumours",
+          title: r.headline,
+          sub: `Reported by ${r.reported_by}`,
+          rumour: true,
+        });
+      }
+    }
+    for (const d of transfersQ.data.completed) {
+      if (sqHit(d.player, d.from_club, d.to_club)) {
+        searchTransferRows.push({
+          key: `deal:${d.id}`,
+          mode: "completed",
+          title: d.player,
+          sub: `${d.from_club} → ${d.to_club} · ${d.deal_date}`,
+          rumour: false,
+        });
+      }
+    }
+    searchTransferRows.splice(7);
+  }
+  const searchPodcastRows = sqActive
+    ? PODCAST_GROUPS.flatMap((g) =>
+        g.shows.map((show) => {
+          const matchedEpisode = (
+            PODCAST_EPISODE_LISTS[show.id] ?? []
+          ).find((e) => sqHit(e.title));
+          return { show, groupLabel: g.label, matchedEpisode };
+        }),
+      )
+        .filter(
+          (r) =>
+            sqHit(
+              r.show.name,
+              r.show.hosts,
+              r.show.publisher,
+              r.groupLabel,
+            ) || !!r.matchedEpisode,
+        )
+        .slice(0, 6)
+    : [];
+  const searchResultCount =
+    searchTeams.length +
+    searchNewsArticles.length +
+    searchLeagueRows.length +
+    searchFixtureRows.length +
+    searchTransferRows.length +
+    searchPodcastRows.length;
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setSearchQuery("");
+  };
+
+  const playerEpisode: PlayerEpisode | null = playerEpisodeObj;
+
   const tabs: { id: Tab; label: string; Icon: typeof Newspaper }[] = [
     { id: "news", label: "News", Icon: Newspaper },
     { id: "fixtures", label: "Fixtures", Icon: CalendarDays },
     { id: "transfers", label: "Transfers", Icon: ArrowLeftRight },
+    { id: "podcasts", label: "Podcasts", Icon: Headphones },
   ];
 
   return (
@@ -1603,7 +2611,10 @@ export function App() {
               type="button"
               aria-label={menuOpen ? "Close menu" : "Open menu"}
               aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((v) => !v)}
+              onClick={() => {
+                setMenuOpen((v) => !v);
+                setSearchOpen(false);
+              }}
               className="absolute left-0 flex shrink-0 items-center justify-center rounded-full border border-[var(--border)] p-2 text-[var(--accent)]"
             >
               {menuOpen ? (
@@ -1615,41 +2626,294 @@ export function App() {
             <h1 className="wordmark whitespace-nowrap text-center text-[19px] leading-snug sm:text-[26px]">
               ChipKick
             </h1>
-            {/* Podcasts live here later — a placeholder for now: visible,
-                but it opens no page. Tapping it says when they're coming. */}
+            {/* Search — a magnifying glass, same size and position as
+                the hamburger on the left so the header stays even.
+                (Podcasts live in the footer tab now, so the old
+                headphones button here was a double-up.) Tapping it
+                opens the whole-app search below. */}
             <button
               type="button"
-              aria-label="Podcasts — coming soon"
-              aria-expanded={podcastNote}
-              onClick={() => setPodcastNote((v) => !v)}
+              aria-label={searchOpen ? "Close search" : "Search the app"}
+              aria-expanded={searchOpen}
+              onClick={() => {
+                if (searchOpen) {
+                  closeSearch();
+                } else {
+                  setSearchOpen(true);
+                  setMenuOpen(false);
+                }
+              }}
               className="absolute right-0 flex shrink-0 items-center justify-center rounded-full border border-[var(--border)] p-2 text-[var(--accent)]"
             >
-              <Headphones size={20} aria-hidden />
+              {searchOpen ? (
+                <X size={20} aria-hidden />
+              ) : (
+                <Search size={20} aria-hidden />
+              )}
             </button>
           </div>
 
-          {podcastNote ? (
-            <div className="mt-3 flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
-              <Headphones size={16} aria-hidden className="shrink-0 text-[var(--accent)]" />
-              <p className="min-w-0 flex-1 text-sm text-[var(--text)]">
-                Podcasts are coming soon — listen right here when they land.
-              </p>
-              <button
-                type="button"
-                aria-label="Dismiss podcasts note"
-                onClick={() => setPodcastNote(false)}
-                className="shrink-0 text-[var(--dim)]"
-              >
-                <X size={16} aria-hidden />
-              </button>
+          {searchOpen ? (
+            <div className="mt-3 border-t border-[var(--border-soft)] pt-3">
+              <div className="flex items-center gap-2 rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)] px-3 py-2">
+                <Search
+                  size={17}
+                  aria-hidden
+                  className="shrink-0 text-[var(--accent)]"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  autoFocus
+                  aria-label="Search news, teams, fixtures, transfers and podcasts"
+                  placeholder="Search a team, player, league or topic…"
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") closeSearch();
+                  }}
+                  className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setSearchQuery("")}
+                    className="shrink-0 text-[var(--dim)]"
+                  >
+                    <X size={16} aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+
+              {!sqActive ? (
+                <p className="px-1 pb-1 pt-3 text-sm leading-relaxed text-[var(--dim)]">
+                  Search the whole app — news headlines, teams, fixtures,
+                  transfers and podcasts. Try “Villa”.
+                </p>
+              ) : searchResultCount === 0 ? (
+                <p className="px-1 pb-1 pt-3 text-sm text-[var(--dim)]">
+                  {searchNewsQ.isFetching || searchFixturesQs.some((q) => q.isFetching)
+                    ? "Searching…"
+                    : `No matches for “${searchQuery.trim()}” in news, fixtures, transfers or podcasts.`}
+                </p>
+              ) : (
+                <div className="max-h-[60vh] overflow-y-auto pb-1">
+                  {searchTeams.length > 0 || searchNewsArticles.length > 0 ? (
+                    <section aria-label="News results">
+                      <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
+                        NEWS
+                      </p>
+                      {searchTeams.map((r) => (
+                        <button
+                          key={`team:${r.team}`}
+                          type="button"
+                          onClick={() => {
+                            setNewsTeam(r.team);
+                            setTab("news");
+                            closeSearch();
+                          }}
+                          className="flex w-full items-center gap-2.5 px-1 py-2 text-left"
+                        >
+                          <TeamAvatar name={r.team} size={28} />
+                          <span className="min-w-0">
+                            <span className="block truncate text-sm font-bold text-[var(--text)]">
+                              {r.team}
+                            </span>
+                            <span className="block text-xs text-[var(--dim)]">
+                              {r.leagueLabel} — team news
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                      {searchNewsArticles.map((a) => (
+                        <a
+                          key={`article:${a.id}`}
+                          href={a.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={closeSearch}
+                          className="block px-1 py-2 no-underline"
+                        >
+                          <span className="block text-sm leading-snug text-[var(--text)]">
+                            {a.headline}
+                          </span>
+                          <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                            {a.source} · {timeAgo(a.published_at)}
+                          </span>
+                        </a>
+                      ))}
+                    </section>
+                  ) : null}
+
+                  {searchLeagueRows.length > 0 || searchFixtureRows.length > 0 ? (
+                    <section aria-label="Fixtures results">
+                      <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
+                        FIXTURES
+                      </p>
+                      {searchLeagueRows.map((r) => (
+                        <button
+                          key={`league:${r.leagueId}`}
+                          type="button"
+                          onClick={() => {
+                            setLeague(r.leagueId);
+                            setFixturesMode("fixtures");
+                            setTab("fixtures");
+                            closeSearch();
+                          }}
+                          className="block w-full px-1 py-2 text-left"
+                        >
+                          <span className="block text-sm font-bold text-[var(--text)]">
+                            {r.leagueLabel}
+                          </span>
+                          <span className="block text-xs text-[var(--dim)]">
+                            Fixtures, results &amp; table
+                          </span>
+                        </button>
+                      ))}
+                      {searchFixtureRows.map((r) => {
+                        const played =
+                          r.fixture.home_score != null &&
+                          r.fixture.away_score != null;
+                        return (
+                          <button
+                            key={`fixture:${r.leagueId}:${r.fixture.id}`}
+                            type="button"
+                            onClick={() => {
+                              setLeague(r.leagueId);
+                              setFixturesMode(played ? "results" : "fixtures");
+                              setTab("fixtures");
+                              closeSearch();
+                            }}
+                            className="block w-full px-1 py-2 text-left"
+                          >
+                            <span className="flex items-center gap-2 text-sm text-[var(--text)]">
+                              <TeamAvatar name={r.fixture.home_team} size={24} />
+                              <span className="min-w-0 truncate">
+                                {r.fixture.home_team} v {r.fixture.away_team}
+                              </span>
+                              <TeamAvatar name={r.fixture.away_team} size={24} />
+                            </span>
+                            <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                              {r.leagueLabel} · {kickoffLabel(r.fixture.kickoff_utc)}
+                              {played
+                                ? ` · ${r.fixture.home_score} – ${r.fixture.away_score}`
+                                : ""}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </section>
+                  ) : null}
+
+                  {searchTransferRows.length > 0 ? (
+                    <section aria-label="Transfers results">
+                      <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
+                        TRANSFERS
+                      </p>
+                      {searchTransferRows.map((r) => (
+                        <button
+                          key={`transfer:${r.key}`}
+                          type="button"
+                          onClick={() => {
+                            setTransfersMode(r.mode);
+                            setTab("transfers");
+                            closeSearch();
+                          }}
+                          className="block w-full px-1 py-2 text-left"
+                        >
+                          <span className="block text-sm leading-snug text-[var(--text)]">
+                            {r.rumour ? (
+                              <span className="mr-1.5 inline-block rounded-full border border-dashed border-[var(--accent)] px-1.5 py-px align-middle text-[10px] font-extrabold tracking-widest text-[var(--accent)]">
+                                RUMOUR
+                              </span>
+                            ) : null}
+                            {r.title}
+                          </span>
+                          <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                            {r.sub}
+                          </span>
+                        </button>
+                      ))}
+                    </section>
+                  ) : null}
+
+                  {searchPodcastRows.length > 0 ? (
+                    <section aria-label="Podcasts results">
+                      <p className="px-1 pb-1 pt-3 text-[11px] font-extrabold tracking-widest text-[var(--accent)]">
+                        PODCASTS
+                      </p>
+                      {searchPodcastRows.map((r) => (
+                        <button
+                          key={`podcast:${r.show.id}`}
+                          type="button"
+                          onClick={() => {
+                            setTab("podcasts");
+                            closeSearch();
+                          }}
+                          className="block w-full px-1 py-2 text-left"
+                        >
+                          <span className="block text-sm font-bold leading-snug text-[var(--text)]">
+                            {r.show.name}
+                          </span>
+                          <span className="mt-0.5 block text-xs leading-snug text-[var(--dim)]">
+                            {r.matchedEpisode
+                              ? `Episode: ${r.matchedEpisode.title}`
+                              : `${r.show.hosts} · ${r.groupLabel}`}
+                          </span>
+                        </button>
+                      ))}
+                    </section>
+                  ) : null}
+                </div>
+              )}
             </div>
           ) : null}
 
           {menuOpen ? (
             <nav
               aria-label="Menu"
-              className="mt-3 border-t border-[var(--border-soft)] pb-1 pt-2"
+              // The menu lives inside the sticky header, so without a
+              // height cap an expanded section (How to use / About)
+              // taller than the screen is pinned off the bottom with
+              // no way to reach it — the sticky header never lets the
+              // page scroll it into view. Cap the panel to the visible
+              // screen (title row above, footer tabs below, plus safe
+              // areas) and scroll the panel itself, so the full text
+              // is always reachable on phone.
+              className="mt-3 max-h-[calc(100dvh-12rem)] overflow-y-auto overscroll-contain border-t border-[var(--border-soft)] pb-4 pt-2 [-webkit-overflow-scrolling:touch]"
             >
+              {/* Install — permanent, so the app can be installed from
+                  here any time, long after the first-load pop-up. */}
+              {appInstalled ? (
+                <p className="flex items-center gap-2.5 rounded-md px-2 py-2.5 text-base font-semibold text-[var(--dim)]">
+                  <Download
+                    size={19}
+                    aria-hidden
+                    className="shrink-0 text-[var(--accent)]"
+                  />
+                  Installed — it's on your home screen
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onMenuInstall}
+                  className="flex w-full items-center gap-2.5 rounded-md px-2 py-2.5 text-left text-base font-semibold text-[var(--text)]"
+                >
+                  <Download
+                    size={19}
+                    aria-hidden
+                    className="shrink-0 text-[var(--accent)]"
+                  />
+                  Install app
+                </button>
+              )}
+              {menuInstallNote && !appInstalled ? (
+                <p className="px-2 pb-3 text-sm leading-relaxed text-[var(--dim)]">
+                  {isIosDevice()
+                    ? "On iPhone or iPad: tap the Share icon in Safari, then “Add to Home Screen”. The ChipKick Football badge will sit on your home screen like any other app."
+                    : "In your browser menu (the three dots, top right) tap “Install app” or “Add to Home Screen”. The ChipKick Football badge will sit on your home screen like any other app."}
+                </p>
+              ) : null}
               <button
                 type="button"
                 aria-expanded={menuSection === "how"}
@@ -1671,6 +2935,12 @@ export function App() {
                     its stories.
                   </p>
                   <p className="mt-2">
+                    The magnifying glass at the top right searches the
+                    whole app — a team, player, league or topic — across
+                    news, fixtures, transfers and podcasts. Tap a result
+                    to go straight to it.
+                  </p>
+                  <p className="mt-2">
                     Fixtures: pick a league at the top, then switch between
                     Fixtures, Results and the table. The table shows P, W,
                     D, L and Pts — slide sideways for GD and GF.
@@ -1680,6 +2950,14 @@ export function App() {
                     confirmed news, rumours (always labelled RUMOUR, with
                     who reported them) and completed deals, no league
                     filter.
+                  </p>
+                  <p className="mt-2">
+                    Podcasts: the best football shows for every league.
+                    Play here streams the latest episode from the
+                    creator's own feed in the thin player above the
+                    footer, and Subscribe goes to its official subscribe
+                    page. Audio is never hosted here — full credit to
+                    the creators.
                   </p>
                   <p className="mt-2">
                     The app refreshes itself — new headlines, fixtures and
@@ -1703,19 +2981,115 @@ export function App() {
               {menuSection === "about" ? (
                 <div className="px-2 pb-3 text-sm leading-relaxed text-[var(--dim)]">
                   <p>
-                    ChipKickMedia is an independent fan app — not affiliated
-                    with the Premier League, UEFA, the EFL or any club or
-                    league.
+                    ChipKick is published by Heat Street Productions.
+                    Contact:{" "}
+                    <a
+                      href="mailto:info@heatstreet.com.au"
+                      className="font-semibold text-[var(--accent)]"
+                    >
+                      info@heatstreet.com.au
+                    </a>
+                    .
                   </p>
-                  <p className="mt-2">
-                    News comes from BBC Sport, The Guardian, Sky Sports,
-                    ESPN and reputable league sources — free to read, no
-                    paywalls. Fixtures and tables come from
-                    football-data.org, with TheSportsDB as fallback and
-                    API-Football as a cross-check.
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    We don't own the content
+                  </p>
+                  <p className="mt-1">
+                    ChipKick does not own the podcasts, news, fixtures,
+                    standings, results, transfers or any team logos or
+                    branding shown or linked here. Everything in this app
+                    comes from its original creators, publishers and data
+                    providers — we only collect, link to and play it from
+                    their sources, with full credit to the creators and
+                    rights holders named on each item. All rights stay
+                    with them.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    News
+                  </p>
+                  <p className="mt-1">
+                    News stories are shown as a headline, a short snippet,
+                    the source's name and the time published, with a link
+                    out to the full story on the publisher's own site. We
+                    use official RSS feeds and free-to-read sources only —
+                    no paywalled articles, no full article text copied
+                    into the app, and no photos we don't have the rights
+                    to use. Stories belong to their publishers.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    Podcasts
+                  </p>
+                  <p className="mt-1">
+                    Podcast audio streams directly from each creator's
+                    own RSS feed and host — we do not host, copy or store
+                    any audio files ourselves, so every listen counts for
+                    the creator at their own host. Every show is credited
+                    to its creators and publisher on its card, and
+                    Subscribe links go to the show's official page, so
+                    subscriptions credit the creators too.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    Fixtures, results, standings &amp; transfers
+                  </p>
+                  <p className="mt-1">
+                    Match data comes from football-data.org,
+                    API-Football and TheSportsDB, credited as their terms
+                    require. Transfer news, rumours and completed deals
+                    come from the news sources named on each item —
+                    rumours are always labelled RUMOUR with who reported
+                    them, and are not presented as fact.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    Team names, colours &amp; avatars
+                  </p>
+                  <p className="mt-1">
+                    Team names are used only to identify the clubs. The
+                    small shirt avatars are drawn from club colours and
+                    initials for identification only — no club crests,
+                    logos or other trademarks are reproduced. Clubs keep
+                    all rights in their own names, colours and marks, and
+                    nothing here implies a club endorses this app.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    No affiliation
+                  </p>
+                  <p className="mt-1">
+                    ChipKick is an independent app. It is not affiliated
+                    with, endorsed by or connected to the Premier League,
+                    UEFA, La Liga, Serie A, the Bundesliga, Ligue 1, the
+                    Primeira Liga, or any club, league, broadcaster,
+                    publisher or podcast creator featured here. League
+                    and competition names are used only to describe the
+                    coverage.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    Privacy
+                  </p>
+                  <p className="mt-1">
+                    This app collects no personal data beyond what it
+                    needs to work: there are no accounts and no sign-up,
+                    and your team and league choices are stored only so
+                    the app can show them back to you. We don't sell
+                    personal information. Links out to publishers,
+                    podcast pages and data sources are covered by those
+                    sites' own privacy policies.
+                  </p>
+                  <p className="mt-3 font-semibold text-[var(--text)]">
+                    Provided as-is
+                  </p>
+                  <p className="mt-1">
+                    Scores, fixtures, tables, news and transfer
+                    information are provided as-is, as supplied by the
+                    sources above. We check data before publishing it,
+                    but mistakes, delays and changes by the sources can
+                    still happen — always check the official source for
+                    anything that matters. If you are a rights holder and
+                    believe something here shouldn't be, contact us at
+                    the address above and we will fix or remove it
+                    promptly.
                   </p>
                   {news.data?.updated_at ? (
-                    <p className="mt-2">
+                    <p className="mt-3">
                       News updated {timeAgo(news.data.updated_at)}.
                     </p>
                   ) : null}
@@ -1726,7 +3100,11 @@ export function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-4 pb-28 pt-4">
+      <main
+        className={`mx-auto max-w-3xl px-4 pt-4 ${
+          playerShow ? "pb-36" : "pb-28"
+        }`}
+      >
         {refresh.isError ? (
           <p role="alert" className="mb-4 rounded-[var(--radius)] border border-[var(--loss)] bg-[var(--surface)] px-3 py-2 text-sm text-[var(--text)]">
             The latest didn't load — everything below is the last good copy,
@@ -1799,14 +3177,151 @@ export function App() {
                 />
               )
             ) : null}
+            {tab === "podcasts" ? (
+              <PodcastsView
+                activeShowId={playerShow?.id ?? null}
+                activeAudioUrl={playerEpisodeObj?.audioUrl ?? null}
+                onPlayHere={playShowHere}
+                onPlayEpisode={playEpisodeHere}
+              />
+            ) : null}
           </>
         )}
       </main>
 
+      {/* Install pop-up — FIRST load only. `installSeen` (backed by
+          localStorage) is set the moment it is dismissed or the
+          install is accepted / completes, so it never shows again on
+          this device; the hamburger menu keeps a permanent Install
+          button for later. The backdrop tap counts as a dismissal. */}
+      {showInstallPopup ? (
+        <div
+          className="fixed inset-0 z-40 flex items-end justify-center bg-black/60 px-4 pb-safe-offset-6 sm:items-center"
+          onClick={dismissInstallPopup}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Install ChipKick"
+            className="w-full max-w-sm rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3.5">
+              <img
+                src={appIconUrl}
+                alt="ChipKick Football badge"
+                className="h-16 w-16 shrink-0 rounded-2xl"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-lg font-bold leading-snug text-[var(--text)]">
+                  Install ChipKick
+                </p>
+                <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+                  Put ChipKick on your home screen — one tap to
+                  spoiler-free news, fixtures, transfers and podcasts.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss install prompt"
+                onClick={dismissInstallPopup}
+                className="shrink-0 p-1 text-[var(--dim)]"
+              >
+                <X size={18} aria-hidden />
+              </button>
+            </div>
+            {popupShowSteps ? (
+              <>
+                <p className="mt-4 text-sm leading-relaxed text-[var(--dim)]">
+                  {isIosDevice()
+                    ? "Tap the Share icon in Safari, then “Add to Home Screen” — the ChipKick Football badge will sit on your home screen like any other app."
+                    : "Open your browser menu (the three dots, top right) and tap “Install app” or “Add to Home Screen” — the ChipKick Football badge will sit on your home screen like any other app."}
+                </p>
+                <button
+                  type="button"
+                  onClick={dismissInstallPopup}
+                  className="mt-4 w-full rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)]"
+                >
+                  Got it
+                </button>
+              </>
+            ) : (
+              <div className="mt-4 flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={onPopupInstall}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)]"
+                >
+                  <Download size={17} aria-hidden />
+                  Install app
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissInstallPopup}
+                  className="flex-1 rounded-full border border-[var(--border)] px-4 py-2.5 text-sm font-semibold text-[var(--text)]"
+                >
+                  Not now
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Podcast player — JUST the thin pill, fixed just above the
+          footer tabs, plus a hidden <audio> element that streams the
+          episode from the creator's own host. There is no embed and
+          no visible card of any kind. Rendered only while a show is
+          loaded; Close stops the audio and hides the pill. */}
+      {playerShow && playerEpisode ? (
+        <div className="pointer-events-none fixed inset-x-0 bottom-safe-offset-16 z-20 px-3">
+          <div className="mx-auto max-w-3xl">
+            <audio
+              ref={audioRef}
+              key={playerEpisode.audioUrl}
+              src={playerEpisode.audioUrl}
+              preload="auto"
+              hidden
+              aria-hidden
+              onPlay={() => setPlayerPlaying(true)}
+              onPause={() => setPlayerPlaying(false)}
+              onTimeUpdate={(e) =>
+                setPlayerTime(e.currentTarget.currentTime)
+              }
+              onLoadedMetadata={(e) => {
+                const d = e.currentTarget.duration;
+                if (Number.isFinite(d) && d > 0) setPlayerDuration(d);
+              }}
+              onDurationChange={(e) => {
+                const d = e.currentTarget.duration;
+                if (Number.isFinite(d) && d > 0) setPlayerDuration(d);
+              }}
+              onEnded={() => setPlayerPlaying(false)}
+              onError={() => {
+                setPlayerPlaying(false);
+                setPlayerFailed(true);
+              }}
+            />
+            <PillPlayer
+              show={playerShow}
+              episode={playerEpisode}
+              playing={playerPlaying}
+              currentTime={playerTime}
+              duration={playerDuration}
+              failed={playerFailed}
+              onToggle={togglePlayer}
+              onSkip={skipPlayer}
+              onSeek={seekPlayer}
+              onClose={closePlayer}
+            />
+          </div>
+        </div>
+      ) : null}
+
       <footer className="fixed inset-x-0 bottom-0 z-10 border-t border-[var(--border)] bg-[var(--bg)] pb-safe">
         <nav
           aria-label="Sections"
-          className="mx-auto grid max-w-3xl grid-cols-3 px-2"
+          className="mx-auto grid max-w-3xl grid-cols-4 px-2"
         >
           {tabs.map(({ id, label, Icon }) => {
             const active = tab === id;

@@ -110,9 +110,10 @@ for (const output of result.outputs) {
 }
 
 /* Static install files (client/public/) are not part of the
-   bundle; copy them into the publish root when present. This app
-   currently ships none — the copy is guarded so the build works
-   either way. */
+   bundle; copy them into the publish root. This app ships the
+   PWA manifest and the ChipKick Football install icons there
+   (manifest.webmanifest, icon-192.png, icon-512.png,
+   icon-maskable-512.png, apple-touch-icon.png). */
 await cp("./client/public", OUTDIR, { recursive: true }).catch(() => {});
 
 console.log(`Netlify client built to ${OUTDIR} (${result.outputs.length} outputs)`);

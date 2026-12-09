@@ -158,9 +158,20 @@ async function getTeams() {
 }
 
 async function getFixtures(args) {
+  // Honest empty state: an explicitly given league that isn't one of
+  // the seven returns an empty list for that league — never Premier
+  // League data. Premier League is only the default when no league
+  // argument is given at all.
+  if (
+    typeof args?.league === "string" &&
+    args.league !== "" &&
+    !LEAGUES.some((l) => l.id === args.league)
+  ) {
+    return { fixtures: [], updated_at: null };
+  }
   const cache = await healCache("fixtures.json", "fixtures", runFullRefresh);
   const settings = await readSettings();
-  const league = typeof args?.league === "string" ? args.league : LEAGUE.id;
+  const league = typeof args?.league === "string" && args.league !== "" ? args.league : LEAGUE.id;
   const rows = (Array.isArray(cache?.fixtures) ? [...cache.fixtures] : [])
     .filter((r) => r.league === league)
     .sort((a, b) => a.round - b.round || a.kickoffUtc.localeCompare(b.kickoffUtc));
@@ -182,9 +193,18 @@ async function getFixtures(args) {
 }
 
 async function getStandings(args) {
+  // Same honest-empty rule as getFixtures: unknown league id → empty
+  // list, never a Premier League fallback.
+  if (
+    typeof args?.league === "string" &&
+    args.league !== "" &&
+    !LEAGUES.some((l) => l.id === args.league)
+  ) {
+    return { standings: [], updated_at: null };
+  }
   const cache = await healCache("standings.json", "fixtures", runFullRefresh);
   const settings = await readSettings();
-  const league = typeof args?.league === "string" ? args.league : LEAGUE.id;
+  const league = typeof args?.league === "string" && args.league !== "" ? args.league : LEAGUE.id;
   const rows = (Array.isArray(cache?.standings) ? [...cache.standings] : [])
     .filter((r) => r.league === league)
     .sort((a, b) => a.rank - b.rank);
@@ -402,9 +422,9 @@ export default async (req) => {
       case "getTeams":
         return json(200, await getTeams());
       case "getFixtures":
-        return json(200, await getFixtures());
+        return json(200, await getFixtures(args));
       case "getStandings":
-        return json(200, await getStandings());
+        return json(200, await getStandings(args));
       case "getTransfers":
         return json(200, await getTransfers());
       case "getFollowedTeam":

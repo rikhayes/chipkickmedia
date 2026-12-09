@@ -63,12 +63,12 @@ const SEASON_YEAR = 2026; // football-data.org / API-Football season pin: 2026 =
 
 export type LeagueId =
   | "premier-league"
+  | "champions-league"
   | "la-liga"
   | "serie-a"
   | "bundesliga"
   | "ligue-1"
-  | "primeira-liga"
-  | "champions-league";
+  | "primeira-liga";
 
 interface NewsFeed {
   source: string;
@@ -280,6 +280,31 @@ export const LEAGUES: LeagueConfig[] = [
             : "",
   },
   {
+    id: "champions-league",
+    label: "Champions League",
+    fdCode: "CL",
+    afLeagueId: 2,
+    tsdbId: null,
+    rounds: 8,
+    perRound: 18,
+    teamCount: 36,
+    totalFixtures: 144,
+    newsFeeds: [
+      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/champions-league/rss.xml" },
+      { source: "The Guardian", url: "https://www.theguardian.com/football/championsleague/rss" },
+      ESPN_SOCCER_FEED,
+    ],
+    clubTerms: CHAMPIONS_LEAGUE_CLUB_TERMS,
+    officialTeams: CHAMPIONS_LEAGUE_TEAMS,
+    officialSource: "UEFA — 2026-27 league phase draw, 27 August 2026 (36 clubs, 8 matchdays)",
+    zoneForRank: (rank) =>
+      rank <= 8
+        ? "Round of 16"
+        : rank <= 24
+          ? "Knockout play-offs"
+          : "Eliminated",
+  },
+  {
     id: "la-liga",
     label: "La Liga",
     fdCode: "PD",
@@ -436,31 +461,6 @@ export const LEAGUES: LeagueConfig[] = [
                 : rank >= 17
                   ? "Relegation - Liga Portugal 2"
                   : "",
-  },
-  {
-    id: "champions-league",
-    label: "Champions League",
-    fdCode: "CL",
-    afLeagueId: 2,
-    tsdbId: null,
-    rounds: 8,
-    perRound: 18,
-    teamCount: 36,
-    totalFixtures: 144,
-    newsFeeds: [
-      { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/champions-league/rss.xml" },
-      { source: "The Guardian", url: "https://www.theguardian.com/football/championsleague/rss" },
-      ESPN_SOCCER_FEED,
-    ],
-    clubTerms: CHAMPIONS_LEAGUE_CLUB_TERMS,
-    officialTeams: CHAMPIONS_LEAGUE_TEAMS,
-    officialSource: "UEFA — 2026-27 league phase draw, 27 August 2026 (36 clubs, 8 matchdays)",
-    zoneForRank: (rank) =>
-      rank <= 8
-        ? "Round of 16"
-        : rank <= 24
-          ? "Knockout play-offs"
-          : "Eliminated",
   },
 ];
 
@@ -1860,6 +1860,16 @@ const refreshResponse = z.object({
   checks_total: z.number(),
   blocked: z.boolean(),
   primary_source: z.string(),
+  // Per-league fixture/standings counts from the published cache, so
+  // a refresh summary shows verifiably which leagues actually loaded.
+  leagues: z.array(
+    z.object({
+      league: z.string(),
+      fixtures: z.number(),
+      standings: z.number(),
+      status: z.string(),
+    }),
+  ),
 });
 
 const accuracyResponse = z.object({
@@ -1907,7 +1917,7 @@ function rowToRun(r: typeof schema.accuracyRuns.$inferSelect): z.infer<typeof ru
 // Actions
 // ---------------------------------------------------------------------------
 
-const leagueArg = z.enum(["premier-league", "la-liga", "serie-a", "bundesliga", "ligue-1", "primeira-liga", "champions-league"]).optional();
+const leagueArg = z.enum(["premier-league", "champions-league", "la-liga", "serie-a", "bundesliga", "ligue-1", "primeira-liga"]).optional();
 
 
 
@@ -2418,171 +2428,226 @@ export const Actions = {
       let plChecksTotal = 0;
       let plPrimary = "TheSportsDB (working primary)";
 
-      // Completed deals are fetched once (BBC's done-deals articles) and
-      // filtered per league below — fetching them per league would fetch
-      // the same articles seven times.
+      // Per-league Phase 1 outcome, reported in the refresh summary
+      // so it is verifiable which leagues actually loaded.
+      const leagueStatus = new Map<string, string>();
+
+      // ----------------------------------------------------------------
+      // Phase 1 — fixtures + standings for ALL seven leagues FIRST.
+      // One league at a time, each in its own try/catch so one league
+      // failing never aborts the others, and each league published
+      // immediately as it passes the guards. News and transfers are
+      // NOT touched here — their slow fetches used to run inside this
+      // loop and starved the later leagues; they run in Phase 2.
+      // ----------------------------------------------------------------
+      for (const league of LEAGUES) {
+        try {
+          // Layer 1 — primary fetch. football-data.org covers all seven
+          // competitions on its free tier (PL, PD, SA, BL1, FL1, PPL, CL);
+          // every league otherwise runs on TheSportsDB round-by-round
+          // (the working primary), recorded honestly. Champions League
+          // has no TheSportsDB coverage, so without a football-data.org
+          // key it stays unpublished.
+          let primarySource = "TheSportsDB (working primary)";
+          let fixtures: FixtureInsert[] = [];
+          let primaryError = "";
+          if (fdKey) {
+            try {
+              fixtures = await collectFixturesFootballData(fdKey, league);
+              if (fixtures.length > 0) primarySource = "Football-Data.org";
+              else primaryError = "football-data.org returned no matches";
+            } catch (e) {
+              primaryError = e instanceof Error ? e.message : "football-data.org failed";
+            }
+          }
+          // `staged` means this league's first sweep is still accumulating
+          // in the staging area: nothing is checked or published for it
+          // yet, and its (empty or previous) published cache stays as is.
+          let staged = false;
+          let fromStaging = false;
+          if (fixtures.length === 0 && league.tsdbId) {
+            const published = await loadFixturesFor(league.id);
+            if (isCompleteSet(published, league)) {
+              const live = liveRoundsFor(published);
+              const res = await sweepRounds(league, season, published, live, roundBudget).catch(
+                () => ({ rows: published, fetchedRounds: 0 }),
+              );
+              // Rounds were due but every fetch failed: the source is
+              // unreachable, which must read as a failed fetch (blocked,
+              // cache kept), never as "nothing changed".
+              fixtures = live.length > 0 && res.fetchedRounds === 0 ? [] : res.rows;
+            } else {
+              const stagingRows = await loadFixturesFor(`staging:${league.id}`);
+              const base = stagingRows.map((f) => ({ ...f, league: league.id }));
+              const res = await sweepRounds(
+                league, season, base, missingRoundsFor(base, league), roundBudget,
+              ).catch(() => ({ rows: base, fetchedRounds: 0 }));
+              await persistStaging(league, res.rows);
+              if (isCompleteSet(res.rows, league)) {
+                fixtures = res.rows;
+                fromStaging = true;
+              } else {
+                staged = true;
+                fixtures = res.rows;
+              }
+            }
+            if (fdKey) {
+              primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
+            }
+          } else if (fixtures.length === 0 && !league.tsdbId) {
+            primaryError =
+              "No TheSportsDB coverage for this competition — football-data.org key required";
+          }
+
+          const standings: StandingInsert[] =
+            fixtures.length > 0
+              ? computeStandings(
+                  fixtures.map((f) => ({
+                    homeTeam: f.homeTeam, awayTeam: f.awayTeam,
+                    homeBadge: f.homeBadge ?? "", awayBadge: f.awayBadge ?? "",
+                    kickoffUtc: f.kickoffUtc, homeScore: f.homeScore ?? null, awayScore: f.awayScore ?? null,
+                  })),
+                  league,
+                )
+              : [];
+
+          // Layers 3 + 4 — official club set and fail-closed guards, per
+          // league. The publish decision uses the internal checks only:
+          // the API-Football cross-check is advisory (critical: false)
+          // and runs AFTER publishing, below, so it can never delay a
+          // league's publish.
+          const checks = fixtures.length > 0 ? runAccuracyChecks(fixtures, standings, league, null) : [];
+          const criticalFailed = fixtures.length === 0 || checks.some((c) => c.critical && !c.passed);
+          if (fixtures.length > 0) anyData = true;
+
+          if (staged) {
+            // First sweep still accumulating: record the progress honestly
+            // (the check details show how many rounds are still missing)
+            // but do not flag the league blocked and do not touch its
+            // published cache. The next refresh resumes the sweep.
+            await recordRun(db, {
+              startedAt, status: "blocked", primarySource, crosscheckSource: "Recomputed table from fixtures",
+              fixtures, standings, checks, blockedOverwrite: false, league,
+            });
+            await setSetting(db, `accuracy_status_${league.id}`, "loading");
+            leagueStatus.set(league.id, "loading");
+            if (league.id === "premier-league") {
+              plPrimary = primarySource;
+              plChecksPassed = checks.filter((c) => c.passed).length;
+              plChecksTotal = checks.length;
+            }
+            continue;
+          }
+
+          if (criticalFailed) {
+            // Fail-closed for this league only: its last verified
+            // fixtures/standings stay live; the other leagues are unaffected.
+            // A complete staged set that failed the checks is discarded —
+            // it may have been fetched from a stale source cache, and
+            // keeping it would block the league forever.
+            if (fromStaging) await clearStaging(league);
+            anyBlocked = true;
+            await recordRun(db, {
+              startedAt, status: "blocked", primarySource, crosscheckSource: "Recomputed table from fixtures",
+              fixtures, standings, checks, blockedOverwrite: fixtures.length > 0, league,
+            });
+            await setSetting(db, `accuracy_status_${league.id}`, "blocked");
+            leagueStatus.set(league.id, "blocked");
+            if (league.id === "premier-league") {
+              plPrimary = primarySource;
+              plChecksPassed = checks.filter((c) => c.passed).length;
+              plChecksTotal = checks.length;
+              plStatus = "blocked";
+              await setSetting(db, "accuracy_status", "blocked");
+              await setSetting(db, "is_stale", "1");
+              await setSetting(db, "primary_source", primarySource);
+              await setSetting(db, "crosscheck_source", "Recomputed table from fixtures");
+            }
+            continue;
+          }
+
+          // Staging is cleared BEFORE publishing: staged rows share event
+          // ids with the rows about to be published (same table, id is the
+          // primary key), so publishing first would collide with them.
+          await clearStaging(league);
+          await publishLeagueData(league, fixtures, standings);
+
+          // Advisory API-Football cross-check — AFTER this league has
+          // published, bounded to 6s. Its check is critical: false, so
+          // it can only annotate the recorded run, never block or delay
+          // a publish.
+          let finalChecks = checks;
+          let crosscheckSource = "Recomputed table from fixtures";
+          if (afKey) {
+            const external = await Promise.race([
+              fetchApiFootballSummary(afKey, league),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 6000)),
+            ]).catch(() => null);
+            if (external) {
+              crosscheckSource = external.ok
+                ? "API-Football + recomputed table"
+                : "Recomputed table from fixtures (API-Football unavailable)";
+              finalChecks = runAccuracyChecks(fixtures, standings, league, external);
+            }
+          }
+
+          const status = finalChecks.some((c) => !c.critical && !c.passed) ? "degraded" : "verified";
+          await recordRun(db, {
+            startedAt, status, primarySource, crosscheckSource,
+            fixtures, standings, checks: finalChecks, blockedOverwrite: false, league,
+          });
+          await setSetting(db, `accuracy_status_${league.id}`, status);
+          leagueStatus.set(league.id, status);
+          if (league.id === "premier-league") {
+            plPrimary = primarySource;
+            plChecksPassed = finalChecks.filter((c) => c.passed).length;
+            plChecksTotal = finalChecks.length;
+            plStatus = status;
+            await setSetting(db, "last_verified_at", nowIso);
+            await setSetting(db, "accuracy_status", status);
+            await setSetting(db, "is_stale", "0");
+            await setSetting(db, "primary_source", primarySource);
+            await setSetting(db, "crosscheck_source", crosscheckSource);
+            if (primaryError) await setSetting(db, "primary_note", primaryError);
+          }
+        } catch {
+          // One league failing never aborts the other leagues.
+          anyBlocked = true;
+          leagueStatus.set(league.id, "failed");
+        }
+      }
+
+      // ----------------------------------------------------------------
+      // Phase 2 — news + transfers for all leagues, only after every
+      // league's fixtures/standings have been attempted and published.
+      // News/transfers can never delay or block fixture publishing.
+      // Completed deals are fetched once (BBC's done-deals articles)
+      // and filtered per league — fetching them per league would
+      // fetch the same articles seven times.
+      // ----------------------------------------------------------------
       const allCompletedDeals = await collectAllCompletedDeals().catch(
         () => [] as TaggedDeal[],
       );
-
       for (const league of LEAGUES) {
-        // Layer 1 — primary fetch. football-data.org covers all seven
-        // competitions on its free tier (PL, PD, SA, BL1, FL1, PPL, CL);
-        // every league otherwise runs on TheSportsDB round-by-round
-        // (the working primary), recorded honestly. Champions League
-        // has no TheSportsDB coverage, so without a football-data.org
-        // key it stays unpublished.
-        let primarySource = "TheSportsDB (working primary)";
-        let fixtures: FixtureInsert[] = [];
-        let primaryError = "";
-        if (fdKey) {
-          try {
-            fixtures = await collectFixturesFootballData(fdKey, league);
-            if (fixtures.length > 0) primarySource = "Football-Data.org";
-            else primaryError = "football-data.org returned no matches";
-          } catch (e) {
-            primaryError = e instanceof Error ? e.message : "football-data.org failed";
+        try {
+          const [news, transferNews, rumourItems] = await Promise.all([
+            collectNews(league).catch(() => [] as RawArticle[]),
+            collectTransferNews(league).catch(() => [] as RawArticle[]),
+            collectRumours(league).catch(() => [] as RumourItem[]),
+          ]);
+          const completedDeals = allCompletedDeals.filter((d) =>
+            d.leagueIds.includes(league.id),
+          );
+          // News and transfers are independent of the fixture guards:
+          // each non-empty list replaces its own league's cache either way.
+          if (news.length > 0) {
+            await publishNewsFor(league, news);
+            anyData = true;
           }
-        }
-        // `staged` means this league's first sweep is still accumulating
-        // in the staging area: nothing is checked or published for it
-        // yet, and its (empty or previous) published cache stays as is.
-        let staged = false;
-        let fromStaging = false;
-        if (fixtures.length === 0 && league.tsdbId) {
-          const published = await loadFixturesFor(league.id);
-          if (isCompleteSet(published, league)) {
-            const live = liveRoundsFor(published);
-            const res = await sweepRounds(league, season, published, live, roundBudget).catch(
-              () => ({ rows: published, fetchedRounds: 0 }),
-            );
-            // Rounds were due but every fetch failed: the source is
-            // unreachable, which must read as a failed fetch (blocked,
-            // cache kept), never as "nothing changed".
-            fixtures = live.length > 0 && res.fetchedRounds === 0 ? [] : res.rows;
-          } else {
-            const stagingRows = await loadFixturesFor(`staging:${league.id}`);
-            const base = stagingRows.map((f) => ({ ...f, league: league.id }));
-            const res = await sweepRounds(
-              league, season, base, missingRoundsFor(base, league), roundBudget,
-            ).catch(() => ({ rows: base, fetchedRounds: 0 }));
-            await persistStaging(league, res.rows);
-            if (isCompleteSet(res.rows, league)) {
-              fixtures = res.rows;
-              fromStaging = true;
-            } else {
-              staged = true;
-              fixtures = res.rows;
-            }
-          }
-          if (fdKey) {
-            primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
-          }
-        } else if (fixtures.length === 0 && !league.tsdbId) {
-          primaryError =
-            "No TheSportsDB coverage for this competition — football-data.org key required";
-        }
-
-        // Layer 2b — API-Football cross-check, every league.
-        let external: CrossSummary | null = null;
-        let crosscheckSource = "Recomputed table from fixtures";
-        if (afKey) {
-          external = await fetchApiFootballSummary(afKey, league);
-          crosscheckSource = external.ok
-            ? "API-Football + recomputed table"
-            : "Recomputed table from fixtures (API-Football unavailable)";
-        }
-
-        const [news, transferNews, rumourItems] = await Promise.all([
-          collectNews(league).catch(() => [] as RawArticle[]),
-          collectTransferNews(league).catch(() => [] as RawArticle[]),
-          collectRumours(league).catch(() => [] as RumourItem[]),
-        ]);
-        const completedDeals = allCompletedDeals.filter((d) =>
-          d.leagueIds.includes(league.id),
-        );
-        const standings: StandingInsert[] =
-          fixtures.length > 0
-            ? computeStandings(
-                fixtures.map((f) => ({
-                  homeTeam: f.homeTeam, awayTeam: f.awayTeam,
-                  homeBadge: f.homeBadge ?? "", awayBadge: f.awayBadge ?? "",
-                  kickoffUtc: f.kickoffUtc, homeScore: f.homeScore ?? null, awayScore: f.awayScore ?? null,
-                })),
-                league,
-              )
-            : [];
-
-        // Layers 3 + 4 — official club set and fail-closed guards, per league.
-        const checks = fixtures.length > 0 ? runAccuracyChecks(fixtures, standings, league, external) : [];
-        const criticalFailed = fixtures.length === 0 || checks.some((c) => c.critical && !c.passed);
-        if (news.length > 0 || fixtures.length > 0) anyData = true;
-        if (league.id === "premier-league") {
-          plPrimary = primarySource;
-          plChecksPassed = checks.filter((c) => c.passed).length;
-          plChecksTotal = checks.length;
-        }
-
-        // News and transfers are independent of the fixture guards: each
-        // non-empty list replaces its own league's cache either way.
-        if (news.length > 0) await publishNewsFor(league, news);
-        await publishTransfersFor(league, transferNews, rumourItems, completedDeals);
-
-        if (staged) {
-          // First sweep still accumulating: record the progress honestly
-          // (the check details show how many rounds are still missing)
-          // but do not flag the league blocked and do not touch its
-          // published cache. The next refresh resumes the sweep.
-          await recordRun(db, {
-            startedAt, status: "blocked", primarySource, crosscheckSource,
-            fixtures, standings, checks, blockedOverwrite: false, league,
-          });
-          await setSetting(db, `accuracy_status_${league.id}`, "loading");
-          continue;
-        }
-
-        if (criticalFailed) {
-          // Fail-closed for this league only: its last verified
-          // fixtures/standings stay live; the other league is unaffected.
-          // A complete staged set that failed the checks is discarded —
-          // it may have been fetched from a stale source cache, and
-          // keeping it would block the league forever.
-          if (fromStaging) await clearStaging(league);
-          anyBlocked = true;
-          await recordRun(db, {
-            startedAt, status: "blocked", primarySource, crosscheckSource,
-            fixtures, standings, checks, blockedOverwrite: fixtures.length > 0, league,
-          });
-          await setSetting(db, `accuracy_status_${league.id}`, "blocked");
-          if (league.id === "premier-league") {
-            plStatus = "blocked";
-            await setSetting(db, "accuracy_status", "blocked");
-            await setSetting(db, "is_stale", "1");
-            await setSetting(db, "primary_source", primarySource);
-            await setSetting(db, "crosscheck_source", crosscheckSource);
-          }
-          continue;
-        }
-
-        // Staging is cleared BEFORE publishing: staged rows share event
-        // ids with the rows about to be published (same table, id is the
-        // primary key), so publishing first would collide with them.
-        await clearStaging(league);
-        await publishLeagueData(league, fixtures, standings);
-        const status = checks.some((c) => !c.critical && !c.passed) ? "degraded" : "verified";
-        await recordRun(db, {
-          startedAt, status, primarySource, crosscheckSource,
-          fixtures, standings, checks, blockedOverwrite: false, league,
-        });
-        await setSetting(db, `accuracy_status_${league.id}`, status);
-        if (league.id === "premier-league") {
-          plStatus = status;
-          await setSetting(db, "last_verified_at", nowIso);
-          await setSetting(db, "accuracy_status", status);
-          await setSetting(db, "is_stale", "0");
-          await setSetting(db, "primary_source", primarySource);
-          await setSetting(db, "crosscheck_source", crosscheckSource);
-          if (primaryError) await setSetting(db, "primary_note", primaryError);
+          await publishTransfersFor(league, transferNews, rumourItems, completedDeals);
+        } catch {
+          // This league's news/transfers stay as last published; the
+          // other leagues are unaffected.
         }
       }
 
@@ -2620,6 +2685,12 @@ export const Actions = {
         checks_total: plChecksTotal,
         blocked: anyBlocked,
         primary_source: plPrimary,
+        leagues: LEAGUES.map((league) => ({
+          league: league.id,
+          fixtures: fixtureRows.filter((r) => r.league === league.id).length,
+          standings: standingRows.filter((r) => r.league === league.id).length,
+          status: leagueStatus.get(league.id) ?? "failed",
+        })),
       };
     },
   }),
