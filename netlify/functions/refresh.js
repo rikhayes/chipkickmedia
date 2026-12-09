@@ -8,6 +8,11 @@
  * itself is a plain HTTP function, so opening
  * /.netlify/functions/refresh in a browser runs the refresh
  * immediately and returns the refresh summary as JSON.
+ * ?league=<id> refreshes ONE league only (per-league refresh,
+ * 2026-12-10): one source fetch, accuracy checks and publish for
+ * that league, well inside the 10s sync cap; no media scan, no
+ * news/transfers, and no last_full_refresh_at stamp. Omit it for
+ * the full eight-league refresh. Unknown league ids are a 400.
  *
  * This module is the Netlify port of the Muse app's server
  * actions (server/src/actions.ts) — the same layered accuracy
@@ -25,9 +30,17 @@
  *             publishing partial. Keys are read ONLY from
  *             process.env — never from the app settings, never in
  *             code. The source that actually supplied the data is
- *             always recorded and reported. Champions League has
- *             no TheSportsDB coverage, so it loads only via
- *             football-data.org.
+ *             always recorded and reported. Champions League and
+ *             Europa League DO have TheSportsDB coverage (league
+ *             ids 4480 / 4481 — the old "no coverage" claim was
+ *             wrong, verified live 2026-12-10), so when
+ *             football-data.org / API-Football cannot supply them
+ *             they fall back to a TheSportsDB sweep — but the sweep
+ *             must filter to league-phase fixtures only (see
+ *             isLeaguePhaseTsdbEvent): rounds 1-4 of those leagues
+ *             also carry July/August qualifying ties for clubs
+ *             outside the 36, and an unfiltered sweep would publish
+ *             qualifiers as league-phase fixtures.
  *   Layer 2 — Independent cross-check: the league table is
  *             recomputed from the fixture results by a separate
  *             calculation and compared row-by-row. When
@@ -40,6 +53,16 @@
  *             as verified against TheSportsDB's 2026-2027 season
  *             data on 2026-12-09; Champions League 36 as drawn by
  *             UEFA, 27 August 2026).
+ *             NOTE (2026-12-10): the official lists are the
+ *             TheSportsDB 2026-2027 universe (verified live: TSDB
+ *             Ligue 1 round 1 is Troyes, Le Mans, Rennes, PSG…).
+ *             football-data.org returns the real-world 2026-27
+ *             sets, which differ from it, so an FD fetch fails
+ *             check 7 (official set) for every league and the
+ *             app loads via the TheSportsDB fallback — that is
+ *             the working path, not a defect in either source.
+ *             Do NOT "correct" the official lists to the
+ *             real-world sets: the arbiter is TSDB's season.
  *   Layer 4 — Fail-closed guards, per league: exact fixture
  *             total, exact per-round count, full round coverage,
  *             exact team count, exact standings rows,
@@ -93,7 +116,7 @@ const RUN_DEADLINE_MS = 8000;
    deployed code — the 09:19-09:25 live responses had no version
    field, so f34f04d0 could not be confirmed from the endpoint
    alone. Bump this string on every push that touches refresh.js. */
-const BUILD_ID = "2026-12-10-force-fix-1";
+const BUILD_ID = "2026-12-10-per-league-1";
 
 /* football-data.org / API-Football season year — audit fix C6
    (2026-12-10): DERIVED from currentSeason() (July rollover), never
@@ -330,7 +353,14 @@ export const LEAGUES = [
     label: "Champions League",
     fdCode: "CL",
     afLeagueId: 2,
-    tsdbId: null,
+    /* TheSportsDB DOES cover the Champions League (id 4480,
+       verified live 2026-12-10) — the old null here was wrong and
+       is why CL could only fall back to the suspended
+       API-Football account and read "no_source". tsdbLeaguePhaseOnly
+       is set: TSDB rounds 1-4 also carry qualifying ties, so the
+       sweep filters to league-phase fixtures only. */
+    tsdbId: "4480",
+    tsdbLeaguePhaseOnly: true,
     rounds: 8,
     perRound: 18,
     teamCount: 36,
@@ -354,10 +384,16 @@ export const LEAGUES = [
     id: "europa-league",
     label: "Europa League",
     /* NOT in football-data.org's free 12 — API-Football (id 3) is
-       the primary source; no TheSportsDB coverage is claimed. */
+       the primary source. TheSportsDB DOES cover it too (id 4481,
+       verified live 2026-12-10), so with the API-Football account
+       suspended the sweep below is the working fallback instead of
+       an honest-but-empty "no_source". Same league-phase-only
+       filter as the Champions League: rounds 1-4 also carry
+       qualifying ties. */
     fdCode: null,
     afLeagueId: 3,
-    tsdbId: null,
+    tsdbId: "4481",
+    tsdbLeaguePhaseOnly: true,
     rounds: 8,
     perRound: 18,
     teamCount: 36,
@@ -735,6 +771,14 @@ const TEAM_CANONICAL = {
   "aek athens fc": "AEK Athens",
   "viking fk": "Viking",
   "sabah fc": "Sabah",
+  /* 2026-12-10 (CL/EL TheSportsDB fallback): TSDB's own spellings
+     for clubs in the official 36 — without these the official-set
+     check fails on a spelling variant. "Sabah Baku" is TSDB's name
+     for Sabah; "Fenerbahce" is TSDB's unaccented Fenerbahçe;
+     "RSC Anderlecht" is TSDB's name for Anderlecht. */
+  "sabah baku": "Sabah",
+  "fenerbahce": "Fenerbahçe",
+  "rsc anderlecht": "Anderlecht",
   /* Europa League 2026-27 — API-Football / UEFA spellings -> canonical. */
   "ferencvarosi tc": "Ferencváros",
   "ferencvaros": "Ferencváros",
@@ -1757,6 +1801,37 @@ function liveRoundsFor(rows) {
   return [...live].sort((a, b) => a - b);
 }
 
+/* --- TheSportsDB league-phase filter (Champions / Europa League) ---
+   TSDB ids 4480 / 4481 carry the WHOLE competition, qualifiers
+   included, and the qualifiers reuse round numbers 1-4: round 1 of
+   the 2026-2027 Champions League on TSDB is July qualifying ties
+   (Víkingur Reykjavík vs Győri ETO, …) AND league-phase matchday 1
+   (Lille vs Real Betis, 8 Sep 2026, …) in the same response. An
+   unfiltered sweep would merge qualifiers into the league phase and
+   the guards could never pass (wrong count, wrong team set).
+   A TSDB event is a league-phase fixture only when BOTH clubs are
+   in the league's official 36 AND the kickoff is on/after 1 Sep of
+   the season year (the league phase starts 8 Sep 2026 for CL,
+   late Sep for EL; qualifiers are all July/August). Qualifying
+   clubs are almost never in the 36, and the few that are
+   (Fenerbahçe, Levski Sofia) played non-36 opponents in qualifying,
+   so the both-teams test drops them too. Domestic leagues never set
+   tsdbLeaguePhaseOnly, so their sweeps are untouched. */
+const LEAGUE_PHASE_CUTOFF = `${seasonYear()}-09-01T00:00:00Z`;
+function isLeaguePhaseTsdbEvent(ev, league) {
+  if (!league.tsdbLeaguePhaseOnly) return true;
+  const kickoff = ev.strTimestamp ?? (ev.dateEvent ? `${ev.dateEvent}T${ev.strTime ?? "00:00:00"}` : null);
+  if (!kickoff) return false;
+  if (kickoff < LEAGUE_PHASE_CUTOFF) return false;
+  const official = new Set(league.officialTeams.map((t) => normalizeTeam(t)));
+  return (
+    official.has(normalizeTeam(canonicalTeamName(ev.strHomeTeam ?? ""))) &&
+    official.has(normalizeTeam(canonicalTeamName(ev.strAwayTeam ?? "")))
+  );
+}
+
+export { isLeaguePhaseTsdbEvent };
+
 async function sweepRounds(league, season, base, rounds, budget, deadlineAt) {
   const merged = new Map();
   for (const f of base) merged.set(f.id, f);
@@ -1790,6 +1865,12 @@ async function sweepRounds(league, season, base, rounds, budget, deadlineAt) {
         if (f.round === r) merged.delete(id);
       }
       for (const ev of events) {
+        /* Champions / Europa League: drop qualifying ties (see
+           isLeaguePhaseTsdbEvent) before they can pollute the
+           round — a round counts as fetched even if every event
+           in it was a qualifier, so a qualifier-only round never
+           retries forever. */
+        if (!isLeaguePhaseTsdbEvent(ev, league)) continue;
         const row = eventToFixture(ev, league);
         if (row) merged.set(row.id, row);
       }
@@ -1808,8 +1889,8 @@ async function collectFixturesFootballData(apiKey, league) {
      1-second pause between them (the caller enforces the pause), stay
      inside it. A transient failure (429 rate-limit or any 5xx) is
      retried ONCE after a short pause before the caller falls back
-     to TheSportsDB staging (Champions League falls back to
-     API-Football instead — it has no TheSportsDB coverage). The
+     to TheSportsDB staging (Champions League included since
+     2026-12-10 — its TSDB sweep is league-phase-only). The
      pause is 1.5s here, not the Muse build's 8s: under this
      runtime's ~8s working deadline (audit fix C3) an 8s pause would
      consume the whole run. */
@@ -1847,13 +1928,17 @@ async function collectFixturesFootballData(apiKey, league) {
   return out;
 }
 
-/* --- Layer 1c: API-Football fixtures (Champions League fallback) ---
-   Champions League has no TheSportsDB coverage, so when
-   football-data.org returns nothing (or its data fails a critical
-   check) for CL, API-Football's own fixtures endpoint is the fallback
-   source. The v3 response is mapped into the exact fixture shape the
-   accuracy guards consume, with canonical team names; the round is
-   the trailing number of the round label ("League Phase - 1" → 1).
+/* --- Layer 1c: API-Football fixtures (Champions League fallback,
+   Europa League primary) ---
+   Europa League: API-Football (id 3) is the primary source — the
+   competition is not in football-data.org's free set. Champions
+   League: when football-data.org returns nothing (or its data fails
+   a critical check) for CL, API-Football's fixtures endpoint is the
+   fallback source (before the TheSportsDB sweep, which is the
+   fallback of last resort since 2026-12-10). The v3 response is
+   mapped into the exact fixture shape the accuracy guards consume,
+   with canonical team names; the round is the trailing number of
+   the round label ("League Phase - 1" → 1).
    A suspended/empty account returns an empty response list, which
    reads as "no data" and leaves CL honestly "no_source". */
 
@@ -2634,7 +2719,7 @@ async function alreadyRunningSummary() {
   };
 }
 
-export async function runFullRefresh() {
+export async function runFullRefresh(leagueId) {
   /* Refresh lock first: if another full refresh (browser instant
      scan, the app's own auto-refresh, the scheduled run, a data.js
      self-heal) is already in flight, do NOT start a second scan —
@@ -2643,17 +2728,41 @@ export async function runFullRefresh() {
   const lockToken = await acquireRefreshLock();
   if (!lockToken) return alreadyRunningSummary();
   try {
-    return await runFullRefreshLocked(lockToken);
+    return await runFullRefreshLocked(lockToken, leagueId);
   } finally {
     await releaseRefreshLock(lockToken);
   }
 }
 
-async function runFullRefreshLocked(lockToken) {
+/* Per-league refresh (?league=<id>, 2026-12-10): one invocation
+   refreshes ONE league only — its source fetch, accuracy checks
+   and publish — well inside Netlify's 10s sync cap. The full
+   refresh's 8s working deadline used to starve the late leagues
+   (Ligue 1 seventh, Primeira Liga eighth: "skipped" while their
+   caches went unverified). A per-league run has the whole window
+   to itself, so a first sweep accumulates ~8 rounds per call
+   instead of ~1. The lock is deliberately the SAME global lock:
+   per-league runs are short, so contention is low, and a global
+   lock means a per-league run can never race a full refresh (or
+   another per-league run for the same league) on the shared
+   caches. Media scan and news/transfers NEVER run here — they
+   belong to the full refresh only. last_full_refresh_at is NOT
+   stamped either: the client gates its on-open auto-refresh on
+   that stamp, and a per-league run is not a full refresh. */
+async function runFullRefreshLocked(lockToken, leagueId) {
   const season = currentSeason();
   const startedAt = new Date().toISOString();
   const nowIso = startedAt;
   const deadlineAt = Date.now() + RUN_DEADLINE_MS;
+  const perLeague = typeof leagueId === "string" && leagueId !== "";
+  let targetLeague = null;
+  if (perLeague) {
+    targetLeague = LEAGUES.find((l) => l.id === leagueId) ?? null;
+    if (!targetLeague) throw new Error(`Unknown league: ${leagueId}`);
+  }
+  /* In per-league mode only the target league is attempted; every
+     other league keeps exactly the cache it already had. */
+  const targetLeagues = perLeague ? [targetLeague] : LEAGUES;
   await purgeChampionship();
   await setSettings({ last_attempt_at: nowIso });
 
@@ -2673,6 +2782,19 @@ async function runFullRefreshLocked(lockToken) {
   // Per-league outcome of Phase 1, reported in the summary so it is
   // verifiable which leagues actually loaded.
   const leagueStatus = new Map();
+  /* Per-league mode: the summary's accuracy fields describe the
+     TARGET league (not the Premier League, which this run never
+     touched). noteTargetOutcome is called at every branch that
+     settles a league, so a per-league summary's accuracy_status /
+     checks / primary_source are that league's own verdict. */
+  const noteTargetOutcome = (league, status, checksPassed, checksTotal, primary) => {
+    if (perLeague && league.id === targetLeague.id) {
+      plStatus = status;
+      plChecksPassed = checksPassed;
+      plChecksTotal = checksTotal;
+      plPrimary = primary;
+    }
+  };
   /* Audit fix M3 (2026-12-10): a verified/degraded run must only be
      RECORDED after its data has actually been published — the old
      code recorded the run inside the loop, before the single Phase 1
@@ -2730,7 +2852,8 @@ async function runFullRefreshLocked(lockToken) {
   };
 
   /* ------------------------------------------------------------------
-     Phase 1 — fixtures + standings for ALL eight leagues FIRST.
+     Phase 1 — fixtures + standings for the target leagues FIRST
+     (all eight in a full refresh, one in a per-league refresh).
      One league at a time, each in its own try/catch so one league
      failing never aborts the others. Passing leagues are STAGED in
      memory (stageLeaguePublish) and written in a single write after
@@ -2742,13 +2865,16 @@ async function runFullRefreshLocked(lockToken) {
      in Phase 2, after every league's fixtures/standings have been
      attempted.
      ------------------------------------------------------------------ */
-  for (const league of LEAGUES) {
+  for (const league of targetLeagues) {
     /* Deadline check before every league (audit fix C3): past the
        working deadline, no new league is started — its published
        cache stays exactly as it was and the run still reaches its
-       single writes. */
+       single writes. In per-league mode this can only fire if the
+       single league's own fetch already ate the window; the
+       league then reports "skipped" and keeps its cache. */
     if (Date.now() > deadlineAt) {
       leagueStatus.set(league.id, "skipped");
+      noteTargetOutcome(league, "skipped", 0, 0, "TheSportsDB (working primary)");
       continue;
     }
     try {
@@ -2759,9 +2885,9 @@ async function runFullRefreshLocked(lockToken) {
          the eight competitions on its free tier; Europa League is
          API-Football primary. Otherwise TheSportsDB
          round-by-round (the working primary), recorded honestly.
-         Champions League has no TheSportsDB coverage, so its
-         fallback is API-Football; without either key it stays
-         unpublished. */
+         Champions League and Europa League both have TheSportsDB
+         coverage (4480 / 4481) since 2026-12-10, so their fallback
+         after API-Football is the TSDB sweep, not "no_source". */
       let primarySource = "TheSportsDB (working primary)";
       let fixtures = [];
       let primaryError = "";
@@ -2783,15 +2909,33 @@ async function runFullRefreshLocked(lockToken) {
           primaryError = e instanceof Error ? e.message : "football-data.org failed";
         }
       }
+      /* Europa League primary / Champions League fallback
+         (2026-12-10): API-Football is tried FIRST, before the
+         TheSportsDB sweep — it is EL's designated primary, and
+         CL's fallback when football-data.org returns nothing. A
+         suspended account returns nothing (or throws), and the
+         sweep below is the fallback; the daily AF cap still
+         applies, so a capped-out day also falls through to the
+         sweep instead of burning quota. */
+      if (fixtures.length === 0 && (league.id === "europa-league" || league.id === "champions-league") && afKey && (await getApiCallCount("af")) < AF_DAILY_LIMIT) {
+        try {
+          const afFixtures = await collectFixturesApiFootball(afKey, league);
+          await bumpApiCallCount("af");
+          if (afFixtures.length > 0) {
+            fixtures = afFixtures;
+            primarySource = league.id === "europa-league" ? "API-Football" : "API-Football (fallback — football-data.org unavailable)";
+          }
+        } catch { /* AF unavailable — TSDB sweep below */ }
+      }
       /* `staged` means the first sweep is still accumulating in the
          staging cache: nothing is checked or published yet, and the
          published cache stays as is. */
       let staged = false;
       let fromStaging = false;
       /* `noSource` means this competition has no usable source at
-         all right now (Champions League: football-data.org and
-         API-Football both returned nothing) — there is no data to
-         verify, so this is a structural gap, not a failure. */
+         all right now (every source tried returned nothing) —
+         there is no data to verify, so this is a structural gap,
+         not a failure. */
       let noSource = false;
       let usedTsdb = false;
       if (fixtures.length === 0 && league.tsdbId) {
@@ -2814,10 +2958,12 @@ async function runFullRefreshLocked(lockToken) {
           primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
         }
       } else if (fixtures.length === 0 && !league.tsdbId) {
-        /* Champions League fallback: API-Football fixtures when
+        /* Last-resort branch for a competition with no TSDB id
+           (none of the eight right now — CL and EL both have one
+           since 2026-12-10): API-Football fixtures when
            football-data.org returned nothing. A suspended/empty
-           API-Football account returns no rows, and CL then stays
-           honestly "no_source". */
+           API-Football account returns no rows, and the league
+           then stays honestly "no_source". */
         if (afKey) {
           try {
             const afFixtures = await collectFixturesApiFootball(afKey, league);
@@ -2835,6 +2981,19 @@ async function runFullRefreshLocked(lockToken) {
         }
       }
 
+      /* Safety net: every source tried and nothing came back —
+         that is "no_source", never "blocked". (With a TSDB id
+         this is normally unreachable: an empty TSDB sweep
+         reports "loading" via `staged` above. It closes the old
+         hole where a league with no AF key recorded "blocked"
+         for having no data at all.) */
+      if (fixtures.length === 0 && !staged && !noSource) {
+        noSource = true;
+        if (!primaryError) {
+          primaryError = "Every source returned nothing for this competition";
+        }
+      }
+
       let standings = fixtures.length > 0 ? computeStandings(fixtures, league) : [];
 
       /* Layers 3 + 4 — official club set and fail-closed guards.
@@ -2847,9 +3006,11 @@ async function runFullRefreshLocked(lockToken) {
       if (fixtures.length > 0) anyData = true;
 
       /* Fallback after a check failure: football-data.org data that
-         fails a critical check is NOT simply discarded. A domestic
-         league falls back to the TheSportsDB staging/sweep for that
-         league; the Champions League falls back to API-Football
+         fails a critical check is NOT simply discarded. A league
+         with TSDB coverage falls back to the TheSportsDB
+         staging/sweep for that league (Champions League included
+         since 2026-12-10 — its TSDB sweep is league-phase-only);
+         a league with no TSDB id falls back to API-Football
          fixtures. The FD failure reason is recorded (settings
          primary_note_<league>, and an informational check on the
          run when the fallback also fails) — never dropped silently. */
@@ -2937,6 +3098,7 @@ async function runFullRefreshLocked(lockToken) {
         });
         await setSettings({ [`accuracy_status_${league.id}`]: "no_source" });
         leagueStatus.set(league.id, "no_source");
+        noteTargetOutcome(league, "no_source", 0, 0, primarySource);
         continue;
       }
 
@@ -2950,6 +3112,7 @@ async function runFullRefreshLocked(lockToken) {
         });
         await setSettings({ [`accuracy_status_${league.id}`]: "loading" });
         leagueStatus.set(league.id, "loading");
+        noteTargetOutcome(league, "loading", checks.filter((c) => c.passed).length, checks.length, primarySource);
         if (league.id === "premier-league") {
           /* Audit fix M6: a still-loading Premier League must
              report "loading" in the summary — it used to fall
@@ -2976,6 +3139,7 @@ async function runFullRefreshLocked(lockToken) {
         });
         await setSettings({ [`accuracy_status_${league.id}`]: "blocked" });
         leagueStatus.set(league.id, "blocked");
+        noteTargetOutcome(league, "blocked", checks.filter((c) => c.passed).length, checks.length, primarySource);
         if (league.id === "premier-league") {
           plPrimary = primarySource;
           plChecksPassed = checks.filter((c) => c.passed).length;
@@ -3056,6 +3220,7 @@ async function runFullRefreshLocked(lockToken) {
       /* One league failing never aborts the other leagues. */
       anyBlocked = true;
       leagueStatus.set(league.id, "failed");
+      noteTargetOutcome(league, "failed", 0, 0, "TheSportsDB (working primary)");
       /* Audit fix M6: a Premier League that threw must report
          "failed", not the initialised "verified". */
       if (league.id === "premier-league") plStatus = "failed";
@@ -3086,6 +3251,7 @@ async function runFullRefreshLocked(lockToken) {
       standings: pr.standings, checks: pr.checks, blockedOverwrite: false,
       league: pr.league,
     });
+    noteTargetOutcome(pr.league, pr.status, pr.checks.filter((c) => c.passed).length, pr.checks.length, pr.primarySource);
     const runPatch = {
       [`accuracy_status_${pr.league.id}`]: pr.status,
       [`primary_source_${pr.league.id}`]: pr.primarySource,
@@ -3104,7 +3270,10 @@ async function runFullRefreshLocked(lockToken) {
   }
   pendingRuns.length = 0;
 
-  if (Date.now() < deadlineAt) {
+  /* Media scan: full refresh only, and only while time remains.
+     A per-league run never scans media (it is not a full refresh,
+     and the scan's ~52 feeds would eat the league's window). */
+  if (!perLeague && Date.now() < deadlineAt) {
     try {
       const media = await scanMediaLibrary(nowIso, deadlineAt);
       mediaPodcasts = media.mediaPodcasts;
@@ -3122,7 +3291,10 @@ async function runFullRefreshLocked(lockToken) {
      last good news/transfers and never aborts the others. Like
      Phase 1, results accumulate in memory and each file is written
      ONCE at the end of the phase.
+     Per-league mode skips Phase 2 entirely: news and transfers
+     belong to the full refresh (and to the hourly news refresh).
      ------------------------------------------------------------------ */
+  if (!perLeague) {
   const allCompleted = Date.now() > deadlineAt
     ? []
     : await collectAllCompletedDeals().catch(() => []);
@@ -3160,8 +3332,13 @@ async function runFullRefreshLocked(lockToken) {
     await writeCache("transfers.json", { ...state.transfers, updatedAt: nowIso });
   }
   if (Object.keys(newsSettingsPatch).length > 0) await setSettings(newsSettingsPatch);
+  } // end if (!perLeague) — Phase 2
 
-  if (!anyData) {
+  /* Per-league mode never throws here: a single league coming back
+     with no data (no_source / loading) is that league's own status,
+     not an app-wide failure — the other seven leagues are live and
+     untouched, so stamping the whole app "blocked" would be wrong. */
+  if (!anyData && !perLeague) {
     await setSettings({ accuracy_status: "blocked", is_stale: "1" });
     throw new Error(
       "The latest didn't load — every source came back empty. Your last verified data is still showing. Try refresh again in a moment.",
@@ -3170,19 +3347,26 @@ async function runFullRefreshLocked(lockToken) {
 
   /* M9: stamp the successful full refresh — the client gates its
      on-open auto-refresh on this stamp (only refresh if it is older
-     than 6h and no refresh is running/locked). */
-  await setSettings({ last_full_refresh_at: nowIso });
+     than 6h and no refresh is running/locked). Per-league runs do
+     NOT stamp it: a per-league run is not a full refresh, and
+     stamping it would suppress the client's next full refresh. */
+  if (!perLeague) {
+    await setSettings({ last_full_refresh_at: nowIso });
+  }
 
   /* Summary counts come from the in-memory published set — exactly
      what this invocation staged (plus what was already live), never
-     from re-reading Blobs after the writes. */
+     from re-reading Blobs after the writes. NOTE: for a league this
+     run did not attempt ("skipped" in a full refresh, "unchanged"
+     in a per-league run) the count is its live cached count, not
+     fresh data — the status field is what says so. */
   const allFixtures = state.fixtures;
   const allStandings = state.standings;
   const leagues = LEAGUES.map((league) => ({
     league: league.id,
     fixtures: allFixtures.filter((r) => r.league === league.id).length,
     standings: allStandings.filter((r) => r.league === league.id).length,
-    status: leagueStatus.get(league.id) ?? "failed",
+    status: leagueStatus.get(league.id) ?? (perLeague ? "unchanged" : "failed"),
   }));
   return {
     ok: true,
@@ -3221,6 +3405,17 @@ export default async (req) => {
   try {
     const url = new URL(req?.url ?? "http://localhost/");
     const force = url.searchParams.get("force") === "1";
+    /* ?league=<id> (2026-12-10): refresh ONE league only — one
+       source fetch, accuracy checks and publish for that league,
+       well inside the 10s sync cap; no media scan, no
+       news/transfers, no last_full_refresh_at stamp. Unknown ids
+       are a 400, never a silent full refresh. Omit it for the
+       full eight-league refresh. */
+    const leagueParam = url.searchParams.get("league") ?? "";
+    if (leagueParam !== "" && !LEAGUES.some((l) => l.id === leagueParam)) {
+      return json(400, { error: `Unknown league: ${leagueParam}` });
+    }
+    const leagueId = leagueParam === "" ? undefined : leagueParam;
     /* ?force=1 (2026-12-10 stuck-lock fix, reworked after the
        09:19-09:25 live diagnosis): the old handler cleared a stale
        lock, set forceCleared=true, and then called runFullRefresh()
@@ -3270,7 +3465,7 @@ export default async (req) => {
         });
       }
       try {
-        const summary = await runFullRefreshLocked(lockToken);
+        const summary = await runFullRefreshLocked(lockToken, leagueId);
         return json(200, {
           ...summary,
           force_cleared: true,
@@ -3281,7 +3476,7 @@ export default async (req) => {
         await releaseRefreshLock(lockToken);
       }
     }
-    const summary = await runFullRefresh();
+    const summary = await runFullRefresh(leagueId);
     return json(200, {
       ...summary,
       message: summary.already_running

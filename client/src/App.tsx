@@ -2953,16 +2953,26 @@ export function App() {
   // shows when the league being viewed is recorded "blocked", or —
   // for the Premier League — when the overall status is blocked and
   // the data is flagged stale.
+  // Tightened 2026-12-10: only a REAL blocked publish shows it.
+  // The viewed league's latest run must be "blocked" AND have
+  // fixtures (a publish was blocked and a last good copy is
+  // showing). A "blocked" run with zero fixtures is a structural
+  // empty — the old runValidation recorded empty TSDB leagues as
+  // "blocked" — not a blocked publish, so it never shows the
+  // banner. no_source / loading leagues never show it either.
   const accuracyQ = useQuery({
     queryKey: ["accuracy-status"],
     queryFn: async () => await api.getAccuracyStatus({}),
   });
-  const viewedLeagueStatus = accuracyQ.data?.history.find(
+  const viewedLeagueRun = accuracyQ.data?.history.find(
     (h) => h.league === league,
-  )?.status;
+  );
+  const viewedLeagueStatus = viewedLeagueRun?.status;
   const showBlockedBanner =
-    viewedLeagueStatus === "blocked" ||
+    (viewedLeagueStatus === "blocked" &&
+      (viewedLeagueRun?.fixtures_count ?? 0) > 0) ||
     (league === "premier-league" &&
+      !viewedLeagueRun &&
       accuracyQ.data?.status === "blocked" &&
       accuracyQ.data?.is_stale === true);
 

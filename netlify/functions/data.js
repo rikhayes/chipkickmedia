@@ -427,11 +427,17 @@ async function runValidation() {
     const { fixtures, standings } = await loadCachedFixturesAndStandings(league.id);
     const checks = runAccuracyChecks(fixtures, standings, league, null);
     const criticalFailed = checks.some((c) => c.critical && !c.passed);
-    /* No cached fixtures for a competition with no fallback source
-       (Champions League) is structural — "no_source", not a failure. */
+    /* A league with no cached fixtures has not failed anything:
+       it is still loading (first sweep accumulating, or never
+       attempted) when it HAS a source — TheSportsDB, FD or AF —
+       and "no_source" only when it has no source at all. The old
+       code called an empty TSDB league "blocked", and that stale
+       "blocked" run is what put the "didn't pass verification"
+       banner on the Ligue 1 view even though nothing had been
+       verified or blocked (2026-12-10). */
     const status =
-      fixtures.length === 0 && !league.tsdbId
-        ? "no_source"
+      fixtures.length === 0
+        ? (league.tsdbId || league.fdCode ? "loading" : "no_source")
         : criticalFailed
           ? "blocked"
           : "verified";
@@ -544,6 +550,15 @@ export default async (req) => {
             already_running: true,
             message: "A refresh is already running — no second scan was started; the in-flight run will publish.",
           });
+        }
+        /* Per-league refresh (2026-12-10): refreshData({ league })
+           refreshes one league only. Unknown ids are a 400, never
+           a silent full refresh. */
+        if (typeof args?.league === "string" && args.league !== "") {
+          if (!LEAGUES.some((l) => l.id === args.league)) {
+            return json(400, { error: `Unknown league: ${args.league}` });
+          }
+          return json(200, await runFullRefresh(args.league));
         }
         return json(200, await runFullRefresh());
       default:
