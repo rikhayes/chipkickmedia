@@ -1,55 +1,57 @@
-# ChipKickMedia — Netlify export configuration.
+# ChipKick — Netlify export configuration (Premier League only).
 #
 # Build: Netlify runs the repo's Bun package manager, installs the
 # dependencies from package.json (the Muse-only @hatch/space-sdk
-# is NOT listed in package.json at all — an earlier optional
-# file: dependency still made Bun try to extract its tarball and
-# fail the install — and there is no committed bun.lock, whose
-# newer lockfile version Netlify's Bun could not parse; installs
-# resolve fresh), then runs the build command below. That command bundles the static
-# front-end with client/build-netlify.mjs — the same client as the
-# Muse app, with its two Muse SDK imports redirected to the
-# Netlify shims in netlify/shims/ — into the publish directory.
+# is NOT listed in package.json at all — its file: path exists only
+# on the Muse machine and Netlify cannot install it — and there is
+# no committed bun.lock, whose newer lockfile version Netlify's
+# Bun could not parse; installs resolve fresh), then runs the
+# build command below. That command bundles the static front-end
+# with client/build-netlify.mjs — the same client as the Muse app,
+# with its "@hatch/space-sdk/client" import redirected to the
+# Netlify shim in netlify/shims/ — into the publish directory.
 # The front-end reads its data from the Netlify functions:
-# data.js serves the Blobs caches, request-invoice.js sends
-# invoice requests. No Muse server, no SQLite on Netlify.
+# data.js serves the Blobs caches and runs the app's actions.
+# No Muse server, no SQLite on Netlify.
+#
+# The Unbounded header font is NOT a committed binary: the build
+# copies the variable latin woff2 out of the @fontsource-variable/
+# unbounded npm package into the asset path theme.css expects
+# (see client/build-netlify.mjs), so the repo carries no font
+# binary and the header look is unchanged.
 [build]
   command = "bun run build:netlify"
   publish = "client/dist-netlify"
 
 # Split refresh schedules (Adelaide time, ACDT = UTC+10:30):
-# - fixtures:  Tue & Fri 6am Adelaide only — schedule "30 19 * * 1,4"
-#   (Mon & Thu 19:30 UTC), carried by netlify/functions/fixtures-scheduled.js.
-# - standings: daily 6am Adelaide only — schedule "30 19 * * *"
-#   (19:30 UTC previous day), carried by netlify/functions/standings-scheduled.js.
-# - news:      hourly — schedule "@hourly", carried by
-#   netlify/functions/news-scheduled.js.
+# - full refresh: daily 6am Adelaide — schedule "30 19 * * *"
+#   (19:30 UTC the previous day), carried by
+#   netlify/functions/refresh-scheduled.js. Fetches fixtures,
+#   standings, news and transfers through the layered accuracy
+#   system; a failed critical check never overwrites the last
+#   good cache.
+# - news refresh: hourly — schedule "@hourly", carried by
+#   netlify/functions/news-scheduled.js. News and transfers only.
 # The schedules live on those thin *-scheduled.js twins, NOT on
-# fixtures.js / standings.js / news.js themselves: Netlify refuses
-# HTTP calls to any function carrying a schedule (browser GET =
-# 403), so a scheduled function can never be run on demand. Each
-# twin's handler simply runs its main function — same code, same
-# Blobs write — while the main functions stay plain HTTP
-# functions, so a browser GET to /.netlify/functions/standings
-# (or fixtures / news) runs that refresh immediately and returns
-# a short JSON success message. There is NO combined hourly
-# refresh.js driving all three. Each function writes its own
-# cache JSON to Netlify Blobs (store "chipkickmedia":
-# standings.json / fixtures.json / news.json) with its own
-# fetchedAt, so Home, Ladder and Fixtures each show when that
-# specific cache was last refreshed. The exported front-end
-# reads only those cache JSONs (via netlify/functions/data.js) —
-# it never calls the upstream APIs from the browser.
+# refresh.js / news.js themselves: Netlify refuses HTTP calls to
+# any function carrying a schedule (browser GET = 403), so a
+# scheduled function can never be run on demand. Each twin's
+# handler simply runs its main function — same code, same Blobs
+# write — while the main functions stay plain HTTP functions, so
+# a browser GET to /.netlify/functions/refresh (or /news) runs
+# that refresh immediately. Each refresh writes its cache JSON to
+# Netlify Blobs (store "chipkick-football": news.json /
+# fixtures.json / standings.json / transfers.json / settings.json
+# / accuracy.json). The exported front-end reads only those
+# caches (via netlify/functions/data.js) — it never calls the
+# upstream APIs from the browser.
 #
-# Set the FOOTBALL_DATA_API_KEY environment variable in the Netlify
-# site settings (never in code) and the football-data.org leagues
-# (Premier League, Champions League) switch from the TheSportsDB
-# fallback to football-data.org automatically. Set API_FOOTBALL_KEY
-# the same way for the API-Football leagues (A-League Men,
-# A-League Women only) — free tier 100 requests/day; the scan rule
-# above uses ~3/day. Without it those two leagues simply keep
-# their last cache.
-# The Request Invoice function also needs GMAIL_CLIENT_ID,
-# GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN in the site settings.
+# Set the FOOTBALL_DATA_API_KEY environment variable in the
+# Netlify site settings (never in code) and football-data.org
+# becomes the primary fixtures source automatically; without it
+# the app runs on TheSportsDB, exactly as the Muse app does
+# today. Set API_FOOTBALL_KEY the same way and API-Football joins
+# as the external cross-check. getAccuracyStatus reports honestly
+# whether each key is configured, from env presence only.
 [functions]
   directory = "netlify/functions"

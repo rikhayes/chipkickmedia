@@ -4,27 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#0e0e0e" />
-    <!-- Add to Home Screen (header button): iOS opens the app
-         full-screen from the home screen with these in place. -->
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="ChipKickMedia" />
-    <!-- Installed-app icon: Rik's ChipKickMedia badge (gold circular
-         badge on the Midnight Badge background #0E0E0E, so it never
-         shows as a white square on a dark home screen). The icon
-         files and manifest live in client/public/ and are copied
-         into both build outputs (client/dist and
-         client/dist-netlify) by the build scripts, so they survive
-         the GitHub push and the Netlify deploy. Their <link> tags
-         are injected at runtime by src/main.tsx: the HTML bundler
-         resolves static link hrefs as bundle assets and would
-         rename the files, breaking the manifest's icon paths.
-         The empty inline icon below just stops the browser
-         fetching /favicon.ico before the real links land. -->
+    <!-- Empty inline icon: stops the browser fetching /favicon.ico, which
+         lives outside the space's routes and fails auth. -->
     <link rel="icon" href="data:," />
-    <title>ChipKickMedia</title>
+    <title>ChipKickMedia EPL</title>
     <script src="./src/main.tsx" type="module"></script>
   </head>
   <body>

@@ -1,4 +1,4 @@
-/* ChipKickMedia — Netlify export shim for "@hatch/space-sdk/client".
+/* ChipKick — Netlify export shim for "@hatch/space-sdk/client".
  *
  * Used ONLY by the Netlify static build (client/build-netlify.mjs
  * redirects the SDK client import here). The Muse build never sees
@@ -7,14 +7,11 @@
  *
  * On Netlify there is no Muse server. This shim's action client
  * speaks to the Netlify functions instead, with the same call
- * shape the app already uses (api.getNews({}), api.getStandings({}),
- * api.requestInvoice({...}), …):
- * - Read actions go to netlify/functions/data.js, which serves the
- *   Blobs caches written by the scheduled functions (standings.json
- *   / fixtures.json / news.json) plus the podcast-episode and
- *   radio-station lookups, which are fetched server-side there.
- * - requestInvoice posts to netlify/functions/request-invoice.js,
- *   the existing Gmail-API invoice function.
+ * shape the app already uses (api.getNews({}), api.getFixtures({}),
+ * api.refreshData({}), …): every action POSTs { action, args } to
+ * netlify/functions/data.js, which serves the Blobs caches written
+ * by the refresh functions and answers with the exact response
+ * shapes the client already expects.
  * Errors are thrown as plain Errors carrying the function's own
  * message, which is what the app's mutation onError renders.
  */
@@ -63,13 +60,11 @@ async function postJson(url, payload) {
       /* Hard timeout: without one, a stalled function invocation
          or a dead connection on flaky mobile data leaves the
          fetch pending forever — React Query never settles, and
-         the app sat on its "Loading…" screen indefinitely (the
-         stuck first-load bug, 2026-12-08). 20 seconds is far
-         beyond any healthy read of the Blobs caches; the refresh
-         actions are the only slow calls, and when one times out
-         the app's first-load error state offers a Try again while
-         the scheduled scans keep filling the caches. */
-      signal: AbortSignal.timeout(20000),
+         the app sat on its "Loading…" screen indefinitely.
+         60 seconds covers the refresh action, whose first-ever
+         run sweeps a full season round by round; reads of the
+         Blobs caches answer in well under a second. */
+      signal: AbortSignal.timeout(60000),
     });
   } catch (err) {
     if (err && (err.name === "TimeoutError" || err.name === "AbortError")) {
@@ -94,13 +89,7 @@ export function createActionClient() {
     {
       get(_target, action) {
         if (typeof action !== "string") return undefined;
-        return async (args = {}) => {
-          if (action === "requestInvoice") {
-            await postJson("/.netlify/functions/request-invoice", args);
-            return { ok: true };
-          }
-          return postJson("/.netlify/functions/data", { action, args });
-        };
+        return async (args = {}) => postJson("/.netlify/functions/data", { action, args });
       },
     },
   );

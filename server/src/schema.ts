@@ -1,99 +1,118 @@
+// Drizzle schema for ChipKick.
+//
+// Two leagues share every table, split by the `league` column:
+// "premier-league" (20 clubs) and "championship" (24 clubs). Every read
+// and every publish is league-scoped, so adding a league never touches
+// another league's cache.
+//
+// The app caches three feeds from its sources so the page opens instantly
+// and stays readable when a source is briefly unreachable:
+//   articles   — spoiler-free Premier League news (top 20, newest first)
+//   fixtures   — one season of Premier League fixtures/results, by round
+//   standings  — the 20-row league table
+//   settings   — small key/value store (followed team, refresh stamps)
+
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const articles = sqliteTable("articles", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  slug: text("slug").notNull().unique(),
-  sport: text("sport").notNull(),
-  sportSlug: text("sport_slug").notNull(),
-  kicker: text("kicker").notNull().default("NEWS"),
-  formatLabel: text("format_label"),
+  league: text("league").notNull().default("premier-league"), // premier-league | championship
+  // The article URL is the natural identity: dedupe is by link.
+  id: text("id").primaryKey(),
   headline: text("headline").notNull(),
-  standfirst: text("standfirst").notNull(),
-  scoreLine: text("score_line"),
-  body: text("body").notNull(),
-  publishedAt: integer("published_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-  publishedLabel: text("published_label").notNull().default("Today"),
-  sourceNote: text("source_note").notNull().default(""),
+  snippet: text("snippet").notNull(),
+  source: text("source").notNull(),
+  url: text("url").notNull(),
+  publishedAt: integer("published_at").notNull(), // epoch ms
 });
 
-/* Cached ladders — one row per competition (afl / aflw / bbl / epl).
-   The server fetches the public sources (Squiggle, the AFL API,
-   Cricket Australia, football-data.org / TheSportsDB for the EPL)
-   and stores the normalised ladder here as JSON; the client only
-   ever reads this cache, never the upstream APIs. fetched_at is
-   when that ladder was last fetched successfully, so a failed
-   refresh keeps the last good ladder and its age. The NBA was
-   removed in the 2026-12-07 legal audit: its only source was
-   ESPN's unofficial site API, whose terms prohibit automated
-   extraction, and no official or licensed NBA feed is available. */
-export const standings = sqliteTable("standings", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  sportKey: text("sport_key").notNull().unique(),
-  label: text("label").notNull(),
-  officialUrl: text("official_url").notNull(),
-  rowsJson: text("rows_json").notNull(),
-  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
-});
-
-/* Cached fixtures — one row per competition (afl / aflw / bbl /
-   epl), mirroring the standings cache. The server fetches the
-   public sources (Squiggle, the AFL API, Cricket Australia,
-   football-data.org / TheSportsDB for the EPL) and stores each
-   sport's normalised games (upcoming + results) here as JSON; the
-   client only ever reads this cache. fetched_at is when that
-   sport's fixtures were last fetched successfully, so a failed
-   refresh keeps the last good fixtures and their age. */
 export const fixtures = sqliteTable("fixtures", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  sportKey: text("sport_key").notNull().unique(),
-  label: text("label").notNull(),
-  gamesJson: text("games_json").notNull(),
-  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  league: text("league").notNull().default("premier-league"),
+  id: text("id").primaryKey(), // TheSportsDB idEvent
+  round: integer("round").notNull(),
+  homeTeam: text("home_team").notNull(),
+  awayTeam: text("away_team").notNull(),
+  homeBadge: text("home_badge").notNull().default(""),
+  awayBadge: text("away_badge").notNull().default(""),
+  kickoffUtc: text("kickoff_utc").notNull(), // ISO instant
+  venue: text("venue").notNull().default(""),
+  homeScore: integer("home_score"),
+  awayScore: integer("away_score"),
 });
 
-/* Cached external news — one row per article, grouped by sport_key
-   (afl / aflw / bbl / epl). The server fetches the allowlisted free
-   sources' RSS feeds hourly, runs every candidate through the
-   paywall and readability filters, adds an AI team tag and a
-   one-sentence "why this matters" line, and stores the survivors
-   here; the client only ever reads this cache. The article itself is
-   never copied — headline, excerpt and thumbnail are the feed's own,
-   and the card links out to the original. Cards are text-only since
-   2026-12-07: new stories are saved with image_blob_key null, and
-   the publisher thumbnails stored before the switch were purged
-   from blob storage (purgeNewsThumbnails), clearing this column on
-   the rows that had one. The column stays for history only. */
-export const newsItems = sqliteTable("news_items", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  sportKey: text("sport_key").notNull(),
-  /* 1 = Tier 1 (the big established outlets); 2 = Tier 2 (the
-     independent / fan sources, badged "Independent" on the card).
-     Both tiers pass the same allowlist, paywall and readability
-     filters before a story is saved. */
-  tier: integer("tier").notNull().default(1),
+export const standings = sqliteTable("standings", {
+  league: text("league").notNull().default("premier-league"),
+  team: text("team").primaryKey(),
+  rank: integer("rank").notNull(),
+  badge: text("badge").notNull().default(""),
+  played: integer("played").notNull(),
+  won: integer("won").notNull(),
+  drawn: integer("drawn").notNull(),
+  lost: integer("lost").notNull(),
+  goalsFor: integer("goals_for").notNull(),
+  goalsAgainst: integer("goals_against").notNull(),
+  goalDifference: integer("goal_difference").notNull(),
+  points: integer("points").notNull(),
+  form: text("form").notNull().default(""),
+  zone: text("zone").notNull().default(""), // source description, e.g. "Relegation"
+});
+
+// Transfers tab — three strictly separate lists, never mixed:
+//   transfer_news      — confirmed / factual transfer stories only
+//   rumours            — unconfirmed reports only, always labelled RUMOUR
+//   completed_transfers — done deals parsed from BBC Sport's done-deals list
+export const transferNews = sqliteTable("transfer_news", {
+  league: text("league").notNull().default("premier-league"),
+  id: text("id").primaryKey(), // article URL, dedupe by link (same as articles)
   headline: text("headline").notNull(),
-  excerpt: text("excerpt").notNull().default(""),
-  imageBlobKey: text("image_blob_key"),
-  sourceName: text("source_name").notNull(),
-  url: text("url").notNull().unique(),
-  publishedAt: integer("published_at", { mode: "timestamp_ms" }).notNull(),
-  teamTag: text("team_tag"),
-  whyMatters: text("why_matters"),
-  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+  snippet: text("snippet").notNull(),
+  source: text("source").notNull(),
+  url: text("url").notNull(),
+  publishedAt: integer("published_at").notNull(), // epoch ms
 });
 
-/* Support invoice requests — rate-limit records ONLY. When a
-   supporter asks for an invoice from the Support sheet, the app
-   emails the request to Heat Street Productions and keeps nothing
-   but a one-way hash of the requester's email plus the time, so
-   the "one request per email per hour" limit can be enforced
-   without storing anyone's email address in the database. The
-   email itself is never stored here (or anywhere in the app) and
-   is never used for marketing. */
-export const invoiceRequests = sqliteTable("invoice_requests", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  emailHash: text("email_hash").notNull(),
-  requestedAt: integer("requested_at", { mode: "timestamp_ms" }).notNull(),
+export const rumours = sqliteTable("rumours", {
+  league: text("league").notNull().default("premier-league"),
+  id: text("id").primaryKey(), // article URL
+  headline: text("headline").notNull(),
+  snippet: text("snippet").notNull(),
+  source: text("source").notNull(),
+  reportedBy: text("reported_by").notNull(), // who reported it, e.g. "BBC Sport — Football Gossip"
+  url: text("url").notNull(),
+  publishedAt: integer("published_at").notNull(), // epoch ms
+});
+
+export const completedTransfers = sqliteTable("completed_transfers", {
+  league: text("league").notNull().default("premier-league"),
+  id: text("id").primaryKey(), // player + clubs + date, from the BBC list line
+  player: text("player").notNull(),
+  fromClub: text("from_club").notNull(),
+  toClub: text("to_club").notNull(),
+  fee: text("fee").notNull().default(""), // exactly as BBC reported it; "" = not reported
+  dealDate: text("deal_date").notNull(), // display label, e.g. "1 September 2026"
+  dealDateIso: text("deal_date_iso").notNull().default(""), // YYYY-MM-DD for sorting
+  sourceUrl: text("source_url").notNull(), // the BBC done-deals article the line came from
+});
+
+export const settings = sqliteTable("settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
+export const accuracyRuns = sqliteTable("accuracy_runs", {
+  league: text("league").notNull().default("premier-league"),
+  id: text("id").primaryKey(),
+  startedAt: text("started_at").notNull(), // ISO instant
+  finishedAt: text("finished_at").notNull(),
+  status: text("status").notNull(), // verified | blocked | degraded
+  primarySource: text("primary_source").notNull(),
+  crosscheckSource: text("crosscheck_source").notNull(),
+  officialSource: text("official_source").notNull(),
+  fixturesCount: integer("fixtures_count").notNull(),
+  teamsCount: integer("teams_count").notNull(),
+  standingsCount: integer("standings_count").notNull(),
+  checksPassed: integer("checks_passed").notNull(),
+  checksTotal: integer("checks_total").notNull(),
+  checksJson: text("checks_json").notNull(), // JSON array of {id,label,passed,detail,critical}
+  failureReason: text("failure_reason").notNull().default(""),
+  blockedOverwrite: integer("blocked_overwrite").notNull().default(0), // 1 = fail-closed kept last good cache
 });

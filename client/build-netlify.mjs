@@ -1,41 +1,63 @@
-// ChipKickMedia — Netlify static client build.
+// ChipKick — Netlify static client build.
 //
 // The Muse build (client/build.mjs, via @hatch/space-sdk/build)
 // bundles the client against the real Muse SDK and its server
 // actions. Netlify has no Muse runtime and the SDK package is
 // not a dependency there at all (it is absent from package.json;
-// its file: path exists only on the Muse machine), so this build bundles
-// the SAME client entry (client/index.html) with Bun directly and
-// redirects the two SDK imports the client uses to the Netlify
-// shims in netlify/shims/:
+// its file: path exists only on the Muse machine), so this build
+// bundles the SAME client entry (client/index.html) with Bun
+// directly and redirects the one SDK import the client uses to
+// the Netlify shim in netlify/shims/:
 //   "@hatch/space-sdk/client" → space-sdk-client.js — a plain
-//     TanStack QueryClient plus an action client that talks to
-//     the Netlify functions (data.js for reads, request-invoice.js
-//     for invoice requests) instead of Muse server actions.
-//   "@hatch/space-sdk/fields" → space-sdk-fields.js — the Request
-//     Invoice form's input limits, mirroring the server schema.
+//     TanStack QueryClient plus an action client that POSTs
+//     { action, args } to /.netlify/functions/data instead of
+//     calling Muse server actions.
 // Output is client/dist-netlify/ — the publish directory named in
 // netlify.toml. Nothing here changes the Muse build.
+//
+// The Unbounded header font: theme.css declares @font-face with
+// src ./assets/unbounded-latin.woff2, but that woff2 is a binary
+// the GitHub snapshot cannot carry, so the repo does not commit
+// it. The font ships as the @fontsource-variable/unbounded npm
+// package instead; when the local asset is absent (a fresh
+// GitHub checkout), this build copies the package's variable
+// latin woff2 — the same Unbounded variable font, weights
+// 200–900 — into the expected asset path before bundling, so the
+// header renders identically. When the asset is already present
+// (the Muse workspace), it is left untouched.
 
-import { cp, readFile, rm } from "node:fs/promises";
+import { cp, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import tailwindPlugin from "bun-plugin-tailwind";
 
 const ENTRY = "./client/index.html";
 const OUTDIR = "./client/dist-netlify";
 const SHIM_CLIENT = join(process.cwd(), "netlify/shims/space-sdk-client.js");
-const SHIM_FIELDS = join(process.cwd(), "netlify/shims/space-sdk-fields.js");
+const FONT_ASSET = "./client/src/assets/unbounded-latin.woff2";
+const FONT_PACKAGE_FILE =
+  "./node_modules/@fontsource-variable/unbounded/files/unbounded-latin-wght-normal.woff2";
 
 const netlifySdkShims = {
   name: "netlify-sdk-shims",
   setup(build) {
     build.onResolve({ filter: /^@hatch\/space-sdk\/client$/ }, () => ({ path: SHIM_CLIENT }));
-    build.onResolve({ filter: /^@hatch\/space-sdk\/fields$/ }, () => ({ path: SHIM_FIELDS }));
   },
 };
 
 if (typeof Bun === "undefined" || typeof Bun.build !== "function") {
   throw new Error("build-netlify.mjs must run under Bun (Netlify uses the repo's bun package manager)");
+}
+
+/* Font: materialise the Unbounded woff2 from the npm package when
+   the committed asset is absent (GitHub checkout). Never overwrite
+   an existing asset. */
+const fontAssetExists = await stat(FONT_ASSET).then(
+  () => true,
+  () => false,
+);
+if (!fontAssetExists) {
+  await cp(FONT_PACKAGE_FILE, FONT_ASSET);
+  console.log("Unbounded font copied from @fontsource-variable/unbounded");
 }
 
 await rm(OUTDIR, { force: true, recursive: true });
@@ -87,11 +109,10 @@ for (const output of result.outputs) {
   if (changed) await Bun.write(output.path, text);
 }
 
-/* Static install files — the PWA manifest and the ChipKickMedia
-   app icons (client/public/) are not part of the bundle; copy them
-   into the publish root so the installed app (Add to Home Screen)
-   shows the ChipKickMedia badge, not a generic or host icon. The
-   Muse build does the same copy into client/dist (build.mjs). */
-await cp("./client/public", OUTDIR, { recursive: true });
+/* Static install files (client/public/) are not part of the
+   bundle; copy them into the publish root when present. This app
+   currently ships none — the copy is guarded so the build works
+   either way. */
+await cp("./client/public", OUTDIR, { recursive: true }).catch(() => {});
 
 console.log(`Netlify client built to ${OUTDIR} (${result.outputs.length} outputs)`);

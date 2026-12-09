@@ -5,57 +5,36 @@
     {
       "idx": 0,
       "version": "6",
-      "when": 1796526283360,
+      "when": 1796788054322,
       "tag": "0001_initial",
       "breakpoints": true
     },
     {
       "idx": 1,
       "version": "6",
-      "when": 1796526283360,
-      "tag": "0002_articles_table_replace_entries",
+      "when": 1796788054322,
+      "tag": "0002_epl_cache_tables",
       "breakpoints": true
     },
     {
       "idx": 2,
       "version": "6",
-      "when": 1796603318340,
-      "tag": "0003_add_standings_cache",
+      "when": 1796790126517,
+      "tag": "0003_add_accuracy_runs",
       "breakpoints": true
     },
     {
       "idx": 3,
       "version": "6",
-      "when": 1796604343096,
-      "tag": "0004_add_fixtures_cache",
+      "when": 1796803432981,
+      "tag": "0004_add_transfers_tables",
       "breakpoints": true
     },
     {
       "idx": 4,
       "version": "6",
-      "when": 1796608219898,
-      "tag": "0005_add_news_items_cache",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "6",
-      "when": 1796610149563,
-      "tag": "0006_add_news_tier",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "6",
-      "when": 1796633712210,
-      "tag": "0007_add_invoice_requests_rate_limit",
-      "breakpoints": true
-    },
-    {
-      "idx": 7,
-      "version": "6",
-      "when": 1796706009562,
-      "tag": "0008_remove_nbl_nba",
+      "when": 1796806766624,
+      "tag": "0005_add_league_columns_for_championship",
       "breakpoints": true
     }
   ]
