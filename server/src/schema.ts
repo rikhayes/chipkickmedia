@@ -12,7 +12,7 @@
 //   standings  — the 20-row league table
 //   settings   — small key/value store (followed team, refresh stamps)
 
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const articles = sqliteTable("articles", {
   league: text("league").notNull().default("premier-league"), // premier-league | championship
@@ -92,6 +92,40 @@ export const completedTransfers = sqliteTable("completed_transfers", {
   dealDateIso: text("deal_date_iso").notNull().default(""), // YYYY-MM-DD for sorting
   sourceUrl: text("source_url").notNull(), // the BBC done-deals article the line came from
 });
+
+// Listen / Watch media library — the rolling 5 latest per show / channel,
+// replaced wholesale by every daily media scan inside refreshData (the
+// feed's newest 5 in, the oldest out). Seeded by the first scan; the
+// client falls back to its bundled Dec 2026 lists until a scan lands.
+//   podcast_episodes — 5 latest episodes per podcast show, from the
+//     show's own official RSS feed (position 0 = newest)
+//   youtube_videos   — 5 latest videos per Watch channel, from the
+//     channel's own public YouTube RSS feed (position 0 = newest)
+export const podcastEpisodes = sqliteTable(
+  "podcast_episodes",
+  {
+    showId: text("show_id").notNull(), // client/src/podcasts.ts show id
+    position: integer("position").notNull(), // 0 = newest
+    title: text("title").notNull(),
+    dateIso: text("date_iso").notNull().default(""), // YYYY-MM-DD from the feed pubDate
+    durationSecs: integer("duration_secs").notNull().default(0), // feed itunes:duration; 0 = not reported
+    audioUrl: text("audio_url").notNull(), // episode enclosure on the creator's own host
+  },
+  (t) => [primaryKey({ columns: [t.showId, t.position] })],
+);
+
+export const youtubeVideos = sqliteTable(
+  "youtube_videos",
+  {
+    channelId: text("channel_id").notNull(), // client/src/watchChannels.ts channel id
+    position: integer("position").notNull(), // 0 = newest
+    videoId: text("video_id").notNull(),
+    title: text("title").notNull(),
+    url: text("url").notNull(), // the video's own YouTube URL, verbatim from the feed
+    publishedAt: text("published_at").notNull().default(""), // ISO instant from the feed
+  },
+  (t) => [primaryKey({ columns: [t.channelId, t.position] })],
+);
 
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),

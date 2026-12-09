@@ -5,14 +5,14 @@
  * on Netlify there is no Muse server, so the front-end's action
  * client (netlify/shims/space-sdk-client.js) POSTs { action, args }
  * here and this function answers with the exact response shapes
- * the client already expects. It re-implements the app's 10
+ * the client already expects. It re-implements the app's 11
  * server actions against the Netlify Blobs caches (store
  * "chipkick-football") that the refresh functions write:
  *
  * - getNews / getFixtures / getStandings / getTransfers /
- *   getTeams / getFollowedTeam read ONLY the Blobs caches
- *   (news.json / fixtures.json / standings.json / transfers.json /
- *   settings.json). This function never calls the upstream sports
+ *   getTeams / getFollowedTeam / getMediaLibrary read ONLY the
+ *   Blobs caches (news.json / fixtures.json / standings.json /
+ *   transfers.json / media.json / settings.json). This function never calls the upstream sports
  *   APIs on a read — refreshing stays with refresh.js (daily 6am
  *   Adelaide, via refresh-scheduled.js) and news.js (hourly, via
  *   news-scheduled.js), and each can also be run on demand with a
@@ -55,6 +55,7 @@ import {
   runFullRefresh,
   runNewsRefresh,
   runToOut,
+  scanMediaLibrary,
   writeSettings,
 } from "./refresh.js";
 
@@ -360,7 +361,20 @@ async function getAccuracyStatus() {
     football_data_configured: fd.length > 0,
     api_football_configured: af.length > 0,
     latest_run: latest,
-    history: runs.slice(0, 8).map(runToOut),
+    /* History = the latest run for EACH league (runs are stored
+       newest-first), so every league is always represented; a single
+       flat slice of the newest few runs hid whole leagues (CL,
+       Ligue 1, Serie A) after repeat refreshes. */
+    history: (() => {
+      const seen = new Set();
+      const out = [];
+      for (const run of runs) {
+        if (seen.has(run.league)) continue;
+        seen.add(run.league);
+        out.push(runToOut(run));
+      }
+      return out;
+    })(),
     official_teams: [...OFFICIAL_TEAMS_DISPLAY],
   };
 }
@@ -374,7 +388,14 @@ async function runValidation() {
     const { fixtures, standings } = await loadCachedFixturesAndStandings(league.id);
     const checks = runAccuracyChecks(fixtures, standings, league, null);
     const criticalFailed = checks.some((c) => c.critical && !c.passed);
-    const status = criticalFailed ? "blocked" : "verified";
+    /* No cached fixtures for a competition with no fallback source
+       (Champions League) is structural — "no_source", not a failure. */
+    const status =
+      fixtures.length === 0 && !league.tsdbId
+        ? "no_source"
+        : criticalFailed
+          ? "blocked"
+          : "verified";
     const run = await recordRun({
       startedAt: new Date().toISOString(),
       status,
@@ -405,6 +426,36 @@ async function runValidation() {
   return { run: plRun, status: plStatus };
 }
 
+/* Listen / Watch media library — reads ONLY the media.json cache the
+   refresh writes (rolling 5 latest episodes per podcast show, rolling
+   5 latest videos per YouTube channel). A missing cache self-heals
+   with one media scan, bounded like every other read. */
+async function getMediaLibrary() {
+  const cache = await healCache("media.json", "media", async () => {
+    await scanMediaLibrary(new Date().toISOString());
+  });
+  const settings = await readSettings();
+  const shows = cache?.shows ?? {};
+  const channels = cache?.channels ?? {};
+  const stamps = [
+    settings.media_podcasts_updated,
+    settings.media_youtube_updated,
+  ]
+    .filter((s) => typeof s === "string" && s)
+    .sort();
+  return {
+    podcast_episodes: Object.entries(shows).map(([show_id, episodes]) => ({
+      show_id,
+      episodes: Array.isArray(episodes) ? episodes : [],
+    })),
+    youtube_videos: Object.entries(channels).map(([channel_id, videos]) => ({
+      channel_id,
+      videos: Array.isArray(videos) ? videos : [],
+    })),
+    updated_at: stamps[stamps.length - 1] ?? cache?.updatedAt ?? null,
+  };
+}
+
 export default async (req) => {
   if (req.method !== "POST") return json(405, { error: "Method not allowed" });
   let body;
@@ -427,6 +478,8 @@ export default async (req) => {
         return json(200, await getStandings(args));
       case "getTransfers":
         return json(200, await getTransfers());
+      case "getMediaLibrary":
+        return json(200, await getMediaLibrary());
       case "getFollowedTeam":
         return json(200, await getFollowedTeam());
       case "setFollowedTeam":

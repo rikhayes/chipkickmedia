@@ -494,6 +494,8 @@ const TEAM_CANONICAL: Record<string, string> = {
   "man utd": "Manchester United",
   "man united": "Manchester United",
   "spurs": "Tottenham Hotspur",
+  "hull city afc": "Hull City",
+  "sunderland afc": "Sunderland",
   "fc bayern munchen": "Bayern Munich",
   "bayern munchen": "Bayern Munich",
   "bayer 04 leverkusen": "Bayer Leverkusen",
@@ -511,9 +513,13 @@ const TEAM_CANONICAL: Record<string, string> = {
   "vfb stuttgart": "VfB Stuttgart",
   "stuttgart": "VfB Stuttgart",
   "sc paderborn": "SC Paderborn",
+  "sc paderborn 07": "SC Paderborn",
   "paderborn": "SC Paderborn",
   "sv elversberg": "SV Elversberg",
+  "sv 07 elversberg": "SV Elversberg",
   "elversberg": "SV Elversberg",
+  "fc schalke 04": "Schalke 04",
+  "schalke": "Schalke 04",
   "borussia monchengladbach": "Borussia Mönchengladbach",
   "real madrid cf": "Real Madrid",
   "fc barcelona": "Barcelona",
@@ -538,7 +544,11 @@ const TEAM_CANONICAL: Record<string, string> = {
   "levante ud": "Levante",
   "elche cf": "Elche",
   "deportivo de la coruna": "Deportivo La Coruña",
+  "rc deportivo la coruna": "Deportivo La Coruña",
+  "rc deportivo de la coruna": "Deportivo La Coruña",
   "racing de santander": "Racing Santander",
+  "real racing club de santander": "Racing Santander",
+  "racing club de santander": "Racing Santander",
   "malaga cf": "Málaga",
   "ac milan": "AC Milan",
   "milan": "AC Milan",
@@ -583,6 +593,9 @@ const TEAM_CANONICAL: Record<string, string> = {
   "estac troyes": "Troyes",
   "le mans fc": "Le Mans",
   "sl benfica": "Benfica",
+  "sport lisboa e benfica": "Benfica",
+  "gd estoril praia": "Estoril Praia",
+  "sporting clube de braga": "Braga",
   "fc porto": "Porto",
   "sporting clube de portugal": "Sporting CP",
   "sporting lisbon": "Sporting CP",
@@ -634,10 +647,28 @@ export function canonicalTeamName(name: string): string {
 }
 
 
+// Generic affixes football-data.org attaches to club names that the
+// official lists spell without (or vice versa): association / legal-form
+// prefixes and suffixes and founding-year numbers — "Hull City AFC",
+// "Sunderland AFC", "FC Schalke 04", "SV 07 Elversberg",
+// "GD Estoril Praia". Comparison keys drop them on BOTH sides (the FD
+// spelling and the official list go through the same normaliser), so an
+// unlisted spelling variant still lands on the same club. The explicit
+// TEAM_CANONICAL aliases above win first for the display name; this net
+// only affects comparisons, never display names.
+const TEAM_KEY_AFFIXES = new Set([
+  "fc", "afc", "sc", "sv", "cf", "rc", "rcd", "gd", "ac", "as", "ss",
+  "ssc", "us", "ca", "cd", "ud", "bc", "fk", "sk", "kv", "sco",
+]);
+
 function normalizeTeam(name: string): string {
   // Compare on canonical keys: "FC Bayern München", "Bayern Munich" and
   // "Bayern" all land on the same club.
-  return teamKey(canonicalTeamName(name));
+  const key = teamKey(canonicalTeamName(name));
+  const tokens = key
+    .split(" ")
+    .filter((t) => t !== "" && !/^\d+$/.test(t) && !TEAM_KEY_AFFIXES.has(t));
+  return tokens.length > 0 ? tokens.join(" ") : key;
 }
 
 const RELEGATED_KEYS = new Set(RELEGATED_DISPLAY.map((t) => normalizeTeam(t)));
@@ -1762,6 +1793,233 @@ async function recordRun(
 // Response schemas
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Listen / Watch media scan — Phase 0 of refreshData, so it runs on the
+// existing daily 06:00 Australia/Adelaide cron and on every manual /
+// first-load refresh; no separate schedule. For every podcast show it
+// re-reads the show's OWN official RSS feed and replaces the stored
+// list with the feed's 5 newest episodes (newest in at the top, the
+// oldest of the five drops off); for every Watch channel it does the
+// same from the channel's public YouTube RSS feed (no API key needed:
+// youtube.com/feeds/videos.xml?channel_id=…). A feed that fails or
+// returns nothing keeps its last good stored list — a scan never
+// empties a show or channel.
+// ---------------------------------------------------------------------------
+
+// Show id → the show's own official RSS feed (the feed Apple Podcasts
+// lists for the show; the same feeds verified for
+// client/src/podcastEpisodes.ts). Cross-listed General entries share
+// their base show's feed and are grouped at scan time so it fetches once.
+const PODCAST_FEEDS: Record<string, string> = {
+  "football-weekly": "https://www.theguardian.com/football/series/footballweekly/podcast.xml",
+  "the-rest-is-football": "https://feeds.megaphone.fm/GLT8847082992",
+  "football-ramble": "https://feeds.acast.com/public/shows/8af0c347-5e6e-48e2-8fae-3f4e765c84ab",
+  "the-2-robbies": "https://www.omnycontent.com/d/playlist/006cbbeb-1b7a-4729-b380-b3df0127e8db/c10b9dfe-5733-449c-8d2b-b3df0133129b/d7567ff3-c90f-4e8a-be14-b3df013312a5/podcast.rss",
+  "sky-sports-premier-league-podcast": "https://feeds.captivate.fm/sky-sports-premierleague/",
+  "added-time": "https://www.omnycontent.com/d/playlist/88b564ea-a9a6-4751-910a-a5d800019396/bcbdd169-0d84-41e6-953b-b35c003009e4/327bfcc2-4431-4747-b6c9-b35c00300df7/podcast.rss",
+  "official-uefa-champions-league-podcast": "https://audioboom.com/channels/4817854.rss",
+  "on-the-continent": "https://feeds.acast.com/public/shows/64be9eec0ea5360011fa0255",
+  "espn-fc": "https://feeds.megaphone.fm/ESP9520742908",
+  "total-soccer-show": "https://feeds.acast.com/public/shows/6818cfc81d28d62313b34379",
+  "the-spanish-football-podcast": "https://feeds.megaphone.fm/GLT4632612630",
+  "el-tel-and-jons-la-liga-weekly": "https://audioboom.com/channels/4986059.rss",
+  "revista-de-la-liga": "https://api.substack.com/feed/podcast/2777468.rss",
+  "churros-y-tacticas": "https://feeds.megaphone.fm/COMG7838478196",
+  "the-italian-football-podcast": "https://feeds.megaphone.fm/COMG9991424110",
+  "serie-a-audio-experience": "https://anchor.fm/s/2728ce00/podcast/rss",
+  "rigore": "https://feeds.acast.com/public/shows/61fe7baaabccad0015d6b21c",
+  "the-calcio-guys": "https://anchor.fm/s/11a3b6d3c/podcast/rss",
+  "gegenpressing": "https://feeds.megaphone.fm/RPPSG5036015047",
+  "the-bundesliga-show": "https://anchor.fm/s/37f77678/podcast/rss",
+  "bundesliga-diaries": "https://bundesliga-diaries.com/feed/mp3/",
+  "kicker-meets-dazn": "https://kickermeetsdazn.podigee.io/feed/mp3",
+  "french-football-weekly": "https://feeds.soundcloud.com/users/soundcloud:users:56095046/sounds.rss",
+  "the-french-football-show": "https://api.riverside.fm/hosting/Op0RTOTY.rss",
+  "portuguesesoccer-com-podcast": "https://anchor.fm/s/cad19b4/podcast/rss",
+  "men-in-blazers": "https://rss.art19.com/men-in-blazers",
+  "ranks-fc": "https://feeds.simplecast.com/cx78LTfW",
+  "football-ramble-general": "https://feeds.acast.com/public/shows/8af0c347-5e6e-48e2-8fae-3f4e765c84ab",
+  "espn-fc-general": "https://feeds.megaphone.fm/ESP9520742908",
+  "on-the-continent-general": "https://feeds.acast.com/public/shows/64be9eec0ea5360011fa0255",
+};
+
+// Watch channel id (client/src/watchChannels.ts) → YouTube channel id,
+// read off each channel's own page on 2026-12-10 (the page's published
+// channel id, also the id in its RSS self-link). Premier League's was
+// verified end-to-end: its feed returns its newest uploads.
+const YOUTUBE_CHANNEL_IDS: Record<string, string> = {
+  "premier-league-yt": "UCG5qGWdu8nIRZqJ_GgDwQ-w",
+  "sky-sports-premier-league": "UCNAf1k0yIjyGu3k9BwAg3lg",
+  "tnt-sports-football": "UC4i_9WvfPRTuRWEaWyfKuFw",
+  "espn-fc-yt": "UC6c1z7bA__85CIWZ_jpCK-Q",
+  "the-overlap": "UCjXIw1GlwaY1IzpW_jN9iCQ",
+  "the-united-stand": "UCMmVPVb0BwSIOWVeDwlPocQ",
+  "aftv": "UCBTy8j2cPy6zw68godcE7MQ",
+  "talksport": "UCWw6scNyopJ0yjMu1SyOEyw",
+  "sky-sports-football": "UCZ7wY7MRDSygp63HIEfdQZA",
+  "bbc-sport-yt": "UCW6-BQWFA70Dyyc7ZpZ9Xlg",
+  "uefa-yt": "UCyGa1YEx9ST66rYrJTGIKOw",
+  "cbs-sports-golazo": "UCET00YnetHT7tOpu12v8jxg",
+  "dazn-football": "UCSZ21xyG8w_33KriMM69IxQ",
+  "dazn-uefa-champions-league": "UCB-GdMjyokO9lZkKU_oIK6g",
+  "laliga-yt": "UCTv-XvfzLX3i4IGWAm4sbmA",
+  "serie-a-yt": "UCBJeMCIeLQos7wacox4hmLQ",
+  "bundesliga-yt": "UC6UL29enLNe4mqwTfAyeNuw",
+  "ligue-1-yt": "UCQsH5XtIc9hONE1BQjucM0g",
+  "vsports-liga-portugal": "UCuIlu5oGIj1RzHOYmeSV5Eg",
+  "sl-benfica-yt": "UC8zrah5cNf2c3jKKeD_Z3fw",
+  "fifa-yt": "UCpcTrCXblq78GZrTUTLWeBw",
+  "stan-sport-football": "UC0jPwNs4B7yJySNewHan5hQ",
+  "stan-sport": "UCNAMd7uZy8Y1ArZ58ZwXAjw",
+  "a-leagues-yt": "UCzRogd_oK3bzKvAW-4aLuPQ",
+  "football-australia-yt": "UC5qRwzD58S_sTEoLpl6AzTQ",
+  "tifo-football": "UCGYYNGmyhZ_kwBF_lqqXdAQ",
+  "copa90": "UCEPKlFeUjRY_1mpZP8GnkVg",
+  "men-in-blazers-yt": "UCwWgXewMHxlPkP5FkxoZvKQ",
+};
+
+interface ScannedEpisode {
+  title: string;
+  dateIso: string;
+  durationSecs: number;
+  audioUrl: string;
+}
+
+interface ScannedVideo {
+  videoId: string;
+  title: string;
+  url: string;
+  publishedAt: string;
+}
+
+function parseDurationSecs(raw: string): number {
+  const s = raw.trim();
+  if (!s) return 0;
+  if (/^\d+$/.test(s)) return Number(s);
+  const parts = s.split(":").map((p) => Number(p));
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+
+// The feed's newest `limit` episodes, in feed order (newest first):
+// title, publish date and duration exactly as the feed reports them,
+// audio = the episode enclosure on the creator's own host.
+export function parsePodcastEpisodes(xml: string, limit = 5): ScannedEpisode[] {
+  const out: ScannedEpisode[] = [];
+  for (const block of xml.split(/<item[\s>]/).slice(1)) {
+    if (out.length >= limit) break;
+    const title = stripHtml(tagText(block, "title"));
+    const enc = block.match(/<enclosure[^>]*?\surl="([^"]+)"/);
+    const audioUrl = enc?.[1] ? decodeEntities(enc[1]).trim() : "";
+    if (!title || !audioUrl) continue;
+    const pub = tagText(block, "pubDate");
+    const d = pub ? new Date(pub) : null;
+    const dateIso = d && !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : "";
+    out.push({
+      title,
+      dateIso,
+      durationSecs: parseDurationSecs(tagText(block, "itunes:duration")),
+      audioUrl,
+    });
+  }
+  return out;
+}
+
+// The feed's newest `limit` videos, in feed order (newest first). The
+// URL is the video's own link exactly as the feed publishes it (a
+// watch URL, or a /shorts/ URL for Shorts) — never constructed.
+export function parseYoutubeVideos(xml: string, limit = 5): ScannedVideo[] {
+  const out: ScannedVideo[] = [];
+  for (const block of xml.split(/<entry[\s>]/).slice(1)) {
+    if (out.length >= limit) break;
+    const videoId = tagText(block, "yt:videoId");
+    const title = stripHtml(tagText(block, "title"));
+    const link =
+      block.match(/<link[^>]*?rel="alternate"[^>]*?href="([^"]+)"/) ??
+      block.match(/<link[^>]*?href="([^"]+)"[^>]*?rel="alternate"/);
+    const url = link?.[1] ? decodeEntities(link[1]).trim() : "";
+    if (!videoId || !title || !url) continue;
+    out.push({ videoId, title, url, publishedAt: tagText(block, "published") });
+  }
+  return out;
+}
+
+// Replace each show's stored list with its feed's newest 5. Returns the
+// number of show lists updated; a failing feed keeps its last good list.
+async function scanPodcastEpisodes(db: Db): Promise<number> {
+  const byFeed = new Map<string, string[]>();
+  for (const [showId, feedUrl] of Object.entries(PODCAST_FEEDS)) {
+    const list = byFeed.get(feedUrl) ?? [];
+    list.push(showId);
+    byFeed.set(feedUrl, list);
+  }
+  const feeds = [...byFeed.entries()];
+  let updated = 0;
+  for (let i = 0; i < feeds.length; i += 6) {
+    await Promise.all(
+      feeds.slice(i, i + 6).map(async ([feedUrl, showIds]) => {
+        try {
+          const episodes = parsePodcastEpisodes(await fetchText(feedUrl));
+          if (episodes.length === 0) return;
+          for (const showId of showIds) {
+            const stmts: BatchItem<"sqlite">[] = [
+              db.delete(schema.podcastEpisodes).where(eq(schema.podcastEpisodes.showId, showId)),
+            ];
+            episodes.forEach((ep, position) => {
+              stmts.push(
+                db.insert(schema.podcastEpisodes).values({
+                  showId, position, title: ep.title, dateIso: ep.dateIso,
+                  durationSecs: ep.durationSecs, audioUrl: ep.audioUrl,
+                }),
+              );
+            });
+            await replaceAll(db, stmts);
+            updated++;
+          }
+        } catch {
+          // Feed unreachable — this show's last good list stays.
+        }
+      }),
+    );
+  }
+  return updated;
+}
+
+// Replace each channel's stored list with its feed's newest 5 videos.
+async function scanYoutubeVideos(db: Db): Promise<number> {
+  const channels = Object.entries(YOUTUBE_CHANNEL_IDS);
+  let updated = 0;
+  for (let i = 0; i < channels.length; i += 6) {
+    await Promise.all(
+      channels.slice(i, i + 6).map(async ([channelId, ytId]) => {
+        try {
+          const xml = await fetchText(
+            `https://www.youtube.com/feeds/videos.xml?channel_id=${ytId}`,
+          );
+          const videos = parseYoutubeVideos(xml);
+          if (videos.length === 0) return;
+          const stmts: BatchItem<"sqlite">[] = [
+            db.delete(schema.youtubeVideos).where(eq(schema.youtubeVideos.channelId, channelId)),
+          ];
+          videos.forEach((v, position) => {
+            stmts.push(
+              db.insert(schema.youtubeVideos).values({
+                channelId, position, videoId: v.videoId, title: v.title,
+                url: v.url, publishedAt: v.publishedAt,
+              }),
+            );
+          });
+          await replaceAll(db, stmts);
+          updated++;
+        } catch {
+          // Feed unreachable — this channel's last good list stays.
+        }
+      }),
+    );
+  }
+  return updated;
+}
+
 const articleOut = z.object({
   id: z.string(),
   headline: z.string(),
@@ -1830,6 +2088,7 @@ const checkOut = z.object({
 
 const runOut = z.object({
   id: z.string(),
+  league: z.string(),
   started_at: z.string(),
   finished_at: z.string(),
   status: z.string(),
@@ -1854,6 +2113,10 @@ const refreshResponse = z.object({
   transfer_news: z.number(),
   rumours: z.number(),
   completed: z.number(),
+  // Phase 3 media scan: how many podcast show lists / YouTube channel
+  // lists were replaced with the feed's newest 5 on this run.
+  media_podcasts: z.number(),
+  media_youtube: z.number(),
   refreshed_at: z.string(),
   accuracy_status: z.string(),
   checks_passed: z.number(),
@@ -1896,6 +2159,7 @@ function rowToRun(r: typeof schema.accuracyRuns.$inferSelect): z.infer<typeof ru
   }
   return {
     id: r.id,
+    league: r.league,
     started_at: r.startedAt,
     finished_at: r.finishedAt,
     status: r.status,
@@ -2121,6 +2385,89 @@ export const Actions = {
     },
   }),
 
+  getMediaLibrary: defineAction({
+    description: "Returns the Listen / Watch media library as last scanned by refreshData: the rolling 5 latest episodes per podcast show and the rolling 5 latest videos per YouTube channel, newest first per show / channel. Empty lists until the first scan lands.",
+    request: z.object({}),
+    response: z.object({
+      podcast_episodes: z.array(
+        z.object({
+          show_id: z.string(),
+          episodes: z.array(
+            z.object({
+              title: z.string(),
+              date_iso: z.string(),
+              duration_secs: z.number(),
+              audio_url: z.string(),
+            }),
+          ),
+        }),
+      ),
+      youtube_videos: z.array(
+        z.object({
+          channel_id: z.string(),
+          videos: z.array(
+            z.object({
+              title: z.string(),
+              url: z.string(),
+              published_at: z.string(),
+            }),
+          ),
+        }),
+      ),
+      updated_at: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      const db = getDb(ctx);
+      const [epRows, vidRows, settingsMap] = await Promise.all([
+        db.select().from(schema.podcastEpisodes),
+        db.select().from(schema.youtubeVideos),
+        getAllSettings(db),
+      ]);
+      const byShow = new Map<string, typeof epRows>();
+      for (const r of epRows) {
+        const list = byShow.get(r.showId) ?? [];
+        list.push(r);
+        byShow.set(r.showId, list);
+      }
+      const byChannel = new Map<string, typeof vidRows>();
+      for (const r of vidRows) {
+        const list = byChannel.get(r.channelId) ?? [];
+        list.push(r);
+        byChannel.set(r.channelId, list);
+      }
+      const stamps = [
+        settingsMap.get("media_podcasts_updated"),
+        settingsMap.get("media_youtube_updated"),
+      ]
+        .filter((s): s is string => !!s)
+        .sort();
+      return {
+        podcast_episodes: [...byShow.entries()].map(([showId, rows]) => ({
+          show_id: showId,
+          episodes: rows
+            .sort((a, b) => a.position - b.position)
+            .map((r) => ({
+              title: r.title,
+              date_iso: r.dateIso,
+              duration_secs: r.durationSecs,
+              audio_url: r.audioUrl,
+            })),
+        })),
+        youtube_videos: [...byChannel.entries()].map(([channelId, rows]) => ({
+          channel_id: channelId,
+          videos: rows
+            .sort((a, b) => a.position - b.position)
+            .map((r) => ({
+              title: r.title,
+              url: r.url,
+              published_at: r.publishedAt,
+            })),
+        })),
+        updated_at: stamps[stamps.length - 1] ?? null,
+      };
+    },
+  }),
+
   getFollowedTeam: defineAction({
     description: "Returns the team the user follows (defaults to Aston Villa) and the list of Premier League teams to pick from.",
     request: z.object({}),
@@ -2155,7 +2502,10 @@ export const Actions = {
     response: accuracyResponse,
     async handler(ctx): Promise<z.infer<typeof accuracyResponse>> {
       const db = getDb(ctx);
-      let runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(8);
+      // Fetch enough runs to cover every league's latest run: a flat
+      // small limit across all seven leagues silently drops leagues
+      // from the history whenever more than one refresh has run.
+      let runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(56);
 
       // First open after the accuracy system ships: audit every cached
       // league so there is a real verdict on the data already live.
@@ -2191,11 +2541,21 @@ export const Actions = {
             await setSetting(db, "last_verified_at", new Date().toISOString());
           }
         }
-        runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(8);
+        runs = await db.select().from(schema.accuracyRuns).orderBy(desc(schema.accuracyRuns.startedAt)).limit(56);
       }
 
       const settings = await getAllSettings(db);
       const latest = runs[0] ? rowToRun(runs[0]) : null;
+      // History = the latest run for EACH league (newest first), so
+      // every league is always represented; a single flat slice of
+      // the newest few runs hid whole leagues after repeat refreshes.
+      const seenLeagues = new Set<string>();
+      const history: z.infer<typeof runOut>[] = [];
+      for (const r of runs) {
+        if (seenLeagues.has(r.league)) continue;
+        seenLeagues.add(r.league);
+        history.push(rowToRun(r));
+      }
       const status = settings.get("accuracy_status") ?? (latest ? latest.status : "unknown");
       const lastVerified = settings.get("last_verified_at") ?? settings.get("fixtures_updated") ?? null;
       return {
@@ -2209,7 +2569,7 @@ export const Actions = {
         football_data_configured: (settings.get("api_key_football_data") ?? "").trim().length > 0,
         api_football_configured: (settings.get("api_key_api_football") ?? "").trim().length > 0,
         latest_run: latest,
-        history: runs.map(rowToRun),
+        history,
         official_teams: [...OFFICIAL_TEAMS_DISPLAY],
       };
     },
@@ -2242,7 +2602,14 @@ export const Actions = {
         }));
         const checks = runAccuracyChecks(fixtures, standings, league, null);
         const criticalFailed = checks.some((c) => c.critical && !c.passed);
-        const status = criticalFailed ? "blocked" : "verified";
+        // No cached fixtures for a competition with no fallback source
+        // (Champions League) is structural — "no_source", not a failure.
+        const status =
+          fixtures.length === 0 && !league.tsdbId
+            ? "no_source"
+            : criticalFailed
+              ? "blocked"
+              : "verified";
         await recordRun(db, {
           startedAt: new Date().toISOString(),
           status,
@@ -2272,7 +2639,7 @@ export const Actions = {
       ctx.invalidateQueries();
       return {
         run: plRun ?? {
-          id: "none", started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+          id: "none", league: "premier-league", started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
           status: plStatus, primary_source: primary, crosscheck_source: "Recomputed table from fixtures",
           official_source: "premierleague.com — official 2026-27 club list",
           fixtures_count: plFixturesCount, teams_count: 0, standings_count: plStandingsCount,
@@ -2285,7 +2652,7 @@ export const Actions = {
   }),
 
   refreshData: defineAction({
-    description: "Re-fetches Premier League news, fixtures, standings and transfers through the layered accuracy system; a failed check blocks the overwrite and keeps the last verified cache. Also purges any leftover Championship rows and staging data.",
+    description: "Re-fetches news, fixtures, standings and transfers for all seven leagues through the layered accuracy system (a failed check blocks the overwrite and keeps the last verified cache), then runs the Listen / Watch media scan: the rolling 5 latest episodes per podcast show and 5 latest videos per YouTube channel, from each creator's own feed. Also purges any leftover Championship rows and staging data.",
     request: z.object({}),
     response: refreshResponse,
     async handler(ctx): Promise<z.infer<typeof refreshResponse>> {
@@ -2433,6 +2800,34 @@ export const Actions = {
       const leagueStatus = new Map<string, string>();
 
       // ----------------------------------------------------------------
+      // Phase 0 — Listen / Watch media scan, FIRST: the rolling 5
+      // latest episodes for every podcast show and the rolling 5
+      // latest videos for every Watch channel, straight from each
+      // creator's own feed. It is quick (small feed files, chunked)
+      // and independent of the league guards, and running it first
+      // means a long league sweep can never starve it — the daily
+      // scan always lands.
+      // ----------------------------------------------------------------
+      let mediaPodcasts = 0;
+      let mediaYoutube = 0;
+      try {
+        mediaPodcasts = await scanPodcastEpisodes(db);
+        if (mediaPodcasts > 0) {
+          await setSetting(db, "media_podcasts_updated", nowIso);
+        }
+      } catch {
+        // Media scan is best-effort; stored lists stay as they were.
+      }
+      try {
+        mediaYoutube = await scanYoutubeVideos(db);
+        if (mediaYoutube > 0) {
+          await setSetting(db, "media_youtube_updated", nowIso);
+        }
+      } catch {
+        // As above.
+      }
+
+      // ----------------------------------------------------------------
       // Phase 1 — fixtures + standings for ALL seven leagues FIRST.
       // One league at a time, each in its own try/catch so one league
       // failing never aborts the others, and each league published
@@ -2465,6 +2860,11 @@ export const Actions = {
           // yet, and its (empty or previous) published cache stays as is.
           let staged = false;
           let fromStaging = false;
+          // `noSource` means this competition has no fallback source at
+          // all (Champions League: football-data.org only) and the
+          // primary returned nothing — there is no data to verify, so
+          // this is a structural gap, not a verification failure.
+          let noSource = false;
           if (fixtures.length === 0 && league.tsdbId) {
             const published = await loadFixturesFor(league.id);
             if (isCompleteSet(published, league)) {
@@ -2495,6 +2895,7 @@ export const Actions = {
               primarySource = "TheSportsDB (fallback — football-data.org unavailable)";
             }
           } else if (fixtures.length === 0 && !league.tsdbId) {
+            noSource = true;
             primaryError =
               "No TheSportsDB coverage for this competition — football-data.org key required";
           }
@@ -2520,13 +2921,28 @@ export const Actions = {
           const criticalFailed = fixtures.length === 0 || checks.some((c) => c.critical && !c.passed);
           if (fixtures.length > 0) anyData = true;
 
+          if (noSource) {
+            // Structural gap, not a data failure: record it honestly as
+            // "no_source" and do NOT flag the league (or the app) blocked —
+            // the "didn't pass verification" banner must only fire for a
+            // real verification failure. The published cache (empty for
+            // this competition until a source exists) stays as is.
+            await recordRun(db, {
+              startedAt, status: "no_source", primarySource, crosscheckSource: "Recomputed table from fixtures",
+              fixtures, standings, checks, blockedOverwrite: false, league,
+            });
+            await setSetting(db, `accuracy_status_${league.id}`, "no_source");
+            leagueStatus.set(league.id, "no_source");
+            continue;
+          }
+
           if (staged) {
             // First sweep still accumulating: record the progress honestly
             // (the check details show how many rounds are still missing)
-            // but do not flag the league blocked and do not touch its
-            // published cache. The next refresh resumes the sweep.
+            // as "loading" — it has not failed anything — and do not touch
+            // its published cache. The next refresh resumes the sweep.
             await recordRun(db, {
-              startedAt, status: "blocked", primarySource, crosscheckSource: "Recomputed table from fixtures",
+              startedAt, status: "loading", primarySource, crosscheckSource: "Recomputed table from fixtures",
               fixtures, standings, checks, blockedOverwrite: false, league,
             });
             await setSetting(db, `accuracy_status_${league.id}`, "loading");
@@ -2679,6 +3095,8 @@ export const Actions = {
         transfer_news: tnRows.length,
         rumours: ruRows.length,
         completed: coRows.length,
+        media_podcasts: mediaPodcasts,
+        media_youtube: mediaYoutube,
         refreshed_at: nowIso,
         accuracy_status: anyBlocked ? "blocked" : plStatus,
         checks_passed: plChecksPassed,
