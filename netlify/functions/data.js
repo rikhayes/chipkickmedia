@@ -174,7 +174,7 @@ async function getTeams() {
 
 async function getFixtures(args) {
   // Honest empty state: an explicitly given league that isn't one of
-  // the seven returns an empty list for that league — never Premier
+  // the eight returns an empty list for that league — never Premier
   // League data. Premier League is only the default when no league
   // argument is given at all.
   if (
@@ -300,15 +300,23 @@ async function getFollowedTeam() {
   const settings = await readSettings();
   const cache = await readCache("standings.json");
   const rows = Array.isArray(cache?.standings) ? cache.standings : [];
-  const teams = rows.map((r) => r.team).sort((a, b) => a.localeCompare(b));
-  return { team: settings.followed_team ?? "Aston Villa", teams };
+  // Premier League teams only, alphabetical, deduplicated — no team
+  // is preselected: null until a fan picks one.
+  const teams = [...new Set(
+    rows.filter((r) => r.league === "premier-league").map((r) => r.team),
+  )].sort((a, b) => a.localeCompare(b));
+  return { team: settings.followed_team ?? null, teams };
 }
 
 async function setFollowedTeam(args) {
   const team = typeof args?.team === "string" ? args.team.trim() : "";
-  if (!team || team.length > 60) throw new Error("Pick a team first.");
+  if (team.length > 60) throw new Error("Team name too long.");
   const settings = await readSettings();
-  settings.followed_team = team;
+  if (team) {
+    settings.followed_team = team;
+  } else {
+    delete settings.followed_team;
+  }
   await writeSettings(settings);
   return { ok: true, team };
 }

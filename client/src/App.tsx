@@ -287,7 +287,7 @@ function kickoffLabel(iso: string): string {
 // ---------------------------------------------------------------------------
 // Team avatars — mini jerseys, no club badges, no logos, no branding.
 //
-// Every club uses the same approved Villa template: a mini jersey shape
+// Every club uses the same approved mini-jersey template: a mini jersey shape
 // with a collar, placket, shoulder stripes and sleeve cuffs, drawn in the
 // club's own body + trim colours, with its 3-letter initials on the chest.
 // Text is white on dark bodies and dark on light bodies (white shirts,
@@ -304,7 +304,7 @@ function kickoffLabel(iso: string): string {
 //      whose source record has no colours fall through to step 3).
 //   3. Auto-generated: a deterministic colour derived from the club
 //      name — the same club always gets the same jersey on every open —
-//      drawn in the same Villa template with the club's initials.
+//      drawn in the same mini-jersey template with the club's initials.
 //      Auto-generated jerseys are marked internally with
 //      data-jersey-source="auto-generated" on the rendered element so
 //      they can be replaced with a verified library jersey later; the
@@ -845,7 +845,7 @@ function NewsView({
 // Fixtures
 // ---------------------------------------------------------------------------
 
-function MatchRow({ fixture, followed }: { fixture: Fixture; followed: string }) {
+function MatchRow({ fixture, followed }: { fixture: Fixture; followed: string | null }) {
   const played = fixture.home_score != null && fixture.away_score != null;
   const mine =
     fixture.home_team === followed || fixture.away_team === followed;
@@ -899,7 +899,7 @@ function FixturesView({
   onRetry,
 }: {
   fixtures: Fixture[];
-  followed: string;
+  followed: string | null;
   mode: "upcoming" | "results";
   league: LeagueId;
   loading: boolean;
@@ -1023,7 +1023,7 @@ function StandingsView({
   onRetry,
 }: {
   standings: Standing[];
-  followed: string;
+  followed: string | null;
   updatedAt: string | null;
   league: LeagueId;
   loading: boolean;
@@ -1206,7 +1206,7 @@ function FixturesTabView({
 }: {
   fixtures: Fixture[];
   standings: Standing[];
-  followed: string;
+  followed: string | null;
   standingsUpdatedAt: string | null;
   league: LeagueId;
   onLeagueChange: (league: LeagueId) => void;
@@ -3036,7 +3036,7 @@ export function App() {
     }
   }, [fixturesQ, standingsQ, refresh.isPending]);
 
-  const followed = followedQ.data?.team ?? "Aston Villa";
+  const followed: string | null = followedQ.data?.team ?? null;
   const fixtures = fixturesQ.data?.fixtures ?? [];
   const articles = news.data?.articles ?? [];
   const standings = standingsQ.data?.standings ?? [];
@@ -3103,7 +3103,7 @@ export function App() {
   // --- Whole-app search results --------------------------------------
   // Plain substring matching over the app's real content, grouped as
   // News / Fixtures / Transfers / Podcasts / Watch / Standings. A team
-  // name (e.g. "Villa") matches its team-news entry, its fixtures, its
+  // name (e.g. a club name) matches its team-news entry, its fixtures, its
   // table row, transfer stories and deals naming it, and any podcast
   // about it; a player matches transfer news, rumours and completed
   // deals; a league matches its fixtures entry; a channel name matches
@@ -3344,8 +3344,7 @@ export function App() {
               {!sqActive ? (
                 <p className="px-1 pb-1 pt-3 text-sm leading-relaxed text-[var(--dim)]">
                   Search the whole app — news headlines, teams, fixtures,
-                  tables, transfers, podcasts and Watch channels. Try
-                  “Villa”.
+                  tables, transfers, podcasts and Watch channels.
                 </p>
               ) : searchResultCount === 0 ? (
                 <p className="px-1 pb-1 pt-3 text-sm text-[var(--dim)]">
@@ -3642,19 +3641,22 @@ export function App() {
                 </label>
                 <select
                   id="followed-team"
-                  value={followed}
+                  value={followed ?? ""}
                   disabled={setFollowedTeam.isPending}
                   onChange={(e) => {
                     const team = e.target.value;
-                    if (team && team !== followed) {
+                    if (team !== followed) {
                       setFollowedTeam.mutate(team);
                     }
                   }}
                   className="min-w-0 flex-1 rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)] px-2 py-1.5 text-sm text-[var(--text)]"
                 >
+                  <option value="">No team picked</option>
                   {(followedQ.data?.teams.length
                     ? followedQ.data.teams
-                    : [followed]
+                    : followed
+                      ? [followed]
+                      : []
                   ).map((team) => (
                     <option key={team} value={team}>
                       {team}
@@ -3663,7 +3665,8 @@ export function App() {
                 </select>
               </div>
               <p className="px-2 pb-2 text-xs leading-relaxed text-[var(--dim)]">
-                Your team is highlighted in fixtures and the table.
+                Pick a team to highlight it in fixtures and the table —
+                or leave it blank. No team is picked for you.
               </p>
               <button
                 type="button"

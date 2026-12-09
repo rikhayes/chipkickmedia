@@ -50,7 +50,8 @@ import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 
 const TSDB = "https://www.thesportsdb.com/api/v1/json/123";
-const DEFAULT_TEAM = "Aston Villa";
+// No default team — the app is neutral to every fan.
+// getFollowedTeam returns null until a fan picks a team.
 // football-data.org / API-Football season year — audit fix C6
 // (2026-12-10): DERIVED from currentSeason() (July rollover), never
 // pinned. 2026-27 → 2026; from July 2027 this returns 2027 for the
@@ -2798,9 +2799,9 @@ export const Actions = {
   }),
 
   getFollowedTeam: defineAction({
-    description: "Returns the team the user follows (defaults to Aston Villa) and the list of Premier League teams to pick from.",
+    description: "Returns the team the user follows (null if none picked) and the list of Premier League teams to pick from.",
     request: z.object({}),
-    response: z.object({ team: z.string(), teams: z.array(z.string()) }),
+    response: z.object({ team: z.string().nullable(), teams: z.array(z.string()) }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const rows = await db
@@ -2809,17 +2810,21 @@ export const Actions = {
         .where(eq(schema.standings.league, "premier-league"))
         .orderBy(asc(schema.standings.team));
       const saved = await getSetting(db, "followed_team");
-      return { team: saved ?? DEFAULT_TEAM, teams: rows.map((r) => r.team) };
+      return { team: saved ?? null, teams: rows.map((r) => r.team) };
     },
   }),
 
   setFollowedTeam: defineAction({
-    description: "Saves the Premier League team the user follows, used for the next-match strip and fixture highlighting.",
-    request: z.object({ team: z.string().trim().min(1).max(60) }),
+    description: "Saves the Premier League team the user follows (empty clears it), used for fixture and table highlighting.",
+    request: z.object({ team: z.string().trim().max(60) }),
     response: z.object({ ok: z.literal(true), team: z.string() }),
     async handler(ctx, args): Promise<z.infer<typeof setFollowedResponse>> {
       const db = ctx.db<typeof schema>();
-      await setSetting(db, "followed_team", args.team);
+      if (args.team) {
+        await setSetting(db, "followed_team", args.team);
+      } else {
+        await db.delete(schema.settings).where(eq(schema.settings.key, "followed_team"));
+      }
       ctx.invalidateQueries();
       return { ok: true, team: args.team };
     },
@@ -3380,6 +3385,13 @@ export const Actions = {
       // ----------------------------------------------------------------
       let mediaPodcasts = 0;
       let mediaYoutube = 0;
+      /* Heartbeat before the media scans (2026-12-10 stuck-lock fix):
+         the two scans fetch ~52 feeds and can run for minutes with no
+         per-league heartbeat in between — renew here so a long scan
+         is never mistaken for a dead run. (The Netlify lock had the
+         same shape of problem compounded by a broken release; the
+         Muse release was already owner-based and correct.) */
+      await setSetting(db, "refresh_lock_started_at", lockValue());
       try {
         mediaPodcasts = await scanPodcastEpisodes(db);
         if (mediaPodcasts > 0) {
@@ -3388,6 +3400,7 @@ export const Actions = {
       } catch {
         // Media scan is best-effort; stored lists stay as they were.
       }
+      await setSetting(db, "refresh_lock_started_at", lockValue());
       try {
         mediaYoutube = await scanYoutubeVideos(db);
         if (mediaYoutube > 0) {

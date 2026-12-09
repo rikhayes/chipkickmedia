@@ -76,7 +76,7 @@
 import { getStore } from "@netlify/blobs";
 
 const TSDB = "https://www.thesportsdb.com/api/v1/json/123";
-const DEFAULT_TEAM = "Aston Villa";
+// No default team — the app is neutral to every fan.
 const STORE_NAME = "chipkick-football";
 /* Audit fix C3 (2026-12-10): the working deadline is ~8s. Netlify's
    free tier kills a synchronous function invocation at 10s, so the
@@ -957,32 +957,69 @@ async function setCachedAfSummary(league, summary) {
 /* in flight: overlapping refreshes racing on the shared caches     */
 /* were the root cause of leagues being counted in one run's        */
 /* summary and then clobbered by another run's writes. The lock is  */
-/* a Blobs key (refresh-lock.json) holding startedAt (epoch ms); a  */
-/* lock younger than 180s is live, an older one is expired and may  */
-/* be taken over (a killed run never wedges the app). Mirrors the   */
-/* settings-key lock in the Muse refreshData action.               */
+/* a Blobs key (refresh-lock.json) holding { startedAt, heartbeatAt,*/
+/* owner }. Liveness is judged on the HEARTBEAT, not the start: a   */
+/* lock is live only while its heartbeat is fresh (<90s) AND the    */
+/* run is younger than 600s overall. A platform kill (Netlify's     */
+/* 10s sync cap) runs no finally block, so a dead run's lock can    */
+/* only ever be cleared by staleness — with a 90s heartbeat window  */
+/* that happens within ~90s, never 600s, and never needs a human.   */
+/*                                                                  */
+/* STUCK-LOCK POST-MORTEM (2026-12-10, live 08:20-08:45 ACDT): the  */
+/* lock was held for 25+ minutes straight. Two compounding bugs:    */
+/* (a) releaseRefreshLock() compared current.startedAt against the   */
+/* token's startedAt, but renewRefreshLock() re-stamped startedAt   */
+/* on every league — so after ANY heartbeat the release could never */
+/* match, and the lock was NEVER deleted by a run, only by TTL      */
+/* expiry. (b) the Phase 0 media scan ran FIRST with no deadline    */
+/* check (~52 feeds, batches of 6, up to 5s each), so a slow feed   */
+/* day killed the invocation on the 10s cap before a single league  */
+/* was attempted; the dead lock then blocked every later refresh    */
+/* for its full 600s TTL, and the next caller re-acquired it, got   */
+/* killed in Phase 0 again, and re-armed it for another 600s — a    */
+/* self-perpetuating wedge. Both are fixed here: renew only touches */
+/* heartbeatAt (startedAt never changes), release is owner-only,    */
+/* and the media scan runs AFTER Phase 1, deadline-gated. Mirrors   */
+/* the settings-key lock in the Muse refreshData action (whose      */
+/* release was already owner-based via the token suffix).           */
 /* ------------------------------------------------------------------ */
 
 const REFRESH_LOCK_KEY = "refresh-lock.json";
-/* Audit fix M5/M2 (2026-12-10): TTL raised to 600s — above the
-   worst-case sweep — and the running refresh renews the heartbeat at
-   the top of every league iteration, so a long legitimate run is
-   never mistaken for a dead one. */
+/* Overall max age of a run, and the heartbeat freshness window.
+   A live run heartbeats at every league iteration, so its heartbeat
+   is never more than a league's work old; a killed run's heartbeat
+   goes stale within 90s and the next caller can take over. */
 const REFRESH_LOCK_TTL_MS = 600_000;
+const REFRESH_LOCK_HEARTBEAT_MS = 90_000;
+
+/* Heartbeat instant of a lock, tolerating locks written by the old
+   code (which had no heartbeatAt — startedAt doubles as the
+   heartbeat, so a pre-fix lock left live by the deploy is treated
+   as stale the moment it is older than the heartbeat window). */
+function lockHeartbeatAt(lock) {
+  if (!lock || typeof lock !== "object") return Number.NaN;
+  const hb = typeof lock.heartbeatAt === "number" ? lock.heartbeatAt : lock.startedAt;
+  return typeof hb === "number" && Number.isFinite(hb) ? hb : Number.NaN;
+}
 
 export function isLockActive(lock, nowMs) {
-  return (
-    !!lock &&
-    typeof lock.startedAt === "number" &&
-    Number.isFinite(lock.startedAt) &&
-    nowMs - lock.startedAt < REFRESH_LOCK_TTL_MS &&
-    nowMs - lock.startedAt >= 0
-  );
+  if (!lock || typeof lock !== "object") return false;
+  const startedAt = lock.startedAt;
+  if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) return false;
+  const heartbeatAt = lockHeartbeatAt(lock);
+  if (!Number.isFinite(heartbeatAt)) return false;
+  const age = nowMs - startedAt;
+  const sinceHeartbeat = nowMs - heartbeatAt;
+  return age >= 0 && age < REFRESH_LOCK_TTL_MS && sinceHeartbeat >= 0 && sinceHeartbeat < REFRESH_LOCK_HEARTBEAT_MS;
 }
 
 export async function refreshLockHeld() {
   const lock = await readCache(REFRESH_LOCK_KEY);
   return isLockActive(lock, Date.now());
+}
+
+async function readRefreshLock() {
+  return readCache(REFRESH_LOCK_KEY);
 }
 
 async function acquireRefreshLock() {
@@ -992,7 +1029,7 @@ async function acquireRefreshLock() {
   /* M2: the token carries a random owner id, and the writer re-reads
      after writing — if another invocation wrote its own token in the
      same window, the loser stands down instead of both running. */
-  const token = { startedAt: now, owner: Math.random().toString(36).slice(2, 10) };
+  const token = { startedAt: now, heartbeatAt: now, owner: Math.random().toString(36).slice(2, 10) };
   await writeCache(REFRESH_LOCK_KEY, token);
   const current = await readCache(REFRESH_LOCK_KEY);
   if (!current || current.owner !== token.owner) return null;
@@ -1000,29 +1037,46 @@ async function acquireRefreshLock() {
 }
 
 async function renewRefreshLock(token) {
-  /* M5 heartbeat: re-stamp the same owner token at the top of every
-     league iteration so a long run never looks expired mid-flight. */
+  /* M5 heartbeat: refresh ONLY heartbeatAt at the top of every league
+     iteration so a long run never looks expired mid-flight.
+     startedAt NEVER changes after acquire — the old code re-stamped
+     it here, which made releaseRefreshLock() (startedAt-compared)
+     unable to ever match, so the lock was never deleted by a run. */
   if (!token) return;
   try {
-    await writeCache(REFRESH_LOCK_KEY, { startedAt: Date.now(), owner: token.owner });
+    await writeCache(REFRESH_LOCK_KEY, { startedAt: token.startedAt, heartbeatAt: Date.now(), owner: token.owner });
   } catch {
     /* heartbeat is best-effort; expiry covers a missed beat */
   }
 }
 
 async function releaseRefreshLock(token) {
+  /* Owner-only release (2026-12-10 fix): the old startedAt comparison
+     could never match after a heartbeat re-stamped it. A run releases
+     its own lock by owner; a newer run's lock is never touched. */
   try {
     const current = await readCache(REFRESH_LOCK_KEY);
-    if (
-      current && token &&
-      current.startedAt === token.startedAt &&
-      current.owner === token.owner
-    ) {
+    if (current && token && current.owner === token.owner) {
       await store().delete(REFRESH_LOCK_KEY);
     }
   } catch {
     /* lock cleanup is best-effort; expiry covers it */
   }
+}
+
+/* Lock diagnostics for the already_running summary, so a stuck lock
+   is diagnosable from the endpoint response alone. */
+function lockDiagnostics(lock) {
+  if (!lock || typeof lock !== "object" || typeof lock.startedAt !== "number") {
+    return { lock_started_at: null, lock_age_ms: null, lock_heartbeat_age_ms: null };
+  }
+  const now = Date.now();
+  const hb = lockHeartbeatAt(lock);
+  return {
+    lock_started_at: new Date(lock.startedAt).toISOString(),
+    lock_age_ms: now - lock.startedAt,
+    lock_heartbeat_age_ms: Number.isFinite(hb) ? now - hb : null,
+  };
 }
 
 /* Pure merge behind single-write publishing: replace one league's
@@ -2105,7 +2159,7 @@ async function recordRun({ startedAt, status, primarySource, crosscheckSource, f
   return runToOut(run);
 }
 
-export { runToOut, recordRun, computeStandings, leagueConfig, DEFAULT_TEAM };
+export { runToOut, recordRun, computeStandings, leagueConfig };
 
 /* ------------------------------------------------------------------ */
 /* Publishers — SINGLE-WRITE design (the fix for the read-modify-   */
@@ -2252,6 +2306,13 @@ export async function runNewsRefresh() {
   const lockToken = await acquireRefreshLock();
   if (!lockToken) return { updated: [], failed: [], alreadyRunning: true };
   try {
+    /* Deadline (2026-12-10): the news refresh takes the same lock as
+       the full refresh but used to run with NO deadline at all — 8
+       leagues of news/transfers easily exceeds Netlify's 10s cap, so
+       an hourly news run could be killed mid-flight and wedge the
+       lock exactly like a full refresh. Past the deadline it stops
+       starting new leagues; the writes below still land. */
+    const deadlineAt = Date.now() + RUN_DEADLINE_MS;
     await purgeChampionship();
     const state = await loadPublishState();
     const allCompleted = await collectAllCompletedDeals().catch(() => []);
@@ -2259,6 +2320,8 @@ export async function runNewsRefresh() {
     const failed = [];
     const settingsPatch = {};
     for (const league of LEAGUES) {
+      if (Date.now() > deadlineAt) break;
+      await renewRefreshLock(lockToken);
       const [news, transferNews, rumourItems] = await Promise.all([
         collectNews(league).catch(() => []),
         collectTransferNews(league).catch(() => []),
@@ -2426,7 +2489,12 @@ function parseYoutubeVideos(xml, limit = 5) {
 /* One full media scan: refreshes every show / channel list it can
    reach and writes the merged media.json cache once. Returns how
    many show lists and channel lists were updated. */
-export async function scanMediaLibrary(nowIso) {
+/* Deadline-gated (2026-12-10): the scan used to run with no deadline
+   check at all — ~52 feeds, batches of 6, up to 5s each — and routinely
+   blew past Netlify's 10s cap before a single league was attempted.
+   Callers pass the run's deadlineAt; past it, remaining batches are
+   skipped and the counts so far are returned. */
+export async function scanMediaLibrary(nowIso, deadlineAt = Infinity) {
   const prev = await readCache("media.json");
   const shows = { ...(prev?.shows ?? {}) };
   const channels = { ...(prev?.channels ?? {}) };
@@ -2441,6 +2509,7 @@ export async function scanMediaLibrary(nowIso) {
   }
   const feeds = [...byFeed.entries()];
   for (let i = 0; i < feeds.length; i += 6) {
+    if (Date.now() > deadlineAt) break;
     await Promise.all(
       feeds.slice(i, i + 6).map(async ([feedUrl, showIds]) => {
         try {
@@ -2459,6 +2528,7 @@ export async function scanMediaLibrary(nowIso) {
 
   const channelEntries = Object.entries(YOUTUBE_CHANNEL_IDS);
   for (let i = 0; i < channelEntries.length; i += 6) {
+    if (Date.now() > deadlineAt) break;
     await Promise.all(
       channelEntries.slice(i, i + 6).map(async ([channelId, ytId]) => {
         try {
@@ -2486,6 +2556,49 @@ export async function scanMediaLibrary(nowIso) {
   return { mediaPodcasts, mediaYoutube };
 }
 
+/* Honest "already running" summary built from the live caches, so a
+   caller that must wait still learns what is published — plus lock
+   diagnostics (age / heartbeat age) so a stuck lock is diagnosable
+   from the response alone. Used by runFullRefresh and by the
+   ?force=1 path when a genuinely live run is in flight. */
+async function alreadyRunningSummary() {
+  const [newsCache, fixturesCache, standingsCache, transfersCache, settings, lock] = await Promise.all([
+    readCache("news.json"),
+    readCache("fixtures.json"),
+    readCache("standings.json"),
+    readCache("transfers.json"),
+    readSettings(),
+    readRefreshLock(),
+  ]);
+  const allFixtures = Array.isArray(fixturesCache?.fixtures) ? fixturesCache.fixtures : [];
+  const allStandings = Array.isArray(standingsCache?.standings) ? standingsCache.standings : [];
+  return {
+    ok: true,
+    already_running: true,
+    articles: Array.isArray(newsCache?.articles) ? newsCache.articles.length : 0,
+    fixtures: allFixtures.length,
+    standings: allStandings.length,
+    transfer_news: Array.isArray(transfersCache?.news) ? transfersCache.news.length : 0,
+    rumours: Array.isArray(transfersCache?.rumours) ? transfersCache.rumours.length : 0,
+    completed: Array.isArray(transfersCache?.completed) ? transfersCache.completed.length : 0,
+    media_podcasts: 0,
+    media_youtube: 0,
+    refreshed_at: new Date().toISOString(),
+    accuracy_status: "already_running",
+    checks_passed: 0,
+    checks_total: 0,
+    blocked: false,
+    primary_source: settings.primary_source ?? "TheSportsDB (working primary)",
+    ...lockDiagnostics(lock),
+    leagues: LEAGUES.map((league) => ({
+      league: league.id,
+      fixtures: allFixtures.filter((r) => r.league === league.id).length,
+      standings: allStandings.filter((r) => r.league === league.id).length,
+      status: "already_running",
+    })),
+  };
+}
+
 export async function runFullRefresh() {
   /* Refresh lock first: if another full refresh (browser instant
      scan, the app's own auto-refresh, the scheduled run, a data.js
@@ -2493,41 +2606,7 @@ export async function runFullRefresh() {
      return an honest "already running" summary built from the live
      caches and let the in-flight run publish. */
   const lockToken = await acquireRefreshLock();
-  if (!lockToken) {
-    const [newsCache, fixturesCache, standingsCache, transfersCache, settings] = await Promise.all([
-      readCache("news.json"),
-      readCache("fixtures.json"),
-      readCache("standings.json"),
-      readCache("transfers.json"),
-      readSettings(),
-    ]);
-    const allFixtures = Array.isArray(fixturesCache?.fixtures) ? fixturesCache.fixtures : [];
-    const allStandings = Array.isArray(standingsCache?.standings) ? standingsCache.standings : [];
-    return {
-      ok: true,
-      already_running: true,
-      articles: Array.isArray(newsCache?.articles) ? newsCache.articles.length : 0,
-      fixtures: allFixtures.length,
-      standings: allStandings.length,
-      transfer_news: Array.isArray(transfersCache?.news) ? transfersCache.news.length : 0,
-      rumours: Array.isArray(transfersCache?.rumours) ? transfersCache.rumours.length : 0,
-      completed: Array.isArray(transfersCache?.completed) ? transfersCache.completed.length : 0,
-      media_podcasts: 0,
-      media_youtube: 0,
-      refreshed_at: new Date().toISOString(),
-      accuracy_status: "already_running",
-      checks_passed: 0,
-      checks_total: 0,
-      blocked: false,
-      primary_source: settings.primary_source ?? "TheSportsDB (working primary)",
-      leagues: LEAGUES.map((league) => ({
-        league: league.id,
-        fixtures: allFixtures.filter((r) => r.league === league.id).length,
-        standings: allStandings.filter((r) => r.league === league.id).length,
-        status: "already_running",
-      })),
-    };
-  }
+  if (!lockToken) return alreadyRunningSummary();
   try {
     return await runFullRefreshLocked(lockToken);
   } finally {
@@ -2569,22 +2648,14 @@ async function runFullRefreshLocked(lockToken) {
      so they still record inline.) */
   const pendingRuns = [];
 
-  /* ------------------------------------------------------------------
-     Phase 0 — Listen / Watch media scan, FIRST (mirrors the Muse
-     refreshData): the rolling 5 latest episodes per podcast show and
-     5 latest videos per Watch channel, from each creator's own feed.
-     Quick and independent of the league guards, and running it first
-     means a long league sweep can never starve the daily scan.
-     ------------------------------------------------------------------ */
+  /* Phase 0 — Listen / Watch media scan — now runs AFTER Phase 1
+     (2026-12-10 stuck-lock fix): it used to run FIRST with no
+     deadline check, and a slow feed day killed the invocation on
+     Netlify's 10s cap before a single league was attempted. Fixtures
+     publish first now; the scan is best-effort afterwards, only
+     while time remains in the working deadline. */
   let mediaPodcasts = 0;
   let mediaYoutube = 0;
-  try {
-    const media = await scanMediaLibrary(nowIso);
-    mediaPodcasts = media.mediaPodcasts;
-    mediaYoutube = media.mediaYoutube;
-  } catch {
-    /* media scan never blocks the refresh */
-  }
 
   /* TheSportsDB collection for one league, used both as the working
      primary (no football-data.org key / FD returned nothing) and as
@@ -2636,7 +2707,6 @@ async function runFullRefreshLocked(lockToken) {
      in Phase 2, after every league's fixtures/standings have been
      attempted.
      ------------------------------------------------------------------ */
-  let fdCallMade = false;
   for (const league of LEAGUES) {
     /* Deadline check before every league (audit fix C3): past the
        working deadline, no new league is started — its published
@@ -2664,11 +2734,11 @@ async function runFullRefreshLocked(lockToken) {
          12) — it goes straight to the API-Football fallback below;
          the FD call is skipped, not attempted and failed. */
       if (fdKey && league.fdCode) {
-        /* Free tier is 10 calls/minute: a 1-second pause between
-           league calls keeps a seven-league run inside it (the
-           per-call 429/5xx retry lives in the collector). */
-        if (fdCallMade) await pause(1000);
-        fdCallMade = true;
+        /* No inter-call pause (2026-12-10): a full run makes at most
+           7 football-data.org calls, inside the free tier's 10/min
+           with no pause at all — the old 1s pause between leagues
+           ate ~7s of the ~8s working deadline and starved the later
+           leagues. The per-call 429/5xx retry lives in the collector. */
         try {
           await bumpApiCallCount("fd");
           fixtures = await collectFixturesFootballData(fdKey, league);
@@ -2999,6 +3069,16 @@ async function runFullRefreshLocked(lockToken) {
   }
   pendingRuns.length = 0;
 
+  if (Date.now() < deadlineAt) {
+    try {
+      const media = await scanMediaLibrary(nowIso, deadlineAt);
+      mediaPodcasts = media.mediaPodcasts;
+      mediaYoutube = media.mediaYoutube;
+    } catch {
+      /* media scan never blocks the refresh */
+    }
+  }
+
   /* ------------------------------------------------------------------
      Phase 2 — news + transfers for all leagues, only after every
      league's fixtures/standings have been attempted and published.
@@ -3100,15 +3180,43 @@ const json = (status, body) =>
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   });
 
-export default async () => {
+export default async (req) => {
   const startedAt = Date.now();
   try {
+    /* ?force=1 (2026-12-10 stuck-lock fix): an operator override that
+       clears a STALE lock and starts a fresh run. It only ever clears
+       a lock whose heartbeat is stale or whose run is over-age — a
+       genuinely live run (fresh heartbeat) is never touched, and the
+       caller gets the already_running summary instead. With the new
+       heartbeat rule a stale lock also clears itself on the next
+       acquire, so force is a belt-and-braces manual un-wedge. */
+    let forceCleared = false;
+    try {
+      const url = new URL(req?.url ?? "http://localhost/");
+      if (url.searchParams.get("force") === "1") {
+        const lock = await readRefreshLock();
+        if (lock && !isLockActive(lock, Date.now())) {
+          await store().delete(REFRESH_LOCK_KEY);
+          forceCleared = true;
+        } else if (lock) {
+          const summary = await alreadyRunningSummary();
+          return json(200, {
+            ...summary,
+            force_cleared: false,
+            message: "A refresh is already running (fresh heartbeat) — force did not clear it; the in-flight run will publish.",
+          });
+        }
+      }
+    } catch {
+      /* force handling never blocks the refresh */
+    }
     const summary = await runFullRefresh();
     return json(200, {
       ...summary,
+      ...(forceCleared ? { force_cleared: true } : {}),
       message: summary.already_running
         ? "A refresh is already running — no second scan was started; the in-flight run will publish."
-        : `Refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — ${summary.fixtures} fixtures, ${summary.standings} table rows, ${summary.articles} news stories; accuracy: ${summary.accuracy_status} (${summary.checks_passed}/${summary.checks_total} checks, primary: ${summary.primary_source}).`,
+        : `Refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — ${summary.fixtures} fixtures, ${summary.standings} table rows, ${summary.articles} news stories; accuracy: ${summary.accuracy_status} (${summary.checks_passed}/${summary.checks_total} checks, primary: ${summary.primary_source}).${forceCleared ? " (Stale lock cleared first.)" : ""}`,
     });
   } catch (err) {
     return json(502, {
