@@ -528,6 +528,23 @@ export default async (req) => {
       case "runValidation":
         return json(200, await runValidation());
       case "refreshData":
+        /* 2026-12-10 force diagnosis: this action used to call
+           runFullRefresh() unconditionally, so every app open whose
+           auto-refresh fired — plus every heal — raced the lock
+           alongside the browser instant scan, the scheduled run
+           and the hourly news refresh. If a run is already in
+           flight, answer already_running here instead of joining
+           the race; the in-flight run will publish. (The App
+           already gates on last_full_refresh_at, but that stamp
+           is null until a full refresh has ever completed, so
+           every open fired while the app was stuck.) */
+        if (await refreshLockHeld()) {
+          return json(200, {
+            ok: true,
+            already_running: true,
+            message: "A refresh is already running — no second scan was started; the in-flight run will publish.",
+          });
+        }
         return json(200, await runFullRefresh());
       default:
         return json(404, { error: "Unknown action" });

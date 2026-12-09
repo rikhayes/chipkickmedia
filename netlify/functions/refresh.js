@@ -88,6 +88,13 @@ const STORE_NAME = "chipkick-football";
    has. Staging means a stopped run loses nothing. */
 const RUN_DEADLINE_MS = 8000;
 
+/* Deploy marker (2026-12-10 force diagnosis): every refresh response
+   carries this build id, so a live endpoint can be proven to be the
+   deployed code — the 09:19-09:25 live responses had no version
+   field, so f34f04d0 could not be confirmed from the endpoint
+   alone. Bump this string on every push that touches refresh.js. */
+const BUILD_ID = "2026-12-10-force-fix-1";
+
 /* football-data.org / API-Football season year — audit fix C6
    (2026-12-10): DERIVED from currentSeason() (July rollover), never
    pinned. 2026-27 → 2026; from July 2027 this returns 2027 for the
@@ -877,7 +884,14 @@ export async function readCache(key) {
 }
 
 async function writeCache(key, value) {
-  await store().setJSON(key, value);
+  /* Bounded write (2026-12-10 force diagnosis): writeCache used to
+     have NO timeout, so a stalled Blobs write could hold the run —
+     and its lock — past Netlify's 10s cap with no deadline check
+     ever firing. A write that stalls 5s fails fast instead. */
+  await Promise.race([
+    store().setJSON(key, value),
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`Blobs write timed out: ${key}`)), 5000)),
+  ]);
 }
 
 export async function readSettings() {
@@ -1028,11 +1042,31 @@ async function acquireRefreshLock() {
   if (isLockActive(existing, now)) return null;
   /* M2: the token carries a random owner id, and the writer re-reads
      after writing — if another invocation wrote its own token in the
-     same window, the loser stands down instead of both running. */
+     same window, the loser stands down instead of both running.
+     2026-12-10 force diagnosis: the re-read used to be a SINGLE
+     read, and readCache returns null on a 5s timeout OR a stale
+     Blobs read — so a re-read that missed our own just-written
+     token returned null, acquire reported "lost" even though our
+     token WAS in Blobs, and the token was then orphaned (no run
+     ever held it, so no finally ever released it) while the
+     caller reported already_running with null lock diagnostics.
+     That is exactly the force_cleared:true + already_running +
+     null lock fields seen live 09:19/09:22/09:25. The re-read is
+     now retried; a re-read that shows a DIFFERENT owner still
+     loses, but a null/timeout re-read is retried, and if the
+     store never confirms either way we treat our own just-written
+     token as held — a write that landed is far likelier than a
+     write that vanished, and the single-write publishing +
+     heartbeat make a rare double-run harmless, while an orphan
+     lock wedges every later caller for 90s. */
   const token = { startedAt: now, heartbeatAt: now, owner: Math.random().toString(36).slice(2, 10) };
   await writeCache(REFRESH_LOCK_KEY, token);
-  const current = await readCache(REFRESH_LOCK_KEY);
-  if (!current || current.owner !== token.owner) return null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = await readCache(REFRESH_LOCK_KEY);
+    if (current && current.owner === token.owner) return token;
+    if (current && typeof current.owner === "string" && current.owner !== token.owner) return null;
+    if (attempt < 2) await pause(200);
+  }
   return token;
 }
 
@@ -2574,6 +2608,7 @@ async function alreadyRunningSummary() {
   const allStandings = Array.isArray(standingsCache?.standings) ? standingsCache.standings : [];
   return {
     ok: true,
+    build: BUILD_ID,
     already_running: true,
     articles: Array.isArray(newsCache?.articles) ? newsCache.articles.length : 0,
     fixtures: allFixtures.length,
@@ -3151,6 +3186,7 @@ async function runFullRefreshLocked(lockToken) {
   }));
   return {
     ok: true,
+    build: BUILD_ID,
     articles: state.articles.length,
     fixtures: allFixtures.length,
     standings: allStandings.length,
@@ -3183,40 +3219,74 @@ const json = (status, body) =>
 export default async (req) => {
   const startedAt = Date.now();
   try {
-    /* ?force=1 (2026-12-10 stuck-lock fix): an operator override that
-       clears a STALE lock and starts a fresh run. It only ever clears
-       a lock whose heartbeat is stale or whose run is over-age — a
-       genuinely live run (fresh heartbeat) is never touched, and the
-       caller gets the already_running summary instead. With the new
-       heartbeat rule a stale lock also clears itself on the next
-       acquire, so force is a belt-and-braces manual un-wedge. */
-    let forceCleared = false;
-    try {
-      const url = new URL(req?.url ?? "http://localhost/");
-      if (url.searchParams.get("force") === "1") {
-        const lock = await readRefreshLock();
-        if (lock && !isLockActive(lock, Date.now())) {
-          await store().delete(REFRESH_LOCK_KEY);
-          forceCleared = true;
-        } else if (lock) {
-          const summary = await alreadyRunningSummary();
-          return json(200, {
-            ...summary,
-            force_cleared: false,
-            message: "A refresh is already running (fresh heartbeat) — force did not clear it; the in-flight run will publish.",
-          });
-        }
+    const url = new URL(req?.url ?? "http://localhost/");
+    const force = url.searchParams.get("force") === "1";
+    /* ?force=1 (2026-12-10 stuck-lock fix, reworked after the
+       09:19-09:25 live diagnosis): the old handler cleared a stale
+       lock, set forceCleared=true, and then called runFullRefresh()
+       — which RE-ACQUIRED the lock from scratch. Any other caller
+       (scheduled run, hourly news refresh, an app open's
+       auto-refresh, a data.js heal) that acquired in between made
+       runFullRefresh() return alreadyRunningSummary, and the
+       handler then answered already_running + force_cleared:true
+       with null lock fields — "force worked" and "no scan started"
+       in the same response, which is exactly what Rik saw four
+       times. Force now acquires ONCE and runs the refresh inline
+       in this invocation (runFullRefreshLocked with our token);
+       it never calls the re-acquiring runFullRefresh() after
+       clearing. The response is unambiguous:
+         - stale lock cleared + run started  -> a real summary,
+           force_cleared:true, force_started:true
+         - live run in flight                -> already_running,
+           force_cleared:false, live_run:true (force never touches it)
+         - stale lock cleared but the acquire was lost to another
+           caller in the same instant -> already_running,
+           force_cleared:true, race_lost:true, with the CURRENT
+           lock diagnostics re-read after a short pause (never
+           null when a lock is actually holding the run). */
+    if (force) {
+      const lock = await readRefreshLock();
+      if (lock && isLockActive(lock, Date.now())) {
+        const summary = await alreadyRunningSummary();
+        return json(200, {
+          ...summary,
+          force_cleared: false,
+          live_run: true,
+          message: "A refresh is already running (fresh heartbeat) — force did not clear it; the in-flight run will publish.",
+        });
       }
-    } catch {
-      /* force handling never blocks the refresh */
+      if (lock) {
+        await store().delete(REFRESH_LOCK_KEY);
+      }
+      const lockToken = await acquireRefreshLock();
+      if (!lockToken) {
+        await pause(300);
+        const summary = await alreadyRunningSummary();
+        return json(200, {
+          ...summary,
+          force_cleared: true,
+          race_lost: true,
+          message: "Stale lock cleared, but another refresh acquired the lock first — no second scan was started; the in-flight run will publish.",
+        });
+      }
+      try {
+        const summary = await runFullRefreshLocked(lockToken);
+        return json(200, {
+          ...summary,
+          force_cleared: true,
+          force_started: true,
+          message: `Refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — ${summary.fixtures} fixtures, ${summary.standings} table rows, ${summary.articles} news stories; accuracy: ${summary.accuracy_status} (${summary.checks_passed}/${summary.checks_total} checks, primary: ${summary.primary_source}). (Stale lock cleared first.)`,
+        });
+      } finally {
+        await releaseRefreshLock(lockToken);
+      }
     }
     const summary = await runFullRefresh();
     return json(200, {
       ...summary,
-      ...(forceCleared ? { force_cleared: true } : {}),
       message: summary.already_running
         ? "A refresh is already running — no second scan was started; the in-flight run will publish."
-        : `Refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — ${summary.fixtures} fixtures, ${summary.standings} table rows, ${summary.articles} news stories; accuracy: ${summary.accuracy_status} (${summary.checks_passed}/${summary.checks_total} checks, primary: ${summary.primary_source}).${forceCleared ? " (Stale lock cleared first.)" : ""}`,
+        : `Refresh ran in ${Math.round((Date.now() - startedAt) / 100) / 10}s — ${summary.fixtures} fixtures, ${summary.standings} table rows, ${summary.articles} news stories; accuracy: ${summary.accuracy_status} (${summary.checks_passed}/${summary.checks_total} checks, primary: ${summary.primary_source}).`,
     });
   } catch (err) {
     return json(502, {
