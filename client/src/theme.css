@@ -68,6 +68,16 @@
   letter-spacing: 0;
 }
 
+/* Netlify-badge reserve (2026-12-10, Rik: the badge stays until Netlify
+   is paid for — never remove or hide it). The badge is injected by
+   Netlify at runtime, bottom-right, outside the app's DOM, ~2.25rem
+   (~36px) tall by screenshot evidence. The footer reserves that strip
+   at its bottom so its buttons sit clear above the badge; main content
+   and the pill player are raised by the same amount. */
+.pb-badge-safe {
+  padding-bottom: calc(env(safe-area-inset-bottom) + 2.25rem);
+}
+
 /* Swipe-across pill rows (the league filters in News, Fixtures and
    Podcasts): the row itself swipes / scrolls sideways — no visible
    scrollbar, pills snap gently into place as they settle. */

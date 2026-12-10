@@ -4590,7 +4590,7 @@ export function App() {
 
       <main
         className={`mx-auto max-w-3xl px-4 pt-4 ${
-          playerShow ? "pb-36" : "pb-28"
+          playerShow ? "pb-44" : "pb-36"
         }`}
       >
         {refresh.isError ? (
@@ -4826,7 +4826,7 @@ export function App() {
           state restores it (audit fix C2). Close stops the audio,
           hides the pill and clears the saved state. */}
       {playerShow && playerEpisode ? (
-        <div className="pointer-events-none fixed inset-x-0 bottom-safe-offset-16 z-20 px-3">
+        <div className="pointer-events-none fixed inset-x-0 bottom-safe-offset-24 z-20 px-3">
           <div className="mx-auto max-w-3xl">
             <audio
               ref={audioRef}
@@ -4894,7 +4894,11 @@ export function App() {
         </div>
       ) : null}
 
-      <footer className="fixed inset-x-0 bottom-0 z-10 border-t border-[var(--border)] bg-[var(--bg)] pb-safe">
+      {/* Footer — pb-badge-safe reserves the Netlify-badge strip at the
+          bottom (see theme.css): the "Powered by Netlify" badge is
+          injected by Netlify at runtime, bottom-right, outside the app's
+          DOM, and stays until Rik pays for Netlify — never hide it. */}
+      <footer className="fixed inset-x-0 bottom-0 z-10 border-t border-[var(--border)] bg-[var(--bg)] pb-badge-safe">
         <nav
           aria-label="Sections"
           className="mx-auto grid max-w-3xl grid-cols-4 px-2"

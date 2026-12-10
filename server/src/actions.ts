@@ -1437,7 +1437,49 @@ async function collectAllCompletedDeals(): Promise<TaggedDeal[]> {
   return deals.slice(0, 80);
 }
 
-async function collectNews(league: LeagueConfig): Promise<RawArticle[]> {
+// News freshness guard (2026-12-10): a finished match must never be
+// presented as live. A news item worded as live coverage of a match is
+// dropped when that match is already in the Results cache as played
+// (full-time score), and any live-worded item about a match is dropped
+// once kickoff + 3 hours has passed, whatever the score state. The
+// stale item is dropped, never relabelled or rewritten — the next
+// freshest story takes its place. Fixtures are checked across ALL
+// leagues: a Champions League live blog can surface in Premier League
+// news (it mentions Arsenal), so a per-league fixture list would miss
+// exactly the case this guard exists for. Keep-on-error: with no
+// fixtures to check against, nothing is dropped.
+const LIVE_LANGUAGE =
+  /\b(live updates|live blog|live coverage|as it happened|first half|second half|half-time|half time|live)\b/i;
+const LIVE_MAX_AGE_MS = 3 * 60 * 60 * 1000;
+
+interface GuardFixture {
+  homeTeam: string;
+  awayTeam: string;
+  kickoffUtc: string;
+  homeScore: number | null;
+  awayScore: number | null;
+}
+
+function dropStaleLiveItems(
+  items: RawArticle[],
+  fixtures: GuardFixture[],
+  now = Date.now(),
+): RawArticle[] {
+  if (fixtures.length === 0) return items;
+  return items.filter((a) => {
+    const text = `${a.headline} ${a.snippet}`;
+    if (!LIVE_LANGUAGE.test(text)) return true;
+    for (const f of fixtures) {
+      if (!mentionsTeam(text, f.homeTeam) || !mentionsTeam(text, f.awayTeam)) continue;
+      if (f.homeScore != null && f.awayScore != null) return false;
+      const kickoff = Date.parse(f.kickoffUtc);
+      if (!Number.isNaN(kickoff) && now - kickoff > LIVE_MAX_AGE_MS) return false;
+    }
+    return true;
+  });
+}
+
+async function collectNews(league: LeagueConfig, fixtures: GuardFixture[] = []): Promise<RawArticle[]> {
   const perFeed = await Promise.all(
     league.newsFeeds.map(async (feed) => {
       try {
@@ -1457,11 +1499,15 @@ async function collectNews(league: LeagueConfig): Promise<RawArticle[]> {
     merged.push(item);
   }
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
+  // News freshness guard (2026-12-10): drop stale live coverage of a
+  // finished (or long-finished) match BEFORE the stub check, so the
+  // next freshest story flows into the top 10 instead.
+  const fresh = dropStaleLiveItems(merged, fixtures);
   // Lighter workload (2026-12-10): 10 stories per league, not 20.
   // Same feeds, same hourly refresh, same freshness rule — fewer
   // stories, not older stories. The stub check looks at the top 15
   // so a stub-heavy day still leaves 10 keepers.
-  const kept = await dropStubs(merged.slice(0, 15)).catch(() => merged.slice(0, NEWS_PER_LEAGUE));
+  const kept = await dropStubs(fresh.slice(0, 15)).catch(() => fresh.slice(0, NEWS_PER_LEAGUE));
   return kept.slice(0, NEWS_PER_LEAGUE);
 }
 
@@ -3730,11 +3776,22 @@ async function runRefresh(
       const allCompletedDeals = anyTransfersDue
         ? await collectAllCompletedDeals().catch(() => [] as TaggedDeal[])
         : ([] as TaggedDeal[]);
+      // News freshness guard (2026-12-10): collectNews checks each
+      // live-worded item against the Results cache across ALL leagues
+      // — a Champions League live blog can surface in Premier League
+      // news, so the guard needs every league's played fixtures, not
+      // just this league's. Loaded once here, after Phase 1 published.
+      const allFixtures: GuardFixture[] = (await Promise.all(LEAGUES.map((l) => loadFixturesFor(l.id))))
+        .flat()
+        .map((f) => ({
+          homeTeam: f.homeTeam, awayTeam: f.awayTeam, kickoffUtc: f.kickoffUtc,
+          homeScore: f.homeScore ?? null, awayScore: f.awayScore ?? null,
+        }));
       for (const league of LEAGUES) {
         try {
           const transfersDue = await transfersDueFor(league);
           const [news, transferNews, rumourItems] = await Promise.all([
-            collectNews(league).catch(() => [] as RawArticle[]),
+            collectNews(league, allFixtures).catch(() => [] as RawArticle[]),
             transfersDue ? collectTransferNews(league).catch(() => [] as RawArticle[]) : Promise.resolve([] as RawArticle[]),
             transfersDue ? collectRumours(league).catch(() => [] as RumourItem[]) : Promise.resolve([] as RumourItem[]),
           ]);
