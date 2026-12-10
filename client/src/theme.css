@@ -67,3 +67,20 @@
   color: #d9b877;
   letter-spacing: 0;
 }
+
+/* Swipe-across pill rows (the league filters in News, Fixtures and
+   Podcasts): the row itself swipes / scrolls sideways — no visible
+   scrollbar, pills snap gently into place as they settle. */
+.swipe-row {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
+  overscroll-behavior-x: contain;
+}
+.swipe-row::-webkit-scrollbar {
+  display: none;
+}
+.swipe-row > * {
+  scroll-snap-align: start;
+}

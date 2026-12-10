@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type TouchEvent as ReactTouchEvent,
+} from "react";
 import {
   useMutation,
   useQueries,
@@ -79,6 +84,24 @@ function leagueLabel(id: string): string {
   return LEAGUES.find((l) => l.id === id)?.label ?? "Premier League";
 }
 
+// News league filter (2026-12-10, swipe-across update): News keeps its
+// merged all-league front page as "All", then one pill per league.
+// Picking a league narrows the headlines to that league only (the
+// getNews action already accepts a league); the team search still
+// applies on top of whichever league is showing.
+type NewsLeagueFilter = "all" | LeagueId;
+
+const NEWS_LEAGUE_FILTERS: { id: NewsLeagueFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  ...LEAGUES.map((l) => ({ id: l.id as NewsLeagueFilter, label: l.label })),
+];
+
+const NEWS_LEAGUE_ORDER: NewsLeagueFilter[] = NEWS_LEAGUE_FILTERS.map(
+  (f) => f.id,
+);
+
+const LEAGUE_ORDER: LeagueId[] = LEAGUES.map((l) => l.id);
+
 // Official full-fixture pages, linked out (never hosted in-app) from
 // the bottom of the next-5-rounds list — "See full fixture here"
 // (2026-12-10, owner request). Every URL below was VERIFIED by
@@ -124,6 +147,7 @@ interface ViewState {
   transfersMode: TransfersMode;
   newsMode: NewsMode;
   newsTeam: string | null;
+  newsLeague: NewsLeagueFilter;
   scrollByView: Record<string, number>;
 }
 
@@ -134,6 +158,7 @@ const DEFAULT_VIEW_STATE: ViewState = {
   transfersMode: "news",
   newsMode: "latest",
   newsTeam: null,
+  newsLeague: "all",
   scrollByView: {},
 };
 
@@ -153,6 +178,9 @@ function isTransfersModeValue(v: unknown): v is TransfersMode {
 }
 function isNewsModeValue(v: unknown): v is NewsMode {
   return v === "latest" || v === "indie";
+}
+function isNewsLeagueValue(v: unknown): v is NewsLeagueFilter {
+  return v === "all" || isLeagueValue(v);
 }
 
 function loadViewState(): ViewState {
@@ -183,6 +211,9 @@ function loadViewState(): ViewState {
         ? parsed.newsMode
         : DEFAULT_VIEW_STATE.newsMode,
       newsTeam: typeof parsed.newsTeam === "string" ? parsed.newsTeam : null,
+      newsLeague: isNewsLeagueValue(parsed.newsLeague)
+        ? parsed.newsLeague
+        : DEFAULT_VIEW_STATE.newsLeague,
       scrollByView,
     };
   } catch {
@@ -763,8 +794,147 @@ function TeamFilter({
   );
 }
 
-// League filter — one shared choice for Fixtures, Results, Standings
-// and Transfers. Premier League first / default.
+// ---------------------------------------------------------------------------
+// Swipe-across league filters (2026-12-10, owner request: "instead of
+// having to click filters can we have a swipe across option in news,
+// schedules so I can just swipe across").
+//
+// Two halves, used by News, Fixtures / Results / Standings and
+// Podcasts alike:
+//   1. SwipePillRow — the pill row itself is a horizontal swipe /
+//      scroll row (scrollbar hidden, snap on, see .swipe-row in
+//      theme.css). Swipe left/right along the row to bring more
+//      leagues into view; tapping a pill still selects it, exactly
+//      as before. Selecting a league never moves the row when the
+//      pill is already in view — the row stays where the user left
+//      it; it only scrolls the minimum needed to reveal a selected
+//      pill that sits out of view (e.g. after a content swipe).
+//   2. useHorizontalSwipe — spread onto the content under the row:
+//      a decisive horizontal swipe across the articles / fixtures /
+//      table / podcast cards moves to the next league (swipe left)
+//      or the previous one (swipe right). A swipe only counts when
+//      it travels 64px+ and is at least twice as horizontal as
+//      vertical, so ordinary up/down scrolling never changes the
+//      league, and swipes starting inside a zone marked
+//      data-no-swipe (the standings table, which slides sideways on
+//      its own) or on a form field never change it either.
+// Same thinned pill style as every other pill in the app — Midnight
+// Badge dark + gold, nothing new to learn.
+// ---------------------------------------------------------------------------
+
+function useHorizontalSwipe<T extends string>(
+  order: readonly T[],
+  current: T,
+  onChange: (next: T) => void,
+) {
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+  return {
+    onTouchStart: (e: ReactTouchEvent) => {
+      const t = e.touches[0];
+      startRef.current = t ? { x: t.clientX, y: t.clientY } : null;
+    },
+    onTouchEnd: (e: ReactTouchEvent) => {
+      const start = startRef.current;
+      startRef.current = null;
+      if (!start) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("[data-no-swipe], input, textarea, select")) {
+        return;
+      }
+      const t = e.changedTouches[0];
+      if (!t) return;
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      if (Math.abs(dx) < 64 || Math.abs(dx) <= Math.abs(dy) * 2) return;
+      const idx = order.indexOf(current);
+      if (idx < 0) return;
+      const next = order[dx < 0 ? idx + 1 : idx - 1];
+      if (next !== undefined && next !== current) onChange(next);
+    },
+  };
+}
+
+function SwipePillRow<T extends string>({
+  items,
+  selected,
+  onSelect,
+  ariaLabel,
+  className = "mb-3",
+}: {
+  items: readonly { id: T; label: string }[];
+  selected: T;
+  onSelect: (id: T) => void;
+  ariaLabel: string;
+  className?: string;
+}) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const activeRef = useRef<HTMLButtonElement | null>(null);
+
+  // Keep the selected pill visible WITHOUT moving the row out from
+  // under the user (bug fix 2026-12-10: selecting a league used to
+  // scroll the row to centre the pill — and after the loading-gate
+  // remount it could land back at the first pill — so the user lost
+  // their place and had to swipe back across). Now: if the selected
+  // pill is already fully in view, the row does not move at all.
+  // Only when the selection changed some other way (a swipe across
+  // the content below, or a remount resetting the scroll) and the
+  // pill sits outside the visible stretch does the row scroll — and
+  // then only by the smallest amount that brings the pill fully
+  // into view, never back to the start.
+  useEffect(() => {
+    const row = rowRef.current;
+    const btn = activeRef.current;
+    if (!row || !btn) return;
+    const rowBox = row.getBoundingClientRect();
+    const btnBox = btn.getBoundingClientRect();
+    const slack = 4; // px of breathing room kept at the row's edges
+    if (btnBox.left < rowBox.left) {
+      row.scrollBy({
+        left: btnBox.left - rowBox.left - slack,
+        behavior: "smooth",
+      });
+    } else if (btnBox.right > rowBox.right) {
+      row.scrollBy({
+        left: btnBox.right - rowBox.right + slack,
+        behavior: "smooth",
+      });
+    }
+  }, [selected]);
+
+  return (
+    <div
+      ref={rowRef}
+      role="tablist"
+      aria-label={ariaLabel}
+      className={`swipe-row flex gap-1.5 overflow-x-auto pb-1 ${className}`}
+    >
+      {items.map((item) => {
+        const active = selected === item.id;
+        return (
+          <button
+            key={item.id}
+            ref={active ? activeRef : undefined}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            onClick={() => onSelect(item.id)}
+            className={`min-h-0 shrink-0 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap sm:text-[13px] ${
+              active
+                ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
+            }`}
+          >
+            {item.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// League filter — one shared choice for Fixtures, Results and
+// Standings. Premier League first / default. A swipe-across row:
+// swipe along the pills or straight across the fixtures below.
 function LeagueFilter({
   selected,
   onSelect,
@@ -773,31 +943,12 @@ function LeagueFilter({
   onSelect: (league: LeagueId) => void;
 }) {
   return (
-    <div
-      role="tablist"
-      aria-label="Choose a league"
-      className="mb-3 flex gap-1.5 overflow-x-auto pb-1"
-    >
-      {LEAGUES.map((l) => {
-        const active = selected === l.id;
-        return (
-          <button
-            key={l.id}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            onClick={() => onSelect(l.id)}
-            className={`min-h-0 shrink-0 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap sm:text-[13px] ${
-              active
-                ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
-            }`}
-          >
-            {l.label}
-          </button>
-        );
-      })}
-    </div>
+    <SwipePillRow
+      items={LEAGUES}
+      selected={selected}
+      onSelect={onSelect}
+      ariaLabel="Choose a league — swipe across for more leagues"
+    />
   );
 }
 
@@ -805,11 +956,16 @@ function NewsView({
   articles,
   team,
   onClearTeam,
+  leagueName,
+  onClearLeague,
   onRetry,
 }: {
   articles: Article[];
   team: string | null;
   onClearTeam: () => void;
+  // The league picked in the swipe-across row above (null = All).
+  leagueName: string | null;
+  onClearLeague: () => void;
   onRetry: () => void;
 }) {
   if (articles.length === 0) {
@@ -828,6 +984,23 @@ function NewsView({
           className="mt-4 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
         >
           Clear — show all news
+        </button>
+      </div>
+    ) : leagueName ? (
+      <div className="py-14 text-center">
+        <p className="font-serif text-xl text-[var(--text)]">
+          No {leagueName} headlines right now
+        </p>
+        <p className="mx-auto mt-2 max-w-xs text-sm text-[var(--dim)]">
+          The latest refresh has no stories from this league yet. Swipe
+          across to another league, or tap All for every league together.
+        </p>
+        <button
+          type="button"
+          onClick={onClearLeague}
+          className="mt-4 rounded-full border border-[var(--border)] px-4 py-2 text-sm font-bold text-[var(--accent)]"
+        >
+          Show all news
         </button>
       </div>
     ) : (
@@ -1290,6 +1463,7 @@ function StandingsView({
           wrapping — the extra width comes out of the flexible Team
           column, so the visible columns still total exactly 100%. */}
       <div
+        data-no-swipe="true"
         className="overflow-x-auto rounded-[var(--radius)] border border-[var(--border-soft)] bg-[var(--surface)]"
         aria-label="League table — slide sideways for goal difference, goals for, goals against and form"
       >
@@ -1436,6 +1610,11 @@ function FixturesTabView({
     { id: "results", label: "Results" },
     { id: "standings", label: "Standings" },
   ] as const;
+  // Swipe across the fixtures / results / table themselves to move
+  // between leagues (the pill row above swipes too, and tapping a
+  // pill still works). The standings table is marked data-no-swipe —
+  // it keeps its own sideways slide for GD / GF / GA / Form.
+  const leagueSwipe = useHorizontalSwipe(LEAGUE_ORDER, league, onLeagueChange);
   return (
     <div>
       <LeagueFilter selected={league} onSelect={onLeagueChange} />
@@ -1460,25 +1639,27 @@ function FixturesTabView({
           </button>
         ))}
       </div>
-      {mode === "standings" ? (
-        <StandingsView
-          standings={standings}
-          followed={followed}
-          updatedAt={standingsUpdatedAt}
-          league={league}
-          loading={loading}
-          onRetry={onRetry}
-        />
-      ) : (
-        <FixturesView
-          fixtures={fixtures}
-          followed={followed}
-          mode={mode === "fixtures" ? "upcoming" : "results"}
-          league={league}
-          loading={loading}
-          onRetry={onRetry}
-        />
-      )}
+      <div {...leagueSwipe} className="touch-pan-y">
+        {mode === "standings" ? (
+          <StandingsView
+            standings={standings}
+            followed={followed}
+            updatedAt={standingsUpdatedAt}
+            league={league}
+            loading={loading}
+            onRetry={onRetry}
+          />
+        ) : (
+          <FixturesView
+            fixtures={fixtures}
+            followed={followed}
+            mode={mode === "fixtures" ? "upcoming" : "results"}
+            league={league}
+            loading={loading}
+            onRetry={onRetry}
+          />
+        )}
+      </div>
     </div>
   );
 }
@@ -1978,6 +2159,10 @@ const PODCAST_FILTERS: { id: PodcastLeagueFilter; label: string }[] = [
     : []),
 ];
 
+const PODCAST_FILTER_ORDER: PodcastLeagueFilter[] = PODCAST_FILTERS.map(
+  (f) => f.id,
+);
+
 // The Podcasts tab — the podcast library only (the Listen / Watch
 // split and the YouTube channels were removed 2026-12-10, owner
 // request: "just podcasts"). Shows are grouped by league; each card
@@ -1986,6 +2171,9 @@ const PODCAST_FILTERS: { id: PodcastLeagueFilter; label: string }[] = [
 // thinned pill style as Fixtures / Results / Standings: All first,
 // then the leagues that actually have shows, in popularity order,
 // then General. Europa League has no pill — no group, no shows.
+// Swipe-across like the other tabs (2026-12-10): the pill row swipes
+// sideways, a swipe across the show cards moves between leagues, and
+// tapping a pill still works.
 function PodcastsView({
   episodeLists,
   activeShowId,
@@ -2025,37 +2213,25 @@ function PodcastsView({
   const isFiltered = filter !== "all";
   const activeFilterLabel =
     PODCAST_FILTERS.find((f) => f.id === filter)?.label ?? "";
+  const filterSwipe = useHorizontalSwipe(
+    PODCAST_FILTER_ORDER,
+    filter,
+    setFilter,
+  );
 
   return (
     <div>
       <h2 className="mb-3 text-center font-serif text-2xl font-bold text-[var(--text)]">
         Podcast Library
       </h2>
-      <div
-        role="tablist"
-        aria-label="Filter podcasts by league"
-        className="mb-4 flex gap-1.5 overflow-x-auto pb-1"
-      >
-        {PODCAST_FILTERS.map((f) => {
-          const active = filter === f.id;
-          return (
-            <button
-              key={f.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => setFilter(f.id)}
-              className={`min-h-0 shrink-0 rounded-full px-3 py-1.5 text-xs font-bold whitespace-nowrap sm:text-[13px] ${
-                active
-                  ? "bg-[var(--accent)] text-[var(--on-accent)]"
-                  : "border border-[var(--border)] bg-[var(--surface)] text-[var(--dim)]"
-              }`}
-            >
-              {f.label}
-            </button>
-          );
-        })}
-      </div>
+      <SwipePillRow
+        items={PODCAST_FILTERS}
+        selected={filter}
+        onSelect={setFilter}
+        ariaLabel="Filter podcasts by league — swipe across for more leagues"
+        className="mb-4"
+      />
+      <div {...filterSwipe} className="touch-pan-y">
       {visibleGroups.length === 0 ? (
         <div className="py-14 text-center">
           <p className="font-serif text-xl text-[var(--text)]">
@@ -2107,6 +2283,7 @@ function PodcastsView({
           </section>
         ))
       )}
+      </div>
     </div>
   );
 }
@@ -2591,6 +2768,30 @@ export function App() {
   const [initialView] = useState<ViewState>(loadViewState);
   const [tab, setTab] = useState<Tab>(initialView.tab);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Menu fade in / out (2026-12-10, owner request): the drawer stays
+  // mounted briefly after `menuOpen` flips off so it can fade out
+  // instead of vanishing, and fades in from transparent on open.
+  // `menuMounted` = in the DOM at all; `menuShown` = faded fully in.
+  const [menuMounted, setMenuMounted] = useState(false);
+  const [menuShown, setMenuShown] = useState(false);
+  useEffect(() => {
+    if (menuOpen) {
+      setMenuMounted(true);
+      // Two frames so the panel first paints at opacity-0, then the
+      // transition to opacity-100 actually animates.
+      let inner = 0;
+      const outer = requestAnimationFrame(() => {
+        inner = requestAnimationFrame(() => setMenuShown(true));
+      });
+      return () => {
+        cancelAnimationFrame(outer);
+        cancelAnimationFrame(inner);
+      };
+    }
+    setMenuShown(false);
+    const t = window.setTimeout(() => setMenuMounted(false), 320);
+    return () => window.clearTimeout(t);
+  }, [menuOpen]);
   // Whole-app search — opened by the magnifying-glass button at the
   // top right of the header (same size / position as the hamburger on
   // the left). It searches the app's own real content only: cached
@@ -3059,6 +3260,18 @@ export function App() {
     initialView.transfersMode,
   );
   const [newsMode, setNewsMode] = useState<NewsMode>(initialView.newsMode);
+  // News league filter — the swipe-across row at the top of News.
+  // "All" (the merged front page) is the default; it is separate
+  // from the Fixtures league choice so reading one league's news
+  // never moves the fixtures the user left open.
+  const [newsLeague, setNewsLeague] = useState<NewsLeagueFilter>(
+    initialView.newsLeague,
+  );
+  const newsSwipe = useHorizontalSwipe(
+    NEWS_LEAGUE_ORDER,
+    newsLeague,
+    setNewsLeague,
+  );
   // Show id a search result jumped to (minor a): PodcastsView rings
   // that show's card and App scrolls it into view once the tab mounts.
   const [highlightShowId, setHighlightShowId] = useState<string | null>(null);
@@ -3070,8 +3283,8 @@ export function App() {
   const scrollByView = useRef<Record<string, number>>({
     ...initialView.scrollByView,
   });
-  const viewStateRef = useRef({ tab, league, fixturesMode, transfersMode, newsMode, newsTeam });
-  viewStateRef.current = { tab, league, fixturesMode, transfersMode, newsMode, newsTeam };
+  const viewStateRef = useRef({ tab, league, fixturesMode, transfersMode, newsMode, newsTeam, newsLeague });
+  viewStateRef.current = { tab, league, fixturesMode, transfersMode, newsMode, newsTeam, newsLeague };
   const viewKey =
     tab === "fixtures"
       ? `fixtures:${league}:${fixturesMode}`
@@ -3079,7 +3292,7 @@ export function App() {
         ? `transfers:${transfersMode}`
         : tab === "podcasts"
           ? "podcasts"
-          : `news:${newsMode}:${newsTeam ?? "all"}`;
+          : `news:${newsMode}:${newsLeague}:${newsTeam ?? "all"}`;
   const viewKeyRef = useRef(viewKey);
   viewKeyRef.current = viewKey;
   const suppressScrollSave = useRef(false);
@@ -3101,7 +3314,7 @@ export function App() {
   useEffect(() => {
     writeStoredViewState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, league, fixturesMode, transfersMode, newsMode, newsTeam]);
+  }, [tab, league, fixturesMode, transfersMode, newsMode, newsTeam, newsLeague]);
 
   // Record the scroll position for the current view as the user scrolls,
   // and make sure the latest position is saved before the page goes away.
@@ -3138,9 +3351,12 @@ export function App() {
   }, []);
 
   const news = useQuery({
-    queryKey: ["news", newsTeam ?? "all"],
+    queryKey: ["news", newsLeague, newsTeam ?? "all"],
     queryFn: async () =>
-      newsTeam ? await api.getNews({ team: newsTeam }) : await api.getNews({}),
+      await api.getNews({
+        ...(newsLeague !== "all" ? { league: newsLeague } : {}),
+        ...(newsTeam ? { team: newsTeam } : {}),
+      }),
   });
   const fixturesQ = useQuery({
     queryKey: ["fixtures", league],
@@ -3526,7 +3742,14 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
-      <header className="sticky top-0 z-10 border-b border-[var(--border)] bg-[var(--bg)] pt-safe">
+      <header
+        className={`sticky top-0 border-b border-[var(--border)] bg-[var(--bg)] pt-safe ${
+          // While the menu drawer is up (including its fade-out) the
+          // header's stacking context must sit above the footer tabs
+          // and the pill player so the blurred backdrop covers them.
+          menuMounted ? "z-40" : "z-10"
+        }`}
+      >
         <div className="mx-auto max-w-3xl px-4 py-3">
           <div className="relative flex items-center justify-center">
             <button
@@ -3824,19 +4047,48 @@ export function App() {
             </div>
           ) : null}
 
-          {menuOpen ? (
-            <nav
-              aria-label="Menu"
-              // The menu lives inside the sticky header, so without a
-              // height cap an expanded section (How to use / Disclosures)
-              // taller than the screen is pinned off the bottom with
-              // no way to reach it — the sticky header never lets the
-              // page scroll it into view. Cap the panel to the visible
-              // screen (title row above, footer tabs below, plus safe
-              // areas) and scroll the panel itself, so the full text
-              // is always reachable on phone.
-              className="mt-3 max-h-[calc(100dvh-8rem)] overflow-y-auto overscroll-contain border-t border-[var(--border-soft)] pb-4 pt-2 [-webkit-overflow-scrolling:touch]"
-            >
+          {menuMounted ? (
+            <>
+              {/* Blurred backdrop (2026-12-10, owner request): the
+                  app behind the menu was showing through and making
+                  the menu hard to read. The backdrop dims and blurs
+                  everything behind the panel; tapping it (the strip
+                  left visible on the right) closes the menu. It fades
+                  with the panel. */}
+              <div
+                aria-hidden="true"
+                onClick={() => setMenuOpen(false)}
+                className={`fixed inset-0 bg-black/55 backdrop-blur-sm transition-opacity duration-300 ${
+                  menuShown ? "opacity-100" : "opacity-0"
+                }`}
+              />
+              <nav
+                aria-label="Menu"
+                // Drawer panel (2026-12-10, owner request): NOT the
+                // full width of the app — 86% wide (capped at 24rem)
+                // so a strip of the blurred app stays visible on the
+                // right. Fixed full-height and scrolling itself, so
+                // an expanded section (How to use / Disclosures)
+                // taller than the screen is always reachable. Fades
+                // in and out with the backdrop via `menuShown`.
+                className={`fixed inset-y-0 left-0 w-[86%] max-w-sm overflow-y-auto overscroll-contain border-r border-[var(--border-soft)] bg-[var(--bg)] px-4 pb-6 pt-[max(env(safe-area-inset-top),0.75rem)] shadow-2xl transition-opacity duration-300 [-webkit-overflow-scrolling:touch] ${
+                  menuShown ? "opacity-100" : "opacity-0"
+                }`}
+              >
+              {/* The drawer's own close button: the panel and
+                  backdrop cover the header's hamburger/X toggle, so
+                  the close control lives at the top of the panel
+                  itself, same round gold style as the header's. */}
+              <div className="flex items-center justify-end px-2 pb-1">
+                <button
+                  type="button"
+                  aria-label="Close menu"
+                  onClick={() => setMenuOpen(false)}
+                  className="flex shrink-0 items-center justify-center rounded-full border border-[var(--border)] p-2 text-[var(--accent)]"
+                >
+                  <X size={20} aria-hidden />
+                </button>
+              </div>
               {/* Team picker FIRST (2026-12-10, owner request): the
                   searchable library of every team in the app sits at
                   the very top of the menu. */}
@@ -3908,11 +4160,14 @@ export function App() {
                 <div className="px-2 pb-3 text-sm leading-relaxed text-[var(--dim)]">
                   <p>
                     News is the front page — spoiler-free headlines from
-                    every league, newest first. Search a team to see only
-                    its stories. The Indie Voices pill at the top swaps
-                    the headlines for independent football writers — the
-                    latest free post from each, refreshed Mon, Wed and
-                    Fri, always linking out to the writer's own site.
+                    every league, newest first. Swipe across the league
+                    pills at the top — or straight across the headlines —
+                    to read one league at a time; All brings every league
+                    back together. Search a team to see only its stories.
+                    The Indie Voices pill at the top swaps the headlines
+                    for independent football writers — the latest free
+                    post from each, refreshed Mon, Wed and Fri, always
+                    linking out to the writer's own site.
                   </p>
                   <p className="mt-2">
                     The magnifying glass at the top right searches the
@@ -3921,7 +4176,9 @@ export function App() {
                     Tap a result to go straight to it.
                   </p>
                   <p className="mt-2">
-                    Fixtures: pick a league at the top, then switch between
+                    Fixtures: swipe across the league pills at the top —
+                    or straight across the fixtures themselves — to change
+                    league (tapping a pill works too), then switch between
                     Fixtures, Results and the table. Fixtures shows the
                     current round on one screen, with the next five rounds
                     behind the dropdown at the bottom — and a link there to
@@ -3937,8 +4194,9 @@ export function App() {
                   </p>
                   <p className="mt-2">
                     Podcasts: the best football shows for every league —
-                    Play here streams the latest episode from the
-                    creator's own feed in the thin player above the
+                    swipe across the league pills (or across the shows) to
+                    filter by league. Play here streams the latest episode
+                    from the creator's own feed in the thin player above the
                     footer, and Subscribe goes to its official subscribe
                     page. Each show keeps its 3 latest episodes under
                     More episodes, with a link out to the show's full
@@ -4186,8 +4444,8 @@ export function App() {
                   ) : null}
                 </div>
               ) : null}
-              {/* Support the app — coming soon only. No payment
-                  links, no PayID, no invoice, no payment details. */}
+              {/* Support the app — two Stripe payment links, both
+                  opening outside the app in a new tab. */}
               <button
                 type="button"
                 aria-expanded={menuSection === "support"}
@@ -4202,9 +4460,31 @@ export function App() {
                 </span>
               </button>
               {menuSection === "support" ? (
-                <p className="px-2 pb-3 text-sm leading-relaxed text-[var(--dim)]">
-                  Coming soon
-                </p>
+                <div className="flex flex-col gap-2 px-2 pb-3">
+                  <p className="text-sm leading-relaxed text-[var(--text)]">
+                    ChipKick is made by fans, for fans. Support us if
+                    you'd like to help it grow.
+                  </p>
+                  <a
+                    href="https://buy.stripe.com/aFa4gy5a37ZLaTN0A7cfK00"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-center rounded-full bg-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--on-accent)]"
+                  >
+                    One-off support — $4.95
+                  </a>
+                  <p className="-mt-1 text-center text-xs leading-relaxed text-[var(--dim)]">
+                    You can choose a different amount at checkout.
+                  </p>
+                  <a
+                    href="https://buy.stripe.com/dRm6oG9qjdk54vpaaHcfK01"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-center rounded-full border border-[var(--accent)] px-4 py-2.5 text-sm font-bold text-[var(--accent)]"
+                  >
+                    Subscribe — $4.95/month
+                  </a>
+                </div>
               ) : null}
               {/* Install — permanent accordion row, so the app can
                   be installed from here any time, long after the
@@ -4302,7 +4582,8 @@ export function App() {
                   )}
                 </div>
               ) : null}
-            </nav>
+              </nav>
+            </>
           ) : null}
         </div>
       </header>
@@ -4366,20 +4647,40 @@ export function App() {
                   <IndieVoicesView postsBySource={indieBySource} />
                 ) : (
                   <>
+                    {/* Swipe-across league row for News (2026-12-10):
+                        All keeps the merged front page; a league
+                        narrows the headlines to that league. Swipe
+                        along the pills, swipe across the headlines
+                        below, or tap a pill — all three work. */}
+                    <SwipePillRow
+                      items={NEWS_LEAGUE_FILTERS}
+                      selected={newsLeague}
+                      onSelect={setNewsLeague}
+                      ariaLabel="Choose a league for news — swipe across for more leagues"
+                      className="mb-2"
+                    />
                     <TeamFilter
                       leagues={teamsQ.data?.leagues ?? []}
                       selected={newsTeam}
                       onSelect={(team) => setNewsTeam(team)}
                       onClear={() => setNewsTeam(null)}
                     />
-                    <NewsView
-                      articles={articles}
-                      team={newsTeam}
-                      onClearTeam={() => setNewsTeam(null)}
-                      onRetry={() => {
-                        void news.refetch();
-                      }}
-                    />
+                    <div {...newsSwipe} className="touch-pan-y">
+                      <NewsView
+                        articles={articles}
+                        team={newsTeam}
+                        onClearTeam={() => setNewsTeam(null)}
+                        leagueName={
+                          newsLeague === "all"
+                            ? null
+                            : leagueLabel(newsLeague)
+                        }
+                        onClearLeague={() => setNewsLeague("all")}
+                        onRetry={() => {
+                          void news.refetch();
+                        }}
+                      />
+                    </div>
                     {news.data?.updated_at ? (
                       <p className="mt-4 text-xs text-[var(--dim)]">
                         News updated {timeAgo(news.data.updated_at)}
