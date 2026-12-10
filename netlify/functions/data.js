@@ -46,7 +46,9 @@ import {
   LEAGUES,
   OFFICIAL_TEAMS_DISPLAY,
   configuredKeys,
+  dropStaleLiveItems,
   mentionsTeam,
+  newsRefreshLockHeld,
   readCache,
   readRuns,
   readSettings,
@@ -115,11 +117,16 @@ function refreshWithDeadline(name, run) {
 async function healCache(key, name, run) {
   let cache = await readCache(key);
   if (!cache) {
-    /* Refresh lock: while a full refresh is already in flight, a
-       heal must never start a second one — the in-flight run will
-       publish the cache; this read serves the honest empty state
-       and the app's own retry picks the data up moments later. */
-    if (await refreshLockHeld()) return null;
+    /* Refresh lock: while a refresh of this cache is already in
+       flight, a heal must never start a second one — the in-flight
+       run will publish the cache; this read serves the honest empty
+       state and the app's own retry picks the data up moments later.
+       News heals check the NEWS lock, not the fixture lock (2026-12-10
+       news fix): news no longer waits on a fixture refresh. */
+    const lockHeld = name === "news"
+      ? (await refreshLockHeld()) || (await newsRefreshLockHeld())
+      : await refreshLockHeld();
+    if (lockHeld) return null;
     await refreshWithDeadline(name, run);
     cache = await readCache(key);
   }
@@ -145,10 +152,19 @@ async function getNews(args) {
     // Portuguese source, even ones cached before it was removed.
     .filter((r) => r.source !== "Notícias ao Minuto")
     .sort((a, b) => b.publishedAt - a.publishedAt);
+  /* News freshness guard on READ (2026-12-10 news fix): a finished
+     match must never be presented as live, even from a stale cache —
+     the guard used to run only during a refresh, so a cache that was
+     never refreshed kept serving a finished match's live blog. The
+     cached Results cache is the fixture list; with no fixtures to
+     check against, nothing is dropped (keep-on-error). */
+  const fixturesCache = await readCache("fixtures.json").catch(() => null);
+  const guardFixtures = Array.isArray(fixturesCache?.fixtures) ? fixturesCache.fixtures : [];
+  const freshRows = dropStaleLiveItems(rows, guardFixtures);
   const team = typeof args?.team === "string" ? args.team.trim() : "";
   const filtered = team
-    ? rows.filter((r) => mentionsTeam(`${r.headline} ${r.snippet}`, team))
-    : rows;
+    ? freshRows.filter((r) => mentionsTeam(`${r.headline} ${r.snippet}`, team))
+    : freshRows;
   return {
     articles: filtered.slice(0, 30).map(articleOut),
     /* Audit fix (2026-12-10): the stamp used to be the global

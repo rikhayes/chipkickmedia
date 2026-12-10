@@ -1061,7 +1061,7 @@ function parseFeed(
 
 // Stub guard: an item whose RSS description is missing or a stub is only
 // kept when the linked article itself carries at least 200 words of real
-// text. Bounded (at most 10 checks per league per refresh, 6s each) and
+// text. Bounded (at most 3 checks per league (was 10 — ten full article fetches per league ate the refresh deadline) per refresh, 6s each) and
 // keep-on-error — a source hiccup must never nuke the news feed.
 async function articleWordCount(url: string): Promise<number | null> {
   try {
@@ -1081,7 +1081,7 @@ async function articleWordCount(url: string): Promise<number | null> {
 
 async function dropStubs(items: RawArticle[]): Promise<RawArticle[]> {
   const kept: RawArticle[] = [];
-  const checks = items.filter((a) => stripHtml(a.snippet).length < 40).slice(0, 10);
+  const checks = items.filter((a) => stripHtml(a.snippet).length < 40).slice(0, 3);
   const counts = new Map<string, number | null>();
   await Promise.all(
     checks.map(async (a) => counts.set(a.url, await articleWordCount(a.url))),
@@ -3203,6 +3203,7 @@ async function runRefresh(
 
       let anyBlocked = false;
       let anyData = false;
+      let newsPublished = false;
       let plStatus = "verified";
       let plChecksPassed = 0;
       let plChecksTotal = 0;
@@ -3770,12 +3771,11 @@ async function runRefresh(
       // league skipped here keeps its last good transfer lists.
       const transfersDueFor = async (league: LeagueConfig): Promise<boolean> =>
         transfersDueToday(await getSetting(db, `transfers_updated_${league.id}`), nowIso);
-      const anyTransfersDue = (
-        await Promise.all(LEAGUES.map((l) => transfersDueFor(l)))
-      ).some(Boolean);
-      const allCompletedDeals = anyTransfersDue
-        ? await collectAllCompletedDeals().catch(() => [] as TaggedDeal[])
-        : ([] as TaggedDeal[]);
+      // Done-deals fetch is LAZY (2026-12-10 news fix): it used to run
+      // before the loop, so a slow BBC scrape ate the deadline before a
+      // single league's news was fetched — now it runs once, on the
+      // first league whose transfers are due.
+      let allCompletedDeals: TaggedDeal[] | null = null;
       // News freshness guard (2026-12-10): collectNews checks each
       // live-worded item against the Results cache across ALL leagues
       // — a Champions League live blog can surface in Premier League
@@ -3795,13 +3795,17 @@ async function runRefresh(
             transfersDue ? collectTransferNews(league).catch(() => [] as RawArticle[]) : Promise.resolve([] as RawArticle[]),
             transfersDue ? collectRumours(league).catch(() => [] as RumourItem[]) : Promise.resolve([] as RumourItem[]),
           ]);
+          if (transfersDue && allCompletedDeals === null) {
+            allCompletedDeals = await collectAllCompletedDeals().catch(() => [] as TaggedDeal[]);
+          }
           const completedDeals = transfersDue
-            ? allCompletedDeals.filter((d) => d.leagueIds.includes(league.id))
+            ? (allCompletedDeals ?? []).filter((d) => d.leagueIds.includes(league.id))
             : [];
           // News and transfers are independent of the fixture guards:
           // each non-empty list replaces its own league's cache either way.
           if (news.length > 0) {
             pendingNews.push({ league, items: news });
+            newsPublished = true;
             anyData = true;
           }
           pendingTransfers.push({ league, transferNews, rumourItems, completedDeals });
@@ -3831,7 +3835,10 @@ async function runRefresh(
       // older than 6h and no refresh is running/locked). Per-league
       // runs do NOT stamp it: a per-league run is not a full refresh,
       // and stamping it would suppress the client's next full refresh.
-      if (fullPhases) {
+      // News fix (2026-12-10): do NOT stamp when Phase 2 published
+      // nothing — a run whose news never landed must not masquerade
+      // as a successful full refresh.
+      if (fullPhases && newsPublished) {
         await setSetting(db, "last_full_refresh_at", nowIso);
       }
       // Summary counts come from the in-memory published set tracked
@@ -3889,9 +3896,24 @@ export const Actions = {
         // Portuguese source, even ones cached before it was removed.
         .filter((r) => r.source !== "Notícias ao Minuto")
         .sort((a, b) => b.publishedAt - a.publishedAt);
+      // News freshness guard on READ (2026-12-10 news fix): a finished
+      // match must never be presented as live, even from a stale cache.
+      const guardFixtures: GuardFixture[] = (await db.select().from(schema.fixtures)).map((f) => ({
+        homeTeam: f.homeTeam, awayTeam: f.awayTeam, kickoffUtc: f.kickoffUtc,
+        homeScore: f.homeScore ?? null, awayScore: f.awayScore ?? null,
+      }));
+      // The guard works on headline/snippet only; filter by URL so the
+      // DB rows keep their id for the response mapping below.
+      const keptUrls = new Set(
+        dropStaleLiveItems(
+          rows.map((r) => ({ headline: r.headline, snippet: r.snippet, source: r.source, url: r.url, publishedAt: r.publishedAt })),
+          guardFixtures,
+        ).map((a) => a.url),
+      );
+      const freshRows = rows.filter((r) => keptUrls.has(r.url));
       const filtered = args.team
-        ? rows.filter((r) => mentionsTeam(`${r.headline} ${r.snippet}`, args.team as string))
-        : rows;
+        ? freshRows.filter((r) => mentionsTeam(`${r.headline} ${r.snippet}`, args.team as string))
+        : freshRows;
       return {
         articles: filtered.slice(0, 30).map((r) => ({
           id: r.id,

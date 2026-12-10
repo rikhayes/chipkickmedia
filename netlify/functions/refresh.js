@@ -136,7 +136,7 @@ const RUN_DEADLINE_MS = 8000;
    deployed code — the 09:19-09:25 live responses had no version
    field, so f34f04d0 could not be confirmed from the endpoint
    alone. Bump this string on every push that touches refresh.js. */
-const BUILD_ID = "2026-12-10-lighter-1";
+const BUILD_ID = "2026-12-10-news-fix-1";
 
 /* Lighter workload (2026-12-10, owner-authorised): news is capped at
    NEWS_PER_LEAGUE stories per league per refresh (was 20) — fewer
@@ -1131,6 +1131,13 @@ async function setCachedAfSummary(league, summary) {
 /* ------------------------------------------------------------------ */
 
 const REFRESH_LOCK_KEY = "refresh-lock.json";
+/* News lock (2026-12-10 news fix): runNewsRefresh takes its OWN lock,
+   not the global fixture lock — news.json / transfers.json are
+   separate files from fixtures/standings, and the only shared state
+   is the settings stamps. The hourly news run no longer returns
+   alreadyRunning just because a full fixture refresh is in flight,
+   and a news run no longer blocks fixture refreshes either. */
+const NEWS_REFRESH_LOCK_KEY = "news-refresh-lock.json";
 /* Overall max age of a run, and the heartbeat freshness window.
    A live run heartbeats at every league iteration and after every
    sweep batch, so its heartbeat is never more than a batch old; a
@@ -1169,18 +1176,25 @@ export function isLockActive(lock, nowMs) {
   return age >= 0 && age < REFRESH_LOCK_TTL_MS && sinceHeartbeat >= 0 && sinceHeartbeat < REFRESH_LOCK_HEARTBEAT_MS;
 }
 
-export async function refreshLockHeld() {
-  const lock = await readCache(REFRESH_LOCK_KEY);
+export async function refreshLockHeld(lockKey = REFRESH_LOCK_KEY) {
+  const lock = await readCache(lockKey);
   return isLockActive(lock, Date.now());
+}
+
+/* News-lock liveness, for the data.js first-load heal of the news
+   cache (which must not start a second news run while one is in
+   flight, but must not wait on a fixture refresh either). */
+export async function newsRefreshLockHeld() {
+  return refreshLockHeld(NEWS_REFRESH_LOCK_KEY);
 }
 
 async function readRefreshLock() {
   return readCache(REFRESH_LOCK_KEY);
 }
 
-async function acquireRefreshLock() {
+async function acquireRefreshLock(lockKey = REFRESH_LOCK_KEY) {
   const now = Date.now();
-  const existing = await readCache(REFRESH_LOCK_KEY);
+  const existing = await readCache(lockKey);
   if (isLockActive(existing, now)) return null;
   /* M2: the token carries a random owner id, and the writer re-reads
      after writing — if another invocation wrote its own token in the
@@ -1202,9 +1216,9 @@ async function acquireRefreshLock() {
      heartbeat make a rare double-run harmless, while an orphan
      lock wedges every later caller for 25s. */
   const token = { startedAt: now, heartbeatAt: now, owner: Math.random().toString(36).slice(2, 10) };
-  await writeCache(REFRESH_LOCK_KEY, token);
+  await writeCache(lockKey, token);
   for (let attempt = 0; attempt < 3; attempt++) {
-    const current = await readCache(REFRESH_LOCK_KEY);
+    const current = await readCache(lockKey);
     if (current && current.owner === token.owner) return token;
     if (current && typeof current.owner === "string" && current.owner !== token.owner) return null;
     if (attempt < 2) await pause(200);
@@ -1212,7 +1226,7 @@ async function acquireRefreshLock() {
   return token;
 }
 
-async function renewRefreshLock(token) {
+async function renewRefreshLock(token, lockKey = REFRESH_LOCK_KEY) {
   /* M5 heartbeat: refresh ONLY heartbeatAt at the top of every league
      iteration so a long run never looks expired mid-flight.
      startedAt NEVER changes after acquire — the old code re-stamped
@@ -1220,20 +1234,20 @@ async function renewRefreshLock(token) {
      unable to ever match, so the lock was never deleted by a run. */
   if (!token) return;
   try {
-    await writeCache(REFRESH_LOCK_KEY, { startedAt: token.startedAt, heartbeatAt: Date.now(), owner: token.owner });
+    await writeCache(lockKey, { startedAt: token.startedAt, heartbeatAt: Date.now(), owner: token.owner });
   } catch {
     /* heartbeat is best-effort; expiry covers a missed beat */
   }
 }
 
-async function releaseRefreshLock(token) {
+async function releaseRefreshLock(token, lockKey = REFRESH_LOCK_KEY) {
   /* Owner-only release (2026-12-10 fix): the old startedAt comparison
      could never match after a heartbeat re-stamped it. A run releases
      its own lock by owner; a newer run's lock is never touched. */
   try {
-    const current = await readCache(REFRESH_LOCK_KEY);
+    const current = await readCache(lockKey);
     if (current && token && current.owner === token.owner) {
-      await store().delete(REFRESH_LOCK_KEY);
+      await store().delete(lockKey);
     }
   } catch {
     /* lock cleanup is best-effort; expiry covers it */
@@ -1386,8 +1400,10 @@ function parseFeed(xml, source, league, feed) {
 
 /* Stub guard: an item whose RSS description is missing or a stub is only
    kept when the linked article itself carries at least 200 words of real
-   text. Bounded (at most 10 checks per league per refresh, 6s each) and
-   keep-on-error — a source hiccup must never nuke the news feed. */
+   text. Bounded (at most 3 checks per league per refresh, 6s each —
+   was 10: ten full article fetches per league ate the news refresh's
+   8s deadline before later leagues were reached) and keep-on-error —
+   a source hiccup must never nuke the news feed. */
 async function articleWordCount(url) {
   try {
     const res = await fetch(url, {
@@ -1406,7 +1422,7 @@ async function articleWordCount(url) {
 
 async function dropStubs(items) {
   const kept = [];
-  const checks = items.filter((a) => stripHtml(a.snippet).length < 40).slice(0, 10);
+  const checks = items.filter((a) => stripHtml(a.snippet).length < 40).slice(0, 3);
   const counts = new Map();
   await Promise.all(
     checks.map(async (a) => counts.set(a.url, await articleWordCount(a.url))),
@@ -1437,7 +1453,7 @@ const LIVE_LANGUAGE =
   /\b(live updates|live blog|live coverage|as it happened|first half|second half|half-time|half time|live)\b/i;
 const LIVE_MAX_AGE_MS = 3 * 60 * 60 * 1000;
 
-function dropStaleLiveItems(items, fixtures, now = Date.now()) {
+export function dropStaleLiveItems(items, fixtures, now = Date.now()) {
   if (!Array.isArray(fixtures) || fixtures.length === 0) return items;
   return items.filter((a) => {
     const text = `${a.headline} ${a.snippet}`;
@@ -2593,6 +2609,40 @@ function stageLeaguePublish(state, league, fixtures, standings) {
   }
 }
 
+/* Per-league publish (2026-12-10 news fix): read the CURRENT cache,
+   replace just this league's rows, write it back — so a league's fresh
+   news/transfers land immediately instead of waiting for an end-of-run
+   write that a 10s kill would never reach, and so a concurrent news
+   refresh's already-published leagues are never clobbered by a stale
+   in-memory snapshot. publishNewsLeague returns the new total article
+   count; publishTransfersLeague returns the merged transfers lists,
+   or null when nothing changed. */
+async function publishNewsLeague(league, items, nowIso) {
+  const cache = await readCache("news.json").catch(() => null);
+  const articles = mergeLeagueRows(
+    Array.isArray(cache?.articles) ? cache.articles : [],
+    league.id,
+    items.map((a) => articleRow(a, league)),
+  );
+  await writeCache("news.json", { articles, updatedAt: nowIso });
+  return articles.length;
+}
+
+async function publishTransfersLeague(league, transferNews, rumourItems, completedDeals, nowIso) {
+  const cache = await readCache("transfers.json").catch(() => null);
+  const tmp = {
+    transfers: {
+      news: Array.isArray(cache?.news) ? [...cache.news] : [],
+      rumours: Array.isArray(cache?.rumours) ? [...cache.rumours] : [],
+      completed: Array.isArray(cache?.completed) ? [...cache.completed] : [],
+    },
+    transfersDirty: false,
+  };
+  if (!stageTransfersPublish(tmp, league, transferNews, rumourItems, completedDeals)) return null;
+  await writeCache("transfers.json", { ...tmp.transfers, updatedAt: nowIso });
+  return tmp.transfers;
+}
+
 /* Load the four shared caches once and build the in-memory publish
    state a refresh accumulates into. */
 async function loadPublishState() {
@@ -2655,31 +2705,29 @@ async function clearStaging(league) {
 
 export async function runNewsRefresh() {
   const nowIso = new Date().toISOString();
-  /* The news refresh writes the same shared caches as the full
-     refresh, so it takes the same lock: while any refresh is in
-     flight this returns early and the last good caches stay live. */
-  const lockToken = await acquireRefreshLock();
+  /* News has its OWN lock (2026-12-10 news fix): it used to take the
+     same global lock as the full fixture refresh, so an hourly news
+     run arriving while a full refresh held the lock just returned
+     alreadyRunning and did nothing — and a news run that did get the
+     lock then blocked every fixture refresh for its whole run.
+     news.json / transfers.json are separate files from
+     fixtures/standings, and the only shared state is the settings
+     stamps, so news no longer waits on fixtures at all. */
+  const lockToken = await acquireRefreshLock(NEWS_REFRESH_LOCK_KEY);
   if (!lockToken) return { updated: [], failed: [], alreadyRunning: true };
   try {
-    /* Deadline (2026-12-10): the news refresh takes the same lock as
-       the full refresh but used to run with NO deadline at all — 8
-       leagues of news/transfers easily exceeds Netlify's 10s cap, so
-       an hourly news run could be killed mid-flight and wedge the
-       lock exactly like a full refresh. Past the deadline it stops
-       starting new leagues; the writes below still land. */
+    /* Deadline (2026-12-10): past the deadline it stops starting new
+       leagues; the per-league writes below have already landed for
+       the leagues done so far, so a kill loses at most the leagues
+       not yet reached — never the whole feed. */
     const deadlineAt = Date.now() + RUN_DEADLINE_MS;
     await purgeChampionship();
-    const state = await loadPublishState();
-    /* Transfers once a day (2026-12-10, lighter workload): the
-       done-deals fetch and the transfer/rumour feeds run only for
-       leagues whose transfers have not already been scanned today
-       (UTC day). News is unaffected — it still refreshes hourly for
-       every league. A league skipped here keeps its last good
-       transfer lists; a failed daily attempt leaves its stamp
-       untouched, so the next hourly run retries it. */
     const newsSettings = await readSettings();
-    const anyTransfersDue = LEAGUES.some((l) => transfersDueToday(newsSettings, l, nowIso));
-    const allCompleted = anyTransfersDue ? await collectAllCompletedDeals().catch(() => []) : [];
+    /* Done-deals fetch is LAZY now (2026-12-10 news fix): it used to
+       run before the loop, so a slow BBC scrape ate the news
+       deadline before a single league's news was fetched. It is
+       fetched once, on the first league whose transfers are due. */
+    let allCompleted = null;
     /* News freshness guard (2026-12-10): the Results cache across ALL
        leagues, read once — a Champions League live blog can surface
        in Premier League news, so the guard needs every league's
@@ -2692,28 +2740,31 @@ export async function runNewsRefresh() {
     }));
     const updated = [];
     const failed = [];
-    const settingsPatch = {};
     for (const league of LEAGUES) {
       if (Date.now() > deadlineAt) break;
-      await renewRefreshLock(lockToken);
+      await renewRefreshLock(lockToken, NEWS_REFRESH_LOCK_KEY);
       const transfersDue = transfersDueToday(newsSettings, league, nowIso);
+      if (transfersDue && allCompleted === null) {
+        allCompleted = Date.now() > deadlineAt ? [] : await collectAllCompletedDeals().catch(() => []);
+      }
       const [news, transferNews, rumourItems] = await Promise.all([
         collectNews(league, allFixtures).catch(() => []),
         transfersDue ? collectTransferNews(league).catch(() => []) : Promise.resolve([]),
         transfersDue ? collectRumours(league).catch(() => []) : Promise.resolve([]),
       ]);
-      const completedDeals = transfersDue ? allCompleted.filter((d) => d.leagueIds.includes(league.id)) : [];
+      const completedDeals = transfersDue ? (allCompleted ?? []).filter((d) => d.leagueIds.includes(league.id)) : [];
+      /* Publish PER LEAGUE, immediately (2026-12-10 news fix): the
+         old single end-of-run write meant a kill at Netlify's 10s
+         cap lost every league, even ones already fetched. */
       if (news.length > 0) {
-        stageNewsPublish(state, league, news);
-        settingsPatch[`news_updated_${league.id}`] = nowIso;
-        settingsPatch.news_updated = nowIso;
+        await publishNewsLeague(league, news, nowIso);
+        await setSettings({ [`news_updated_${league.id}`]: nowIso, news_updated: nowIso });
         updated.push(`news:${league.id}`);
       } else {
         failed.push(`news:${league.id}`);
       }
-      if (stageTransfersPublish(state, league, transferNews, rumourItems, completedDeals)) {
-        settingsPatch[`transfers_updated_${league.id}`] = nowIso;
-        settingsPatch.transfers_updated = nowIso;
+      if (await publishTransfersLeague(league, transferNews, rumourItems, completedDeals, nowIso)) {
+        await setSettings({ [`transfers_updated_${league.id}`]: nowIso, transfers_updated: nowIso });
         updated.push(`transfers:${league.id}`);
       } else if (transfersDue && transferNews.length === 0 && rumourItems.length === 0 && completedDeals.length === 0) {
         /* Only a league whose transfers were actually due and came
@@ -2722,17 +2773,9 @@ export async function runNewsRefresh() {
         failed.push(`transfers:${league.id}`);
       }
     }
-    /* Single writes, once, at the end — never per league. */
-    if (state.articlesDirty) {
-      await writeCache("news.json", { articles: state.articles, updatedAt: nowIso });
-    }
-    if (state.transfersDirty) {
-      await writeCache("transfers.json", { ...state.transfers, updatedAt: nowIso });
-    }
-    if (Object.keys(settingsPatch).length > 0) await setSettings(settingsPatch);
     return { updated, failed };
   } finally {
-    await releaseRefreshLock(lockToken);
+    await releaseRefreshLock(lockToken, NEWS_REFRESH_LOCK_KEY);
   }
 }
 
@@ -3170,6 +3213,84 @@ async function runFullRefreshLocked(lockToken, leagueId, forceMedia = false) {
      so they still record inline.) */
   const pendingRuns = [];
 
+
+  /* ------------------------------------------------------------------
+     Phase 2 — news + transfers FIRST (2026-12-10 news fix), before
+     Phase 1 fixtures/standings. News used to run LAST, after all
+     eight leagues of fixtures, and the 8s working deadline starved
+     it: Phase 1 ate the window, Phase 2 broke on its first deadline
+     check, news.json was never written — yet the run still stamped
+     itself "completed". News can never be starved by fixtures
+     again: it runs first and publishes per league immediately (see
+     publishNewsLeague), and only then do fixtures start. The guard
+     reads the CACHED Results cache (state.fixtures, loaded above) —
+     played fixtures from the last published set, which is what the
+     guard needs. Each league is independent: a failure here keeps
+     that league's last good news/transfers and never aborts the
+     others. Per-league mode skips Phase 2 entirely: news and
+     transfers belong to the full refresh (and to the hourly news
+     refresh).
+     ------------------------------------------------------------------ */
+  let newsPublished = false;
+  let publishedArticleCount = state.articles.length;
+  let publishedTransfers = {
+    news: state.transfers.news.length,
+    rumours: state.transfers.rumours.length,
+    completed: state.transfers.completed.length,
+  };
+  if (!perLeague) {
+  /* Transfers once a day (2026-12-10): the done-deals fetch and the
+     transfer/rumour feeds run only for leagues whose transfers have
+     not already been scanned today (UTC day, from the run's settings
+     snapshot). News still refreshes for every league. The done-deals
+     fetch is LAZY (2026-12-10 news fix): it used to run before the
+     loop, so a slow BBC scrape ate the deadline before a single
+     league's news was fetched — now it runs once, on the first
+     league whose transfers are due. */
+  let allCompleted = null;
+  for (const league of LEAGUES) {
+    /* Deadline check before every league (audit fix C3): past the
+       working deadline, Phase 2 stops starting new fetches — the
+       per-league writes below have already landed for the leagues
+       already done. */
+    if (Date.now() > deadlineAt) break;
+    try {
+      await renewRefreshLock(lockToken);
+      const transfersDue = transfersDueToday(runSettings, league, nowIso);
+      if (transfersDue && allCompleted === null) {
+        allCompleted = Date.now() > deadlineAt ? [] : await collectAllCompletedDeals().catch(() => []);
+      }
+      const [news, transferNews, rumourItems] = await Promise.all([
+        /* News freshness guard (2026-12-10): state.fixtures is the
+           cached Results cache across ALL leagues — a Champions
+           League live blog can surface in Premier League news, so
+           the guard needs every league's played fixtures. */
+        collectNews(league, state.fixtures).catch(() => []),
+        transfersDue ? collectTransferNews(league).catch(() => []) : Promise.resolve([]),
+        transfersDue ? collectRumours(league).catch(() => []) : Promise.resolve([]),
+      ]);
+      const completedDeals = transfersDue ? (allCompleted ?? []).filter((d) => d.leagueIds.includes(league.id)) : [];
+      if (news.length > 0) {
+        publishedArticleCount = await publishNewsLeague(league, news, nowIso);
+        await setSettings({ [`news_updated_${league.id}`]: nowIso, news_updated: nowIso });
+        newsPublished = true;
+        anyData = true;
+      }
+      const pubTransfers = await publishTransfersLeague(league, transferNews, rumourItems, completedDeals, nowIso);
+      if (pubTransfers) {
+        publishedTransfers = {
+          news: pubTransfers.news.length,
+          rumours: pubTransfers.rumours.length,
+          completed: pubTransfers.completed.length,
+        };
+        await setSettings({ [`transfers_updated_${league.id}`]: nowIso, transfers_updated: nowIso });
+      }
+    } catch {
+      /* this league's news/transfers stay as last published */
+    }
+  }
+  } // end if (!perLeague) — Phase 2 (now first)
+
   /* Phase 0 — Podcasts media scan — now runs AFTER Phase 1
      (2026-12-10 stuck-lock fix): it used to run FIRST with no
      deadline check, and a slow feed day killed the invocation on
@@ -3217,18 +3338,15 @@ async function runFullRefreshLocked(lockToken, leagueId, forceMedia = false) {
   };
 
   /* ------------------------------------------------------------------
-     Phase 1 — fixtures + standings for the target leagues FIRST
+     Phase 1 — fixtures + standings for the target leagues
      (all eight in a full refresh, one in a per-league refresh).
-     One league at a time, each in its own try/catch so one league
-     failing never aborts the others. Passing leagues are STAGED in
-     memory (stageLeaguePublish) and written in a single write after
-     the loop — never per league. News and transfers are NOT touched
-     in this phase: their slow fetches (including the stub-check
-     article fetches) used to run inside this loop and got the
-     invocation killed on Netlify's function timeout after the first
-     league, so the other six leagues were never reached. They run
-     in Phase 2, after every league's fixtures/standings have been
-     attempted.
+     News + transfers already ran first, in Phase 2 above, so they
+     can never be starved by fixtures again. One league at a time,
+     each in its own try/catch so one league failing never aborts
+     the others. Passing leagues are STAGED in memory
+     (stageLeaguePublish) and written in a single write after the
+     loop — never per league. News and transfers are NOT touched
+     in this phase.
      ------------------------------------------------------------------ */
   for (const league of targetLeagues) {
     /* Deadline check before every league (audit fix C3): past the
@@ -3755,66 +3873,6 @@ async function runFullRefreshLocked(lockToken, leagueId, forceMedia = false) {
     }
   }
 
-  /* ------------------------------------------------------------------
-     Phase 2 — news + transfers for all leagues, only after every
-     league's fixtures/standings have been attempted and published.
-     News/transfers can never delay or block fixture publishing.
-     Each league is independent: a failure here keeps that league's
-     last good news/transfers and never aborts the others. Like
-     Phase 1, results accumulate in memory and each file is written
-     ONCE at the end of the phase.
-     Per-league mode skips Phase 2 entirely: news and transfers
-     belong to the full refresh (and to the hourly news refresh).
-     ------------------------------------------------------------------ */
-  if (!perLeague) {
-  /* Transfers once a day (2026-12-10): the done-deals fetch and the
-     transfer/rumour feeds run only for leagues whose transfers have
-     not already been scanned today (UTC day, from the run's settings
-     snapshot). News still refreshes for every league. */
-  const anyTransfersDue = LEAGUES.some((l) => transfersDueToday(runSettings, l, nowIso));
-  const allCompleted = Date.now() > deadlineAt || !anyTransfersDue
-    ? []
-    : await collectAllCompletedDeals().catch(() => []);
-  const newsSettingsPatch = {};
-  for (const league of LEAGUES) {
-    /* Deadline check before every league (audit fix C3): past the
-       working deadline, Phase 2 stops starting new fetches — the
-       writes below still land for the leagues already done. */
-    if (Date.now() > deadlineAt) break;
-    try {
-      const transfersDue = transfersDueToday(runSettings, league, nowIso);
-      const [news, transferNews, rumourItems] = await Promise.all([
-        /* News freshness guard (2026-12-10): state.fixtures is the
-           just-published Results cache across ALL leagues — a
-           Champions League live blog can surface in Premier League
-           news, so the guard needs every league's played fixtures. */
-        collectNews(league, state.fixtures).catch(() => []),
-        transfersDue ? collectTransferNews(league).catch(() => []) : Promise.resolve([]),
-        transfersDue ? collectRumours(league).catch(() => []) : Promise.resolve([]),
-      ]);
-      const completedDeals = transfersDue ? allCompleted.filter((d) => d.leagueIds.includes(league.id)) : [];
-      if (news.length > 0) {
-        stageNewsPublish(state, league, news);
-        newsSettingsPatch[`news_updated_${league.id}`] = nowIso;
-        newsSettingsPatch.news_updated = nowIso;
-        anyData = true;
-      }
-      if (stageTransfersPublish(state, league, transferNews, rumourItems, completedDeals)) {
-        newsSettingsPatch[`transfers_updated_${league.id}`] = nowIso;
-        newsSettingsPatch.transfers_updated = nowIso;
-      }
-    } catch {
-      /* this league's news/transfers stay as last published */
-    }
-  }
-  if (state.articlesDirty) {
-    await writeCache("news.json", { articles: state.articles, updatedAt: nowIso });
-  }
-  if (state.transfersDirty) {
-    await writeCache("transfers.json", { ...state.transfers, updatedAt: nowIso });
-  }
-  if (Object.keys(newsSettingsPatch).length > 0) await setSettings(newsSettingsPatch);
-  } // end if (!perLeague) — Phase 2
 
   /* Per-league mode never throws here: a single league coming back
      with no data (no_source / loading) is that league's own status,
@@ -3831,8 +3889,12 @@ async function runFullRefreshLocked(lockToken, leagueId, forceMedia = false) {
      on-open auto-refresh on this stamp (only refresh if it is older
      than 6h and no refresh is running/locked). Per-league runs do
      NOT stamp it: a per-league run is not a full refresh, and
-     stamping it would suppress the client's next full refresh. */
-  if (!perLeague) {
+     stamping it would suppress the client's next full refresh.
+     News fix (2026-12-10): do NOT stamp when Phase 2 published
+     nothing — a run whose news never landed must not masquerade as
+     a successful full refresh, or the client will wait 6h before
+     trying again and the stale feed sits there. */
+  if (!perLeague && newsPublished) {
     await setSettings({ last_full_refresh_at: nowIso });
   }
 
@@ -3854,12 +3916,12 @@ async function runFullRefreshLocked(lockToken, leagueId, forceMedia = false) {
   return {
     ok: true,
     build: BUILD_ID,
-    articles: state.articles.length,
+    articles: publishedArticleCount,
     fixtures: allFixtures.length,
     standings: allStandings.length,
-    transfer_news: state.transfers.news.length,
-    rumours: state.transfers.rumours.length,
-    completed: state.transfers.completed.length,
+    transfer_news: publishedTransfers.news,
+    rumours: publishedTransfers.rumours,
+    completed: publishedTransfers.completed,
     media_podcasts: mediaPodcasts,
     indie_posts: indiePosts,
     refreshed_at: nowIso,
