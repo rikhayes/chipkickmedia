@@ -75,7 +75,7 @@
  *
  * News and transfers remain RSS-only (BBC Sport, The Guardian,
  * Sky Sports, ESPN, plus reputable free league sources — Football
- * Italia, Bundesliga.com, Bulinews, Football España, Notícias ao
+ * Italia, Bundesliga.com, Bulinews, Football España,
  * Minuto), spoiler-free, and publish independently of the
  * fixture guards — each non-empty list replaces its own league's
  * cache. Blocked outright: Code Sports, Herald Sun, Daily
@@ -112,8 +112,9 @@
  * minute or two apart, never back-to-back — spacing is what keeps
  * runs off each other's lock. A full eight-league refresh is still
  * available by opening /.netlify/functions/refresh with no
- * ?league= parameter (and is what runs the Listen/Watch media
- * scan, which per-league and rotating runs never do).
+ * ?league= parameter (and is what runs the Podcasts media
+ * scan on Mon/Wed/Fri scan days — per-league and rotating runs
+ * never do; the media-scheduled.js twin covers the 3x/week scan).
  */
 import { getStore } from "@netlify/blobs";
 
@@ -135,7 +136,65 @@ const RUN_DEADLINE_MS = 8000;
    deployed code — the 09:19-09:25 live responses had no version
    field, so f34f04d0 could not be confirmed from the endpoint
    alone. Bump this string on every push that touches refresh.js. */
-const BUILD_ID = "2026-12-10-per-league-2";
+const BUILD_ID = "2026-12-10-lighter-1";
+
+/* Lighter workload (2026-12-10, owner-authorised): news is capped at
+   NEWS_PER_LEAGUE stories per league per refresh (was 20) — fewer
+   stories, same hourly refresh, same sources, same freshness rule, so
+   news stays current; and each media scan keeps only the
+   MEDIA_ITEMS_PER_LIST most recent episodes per podcast show
+   (was 5). Neither cap touches results data: the full fixture set is
+   still fetched and stored, and standings are still computed from the
+   full season's results. Podcasts only since 2026-12-10 (owner
+   choice): the YouTube/Watch scan was removed — no YouTube code
+   remains in this file. */
+const NEWS_PER_LEAGUE = 10;
+const MEDIA_ITEMS_PER_LIST = 3;
+
+/* Media-scan days (2026-12-10, owner choice): the Podcasts media
+   scan runs Mon / Wed / Fri only, not daily — Adelaide weekday, so a
+   06:00 Adelaide run lands on the Adelaide day the owner named. A
+   manual full refresh on another day skips the scan unless ?media=1
+   is passed. The standalone media-scheduled.js twin fires 06:30
+   Adelaide on the same three days. */
+export function isMediaScanDay(now = new Date()) {
+  const weekday = new Intl.DateTimeFormat("en-AU", {
+    timeZone: "Australia/Adelaide",
+    weekday: "short",
+  }).format(now);
+  return weekday === "Mon" || weekday === "Wed" || weekday === "Fri";
+}
+
+/* Transfers-daily gate (2026-12-10, lighter workload): transfers are
+   scanned once per UTC calendar day per league, not on every refresh.
+   A league whose transfers_updated stamp is already today keeps its
+   last good lists and its transfer feeds are not fetched at all. */
+export function transfersDueToday(settings, league, nowIso) {
+  const stamp = typeof settings?.[`transfers_updated_${league.id}`] === "string"
+    ? settings[`transfers_updated_${league.id}`]
+    : "";
+  return stamp.slice(0, 10) !== nowIso.slice(0, 10);
+}
+
+/* Results hash (2026-12-10, lighter workload): a short digest of a
+   league's PLAYED results only (round + event id + scoreline, in a
+   fixed order). Standings depend only on played results, so when the
+   hash matches the stored one the published table cannot have
+   changed — the refresh reuses the last good table instead of
+   recomputing it. Unplayed fixtures never affect the hash. */
+export function resultsHash(fixtures) {
+  const played = fixtures
+    .filter((f) => f.homeScore != null && f.awayScore != null)
+    .map((f) => `${f.round}:${f.id}:${f.homeScore}-${f.awayScore}`)
+    .sort();
+  let h = 0x811c9dc5;
+  const s = played.join("|");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
 
 /* football-data.org / API-Football season year — audit fix C6
    (2026-12-10): DERIVED from currentSeason() (July rollover), never
@@ -568,7 +627,6 @@ export const LEAGUES = [
     totalFixtures: 306,
     newsFeeds: [
       { source: "BBC Sport", url: "https://feeds.bbci.co.uk/sport/football/portuguese-primeira-liga/rss.xml" },
-      { source: "Notícias ao Minuto", url: "https://www.noticiasaominuto.com/rss/desporto", global: true },
       ESPN_SOCCER_FEED,
     ],
     clubTerms: PRIMEIRA_LIGA_CLUB_TERMS,
@@ -936,7 +994,10 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /*   settings.json   { <key>: <value>, ... }  (the settings map)    */
 /*   accuracy.json   { runs: [...] }  (newest first)                */
 /*   staging-fixtures.json { fixtures: [...] }  (never read by UI)  */
-/*   media.json        { shows, channels, updatedAt } (Listen/Watch) */
+/*   media.json        { shows, updatedAt } (Podcasts only)        */
+/*   indie_posts.json  { posts: [{ source_id, headline, snippet,  */
+/*                       url, published_at }], updatedAt } (Indie  */
+/*                       Voices — latest FREE post per writer)     */
 /* ------------------------------------------------------------------ */
 
 const store = () => getStore(STORE_NAME);
@@ -1310,7 +1371,7 @@ function parseFeed(xml, source, league, feed) {
     if (isSpoiler(headline)) continue;
     const rawDescription = tagText(block, "description");
     if (PAYWALL_MARKER.test(headline) || PAYWALL_MARKER.test(stripHtml(rawDescription))) continue;
-    /* A global feed (ESPN, Notícias) covers all of football: an item only
+    /* A global feed (ESPN) covers all of football: an item only
        counts for this league when it actually mentions one of its clubs. */
     if (feed.global && !mentionsLeagueClub(`${headline} ${stripHtml(rawDescription)}`, league)) {
       continue;
@@ -1381,8 +1442,12 @@ async function collectNews(league) {
     merged.push(item);
   }
   merged.sort((a, b) => b.publishedAt - a.publishedAt);
-  const kept = await dropStubs(merged.slice(0, 30)).catch(() => merged.slice(0, 20));
-  return kept.slice(0, 20);
+  /* Lighter workload (2026-12-10): 10 stories per league, not 20.
+     Same feeds, same hourly refresh, same freshness rule — fewer
+     stories, not older stories. The stub check looks at the top 15
+     so a stub-heavy day still leaves 10 keepers. */
+  const kept = await dropStubs(merged.slice(0, 15)).catch(() => merged.slice(0, NEWS_PER_LEAGUE));
+  return kept.slice(0, NEWS_PER_LEAGUE);
 }
 
 /* Search terms for the News team filter: the full club name plus the
@@ -1514,7 +1579,7 @@ async function collectTransferNews(league) {
   /* From the league's own news feeds, only stories whose own wording
      reports a confirmed/agreed move — and never anything with rumour
      wording. A club mention is required only for global feeds (ESPN,
-     Notícias); league-specific feeds are league content by construction. */
+     league-specific feeds are league content by construction. */
   const fromMainFeeds = mainFeeds.flatMap(({ feed, items }) =>
     items.filter((a) => {
       const text = `${a.headline} ${a.snippet}`;
@@ -2295,6 +2360,50 @@ export function runAccuracyChecks(fixtures, standings, league, external) {
   return checks;
 }
 
+/* Light accuracy check (2026-12-10, lighter workload): counts ONLY —
+   total fixtures (check 1), unique clubs (check 4) and standings rows
+   (check 5) — run over a league's CACHED fixtures/standings when that
+   league was NOT refreshed on this run (the other leagues in a
+   per-league/rotating run, or a league skipped past the deadline).
+   No fetch, no recompute, no official-set or table-maths pass: the
+   full 9 checks run only for the league being refreshed. A light run
+   is recorded with exactly these 3 checks (checks_total 3 makes it
+   self-evidently light in the history) and crosscheck_source naming
+   it as light. It only runs when the cached set is complete; an
+   incomplete/empty cache is still staging, not something to verify. */
+export function runLightAccuracyChecks(fixtures, standings, league) {
+  const teamKeys = new Set();
+  for (const f of fixtures) {
+    teamKeys.add(normalizeTeam(f.homeTeam));
+    teamKeys.add(normalizeTeam(f.awayTeam));
+  }
+  return [
+    {
+      id: "fixtures_total",
+      label: `Exactly ${league.totalFixtures} fixtures`,
+      passed: fixtures.length === league.totalFixtures,
+      detail: `${fixtures.length} fixtures cached (expected ${league.totalFixtures})`,
+      critical: true,
+    },
+    {
+      id: "teams_count",
+      label: `Exactly ${league.teamCount} clubs in fixtures`,
+      passed: teamKeys.size === league.teamCount,
+      detail: `${teamKeys.size} unique clubs cached (normalised; expected ${league.teamCount})`,
+      critical: true,
+    },
+    {
+      id: "standings_count",
+      label: `Exactly ${league.teamCount} rows in the table`,
+      passed: standings.length === league.teamCount,
+      detail: `${standings.length} standings rows cached (expected ${league.teamCount})`,
+      critical: true,
+    },
+  ];
+}
+
+const LIGHT_CHECK_SOURCE = "Light counts-only check — cached fixtures/standings, no re-fetch";
+
 /* ------------------------------------------------------------------ */
 /* Accuracy run recording (accuracy.json, newest first)             */
 /* ------------------------------------------------------------------ */
@@ -2527,19 +2636,29 @@ export async function runNewsRefresh() {
     const deadlineAt = Date.now() + RUN_DEADLINE_MS;
     await purgeChampionship();
     const state = await loadPublishState();
-    const allCompleted = await collectAllCompletedDeals().catch(() => []);
+    /* Transfers once a day (2026-12-10, lighter workload): the
+       done-deals fetch and the transfer/rumour feeds run only for
+       leagues whose transfers have not already been scanned today
+       (UTC day). News is unaffected — it still refreshes hourly for
+       every league. A league skipped here keeps its last good
+       transfer lists; a failed daily attempt leaves its stamp
+       untouched, so the next hourly run retries it. */
+    const newsSettings = await readSettings();
+    const anyTransfersDue = LEAGUES.some((l) => transfersDueToday(newsSettings, l, nowIso));
+    const allCompleted = anyTransfersDue ? await collectAllCompletedDeals().catch(() => []) : [];
     const updated = [];
     const failed = [];
     const settingsPatch = {};
     for (const league of LEAGUES) {
       if (Date.now() > deadlineAt) break;
       await renewRefreshLock(lockToken);
+      const transfersDue = transfersDueToday(newsSettings, league, nowIso);
       const [news, transferNews, rumourItems] = await Promise.all([
         collectNews(league).catch(() => []),
-        collectTransferNews(league).catch(() => []),
-        collectRumours(league).catch(() => []),
+        transfersDue ? collectTransferNews(league).catch(() => []) : Promise.resolve([]),
+        transfersDue ? collectRumours(league).catch(() => []) : Promise.resolve([]),
       ]);
-      const completedDeals = allCompleted.filter((d) => d.leagueIds.includes(league.id));
+      const completedDeals = transfersDue ? allCompleted.filter((d) => d.leagueIds.includes(league.id)) : [];
       if (news.length > 0) {
         stageNewsPublish(state, league, news);
         settingsPatch[`news_updated_${league.id}`] = nowIso;
@@ -2552,7 +2671,10 @@ export async function runNewsRefresh() {
         settingsPatch[`transfers_updated_${league.id}`] = nowIso;
         settingsPatch.transfers_updated = nowIso;
         updated.push(`transfers:${league.id}`);
-      } else if (transferNews.length === 0 && rumourItems.length === 0 && completedDeals.length === 0) {
+      } else if (transfersDue && transferNews.length === 0 && rumourItems.length === 0 && completedDeals.length === 0) {
+        /* Only a league whose transfers were actually due and came
+           back empty counts as failed — a league skipped by the
+           once-a-day gate keeps its last good lists, silently. */
         failed.push(`transfers:${league.id}`);
       }
     }
@@ -2577,15 +2699,17 @@ export async function runNewsRefresh() {
 /* ------------------------------------------------------------------ */
 
 /* ------------------------------------------------------------------ */
-/* Listen / Watch media scan — Phase 0 of runFullRefresh (the daily   */
+/* Podcasts media scan — Phase 0 of runFullRefresh (the daily       */
 /* 06:00 Adelaide run), mirroring the Muse refreshData Phase 0: the   */
-/* rolling 5 latest episodes per podcast show from the show's own     */
-/* official RSS feed, and the rolling 5 latest videos per Watch       */
-/* channel from its public YouTube RSS feed (no API key). Stored as   */
-/* one Blobs cache:                                                   */
-/*   media.json { shows: { <showId>: [episodes] },                    */
-/*                channels: { <channelId>: [videos] }, updatedAt }    */
-/* in the exact field shapes the getMediaLibrary action returns. A    */
+/* rolling 3 latest episodes per podcast show from the show's own     */
+/* official RSS feed — 3, not 5, since 2026-12-10 (owner choice).    */
+/* Podcasts only since 2026-12-10: the YouTube/Watch scan was        */
+/* removed at the owner's request, so there is no Watch channel      */
+/* list and no YouTube fetch anywhere in this file. Runs              */
+/* Mon/Wed/Fri only (Adelaide) (plus the standalone                    */
+/* media-scheduled.js twin). Stored as one Blobs cache:               */
+/*   media.json { shows: { <showId>: [episodes] }, updatedAt }        */
+/* in the exact field shape the getMediaLibrary action returns. A     */
 /* feed that fails or returns nothing keeps its last good list.       */
 /* ------------------------------------------------------------------ */
 
@@ -2611,45 +2735,11 @@ const PODCAST_FEEDS = {
   "gegenpressing": "https://feeds.megaphone.fm/RPPSG5036015047",
   "the-bundesliga-show": "https://anchor.fm/s/37f77678/podcast/rss",
   "bundesliga-diaries": "https://bundesliga-diaries.com/feed/mp3/",
-  "kicker-meets-dazn": "https://kickermeetsdazn.podigee.io/feed/mp3",
   "french-football-weekly": "https://feeds.soundcloud.com/users/soundcloud:users:56095046/sounds.rss",
   "the-french-football-show": "https://api.riverside.fm/hosting/Op0RTOTY.rss",
   "portuguesesoccer-com-podcast": "https://anchor.fm/s/cad19b4/podcast/rss",
   "men-in-blazers": "https://rss.art19.com/men-in-blazers",
   "ranks-fc": "https://feeds.simplecast.com/cx78LTfW",
-};
-
-/* Watch channel id → YouTube channel id, read off each channel's own
-   page on 2026-12-10 (same provenance as the Muse server copy). */
-const YOUTUBE_CHANNEL_IDS = {
-  "premier-league-yt": "UCG5qGWdu8nIRZqJ_GgDwQ-w",
-  "sky-sports-premier-league": "UCNAf1k0yIjyGu3k9BwAg3lg",
-  "tnt-sports-football": "UC4i_9WvfPRTuRWEaWyfKuFw",
-  "espn-fc-yt": "UC6c1z7bA__85CIWZ_jpCK-Q",
-  "the-overlap": "UCjXIw1GlwaY1IzpW_jN9iCQ",
-  "the-united-stand": "UCMmVPVb0BwSIOWVeDwlPocQ",
-  "aftv": "UCBTy8j2cPy6zw68godcE7MQ",
-  "talksport": "UCWw6scNyopJ0yjMu1SyOEyw",
-  "sky-sports-football": "UCZ7wY7MRDSygp63HIEfdQZA",
-  "bbc-sport-yt": "UCW6-BQWFA70Dyyc7ZpZ9Xlg",
-  "uefa-yt": "UCyGa1YEx9ST66rYrJTGIKOw",
-  "cbs-sports-golazo": "UCET00YnetHT7tOpu12v8jxg",
-  "dazn-football": "UCSZ21xyG8w_33KriMM69IxQ",
-  "dazn-uefa-champions-league": "UCB-GdMjyokO9lZkKU_oIK6g",
-  "laliga-yt": "UCTv-XvfzLX3i4IGWAm4sbmA",
-  "serie-a-yt": "UCBJeMCIeLQos7wacox4hmLQ",
-  "bundesliga-yt": "UC6UL29enLNe4mqwTfAyeNuw",
-  "ligue-1-yt": "UCQsH5XtIc9hONE1BQjucM0g",
-  "vsports-liga-portugal": "UCuIlu5oGIj1RzHOYmeSV5Eg",
-  "sl-benfica-yt": "UC8zrah5cNf2c3jKKeD_Z3fw",
-  "fifa-yt": "UCpcTrCXblq78GZrTUTLWeBw",
-  "stan-sport-football": "UC0jPwNs4B7yJySNewHan5hQ",
-  "stan-sport": "UCNAMd7uZy8Y1ArZ58ZwXAjw",
-  "a-leagues-yt": "UCzRogd_oK3bzKvAW-4aLuPQ",
-  "football-australia-yt": "UC5qRwzD58S_sTEoLpl6AzTQ",
-  "tifo-football": "UCGYYNGmyhZ_kwBF_lqqXdAQ",
-  "copa90": "UCEPKlFeUjRY_1mpZP8GnkVg",
-  "men-in-blazers-yt": "UCwWgXewMHxlPkP5FkxoZvKQ",
 };
 
 function parseDurationSecs(raw) {
@@ -2661,7 +2751,7 @@ function parseDurationSecs(raw) {
   return parts.reduce((acc, n) => acc * 60 + n, 0);
 }
 
-function parsePodcastEpisodes(xml, limit = 5) {
+export function parsePodcastEpisodes(xml, limit = MEDIA_ITEMS_PER_LIST) {
   const out = [];
   for (const block of xml.split(/<item[\s>]/).slice(1)) {
     if (out.length >= limit) break;
@@ -2682,25 +2772,9 @@ function parsePodcastEpisodes(xml, limit = 5) {
   return out;
 }
 
-function parseYoutubeVideos(xml, limit = 5) {
-  const out = [];
-  for (const block of xml.split(/<entry[\s>]/).slice(1)) {
-    if (out.length >= limit) break;
-    const videoId = tagText(block, "yt:videoId");
-    const title = stripHtml(tagText(block, "title"));
-    const link =
-      block.match(/<link[^>]*?rel="alternate"[^>]*?href="([^"]+)"/) ??
-      block.match(/<link[^>]*?href="([^"]+)"[^>]*?rel="alternate"/);
-    const url = link?.[1] ? decodeEntities(link[1]).trim() : "";
-    if (!videoId || !title || !url) continue;
-    out.push({ title, url, published_at: tagText(block, "published") });
-  }
-  return out;
-}
-
-/* One full media scan: refreshes every show / channel list it can
+/* One full media scan: refreshes every podcast show list it can
    reach and writes the merged media.json cache once. Returns how
-   many show lists and channel lists were updated. */
+   many show lists were updated. Podcasts only — no YouTube. */
 /* Deadline-gated (2026-12-10): the scan used to run with no deadline
    check at all — ~52 feeds, batches of 6, up to 5s each — and routinely
    blew past Netlify's 10s cap before a single league was attempted.
@@ -2709,9 +2783,11 @@ function parseYoutubeVideos(xml, limit = 5) {
 export async function scanMediaLibrary(nowIso, deadlineAt = Infinity) {
   const prev = await readCache("media.json");
   const shows = { ...(prev?.shows ?? {}) };
-  const channels = { ...(prev?.channels ?? {}) };
+  // English-only (2026-12-10): kicker meets DAZN (German) was removed
+  // from the library — drop any episodes cached for it before the
+  // merged cache is written back, so they never resurface.
+  const droppedRemovedShow = delete shows["kicker-meets-dazn"];
   let mediaPodcasts = 0;
-  let mediaYoutube = 0;
 
   const byFeed = new Map();
   for (const [showId, feedUrl] of Object.entries(PODCAST_FEEDS)) {
@@ -2738,34 +2814,104 @@ export async function scanMediaLibrary(nowIso, deadlineAt = Infinity) {
     );
   }
 
-  const channelEntries = Object.entries(YOUTUBE_CHANNEL_IDS);
-  for (let i = 0; i < channelEntries.length; i += 6) {
-    if (Date.now() > deadlineAt) break;
-    await Promise.all(
-      channelEntries.slice(i, i + 6).map(async ([channelId, ytId]) => {
-        try {
-          const xml = await fetchText(
-            `https://www.youtube.com/feeds/videos.xml?channel_id=${ytId}`,
-          );
-          const videos = parseYoutubeVideos(xml);
-          if (videos.length === 0) return;
-          channels[channelId] = videos;
-          mediaYoutube++;
-        } catch {
-          /* feed unreachable — last good list stays */
-        }
-      }),
-    );
+  if (mediaPodcasts > 0 || droppedRemovedShow) {
+    await writeCache("media.json", { shows, updatedAt: nowIso });
+    await setSettings({ media_podcasts_updated: nowIso });
   }
+  return { mediaPodcasts };
+}
 
-  if (mediaPodcasts > 0 || mediaYoutube > 0) {
-    await writeCache("media.json", { shows, channels, updatedAt: nowIso });
-    const patch = {};
-    if (mediaPodcasts > 0) patch.media_podcasts_updated = nowIso;
-    if (mediaYoutube > 0) patch.media_youtube_updated = nowIso;
-    await setSettings(patch);
+/* ------------------------------------------------------------------ */
+/* Indie Voices scan — the latest FREE post per independent writer  */
+/* (2026-12-10, owner request). Blobs port of the Muse               */
+/* scanIndiePosts in server/src/actions.ts (same sources, same      */
+/* audience rule, same 160-char snippet cap). Runs in the full      */
+/* refresh on Mon/Wed/Fri media-scan days, plus on any full run     */
+/* while the cache is still empty (first-run seed), and in the      */
+/* standalone Mon/Wed/Fri media scan (runMediaScan). Sources are    */
+/* Substack publications, read through each publication's OWN       */
+/* public archive API (<publication>/api/v1/archive?sort=new&       */
+/* limit=12): that API states each post's audience explicitly —     */
+/* ONLY a post flagged audience "everyone" is free to read, and     */
+/* only those are stored. "only_paid" / "only_subscribers" /       */
+/* "founding" posts are skipped — a paywalled post never surfaces.  */
+/* Headline = the post's own title, snippet = its own subtitle     */
+/* capped at 160 chars, URL = its canonical URL — all verbatim,    */
+/* nothing rewritten. A source whose fetch fails keeps its last     */
+/* good stored post. The Transfer Flow (sixth launch source) has    */
+/* NO feed or archive API (404, verified 2026-12-10), so it is      */
+/* deliberately absent here: its card links out with no headline,  */
+/* per the owner's no-invented-text rule. Stored as one cache:      */
+/*   indie_posts.json { posts: [{ source_id, headline, snippet,    */
+/*   url, published_at }], updatedAt }                              */
+/* ------------------------------------------------------------------ */
+
+const INDIE_ARCHIVE_URLS = {
+  "grace-on-football": "https://www.graceonfootball.com/api/v1/archive?sort=new&limit=12",
+  "expecting-goals": "https://www.expectinggoals.com/api/v1/archive?sort=new&limit=12",
+  "original-football": "https://originalfootball.substack.com/api/v1/archive?sort=new&limit=12",
+  "la-liga-and-beyond": "https://jordthomas15.substack.com/api/v1/archive?sort=new&limit=12",
+  bundesletter: "https://bundesletter.substack.com/api/v1/archive?sort=new&limit=12",
+};
+
+// The newest free (audience "everyone") post in an archive API
+// response, or null when the response holds none.
+export function parseIndiePost(jsonText) {
+  let data;
+  try {
+    data = JSON.parse(jsonText);
+  } catch {
+    return null;
   }
-  return { mediaPodcasts, mediaYoutube };
+  const posts = data?.posts;
+  if (!Array.isArray(posts)) return null;
+  for (const raw of posts) {
+    const p = raw ?? {};
+    if (p.audience !== "everyone") continue;
+    const headline = typeof p.title === "string" ? p.title.trim() : "";
+    const url = typeof p.canonical_url === "string" ? p.canonical_url.trim() : "";
+    const publishedAt = typeof p.post_date === "string" ? Date.parse(p.post_date) : NaN;
+    if (!headline || !url || Number.isNaN(publishedAt)) continue;
+    let snippet = typeof p.subtitle === "string" ? p.subtitle.trim() : "";
+    if (snippet.length > 160) {
+      const cut = snippet.slice(0, 157);
+      const lastSpace = cut.lastIndexOf(" ");
+      snippet = `${(lastSpace > 80 ? cut.slice(0, lastSpace) : cut).trimEnd()}…`;
+    }
+    return { headline, snippet, url, publishedAt };
+  }
+  return null;
+}
+
+export async function scanIndiePosts(nowIso, deadlineAt = Infinity) {
+  const prev = await readCache("indie_posts.json");
+  const posts = [...(Array.isArray(prev?.posts) ? prev.posts : [])];
+  let updated = 0;
+  for (const [sourceId, archiveUrl] of Object.entries(INDIE_ARCHIVE_URLS)) {
+    if (Date.now() > deadlineAt) break;
+    try {
+      const post = parseIndiePost(await fetchText(archiveUrl));
+      if (!post) continue;
+      const row = {
+        source_id: sourceId,
+        headline: post.headline,
+        snippet: post.snippet,
+        url: post.url,
+        published_at: new Date(post.publishedAt).toISOString(),
+      };
+      const idx = posts.findIndex((r) => r.source_id === sourceId);
+      if (idx >= 0) posts[idx] = row;
+      else posts.push(row);
+      updated++;
+    } catch {
+      /* Source unreachable — its last good stored post stays. */
+    }
+  }
+  if (updated > 0) {
+    await writeCache("indie_posts.json", { posts, updatedAt: nowIso });
+    await setSettings({ indie_posts_updated: nowIso });
+  }
+  return updated;
 }
 
 /* Honest "already running" summary built from the live caches, so a
@@ -2795,7 +2941,7 @@ async function alreadyRunningSummary() {
     rumours: Array.isArray(transfersCache?.rumours) ? transfersCache.rumours.length : 0,
     completed: Array.isArray(transfersCache?.completed) ? transfersCache.completed.length : 0,
     media_podcasts: 0,
-    media_youtube: 0,
+    indie_posts: 0,
     refreshed_at: new Date().toISOString(),
     accuracy_status: "already_running",
     checks_passed: 0,
@@ -2812,7 +2958,7 @@ async function alreadyRunningSummary() {
   };
 }
 
-export async function runFullRefresh(leagueId) {
+export async function runFullRefresh(leagueId, forceMedia = false) {
   /* Refresh lock first: if another full refresh (browser instant
      scan, the app's own auto-refresh, the scheduled run, a data.js
      self-heal) is already in flight, do NOT start a second scan —
@@ -2821,7 +2967,34 @@ export async function runFullRefresh(leagueId) {
   const lockToken = await acquireRefreshLock();
   if (!lockToken) return alreadyRunningSummary();
   try {
-    return await runFullRefreshLocked(lockToken, leagueId);
+    return await runFullRefreshLocked(lockToken, leagueId, forceMedia);
+  } finally {
+    await releaseRefreshLock(lockToken);
+  }
+}
+
+/* Standalone media scan (2026-12-10, lighter workload): the
+   Podcasts scan 3x/week (Mon/Wed/Fri, Adelaide) without a full
+   refresh — used by the media-scheduled.js twin at 06:30 Adelaide
+   on those days. Same global lock as a full refresh, same
+   deadline-gated scanMediaLibrary, same media.json write; the
+   Indie Voices scan runs in the same invocation (same Mon/Wed/Fri
+   cadence, same deadline). Returns a small summary. A run that
+   finds the lock held returns already_running and scans nothing. */
+export async function runMediaScan() {
+  const nowIso = new Date().toISOString();
+  const lockToken = await acquireRefreshLock();
+  if (!lockToken) return { ok: true, already_running: true, media_podcasts: 0, indie_posts: 0, refreshed_at: nowIso };
+  try {
+    const deadlineAt = Date.now() + RUN_DEADLINE_MS;
+    const media = await scanMediaLibrary(nowIso, deadlineAt);
+    let indiePosts = 0;
+    try {
+      indiePosts = await scanIndiePosts(nowIso, deadlineAt);
+    } catch {
+      /* indie scan never blocks the media scan */
+    }
+    return { ok: true, already_running: false, media_podcasts: media.mediaPodcasts, indie_posts: indiePosts, refreshed_at: nowIso };
   } finally {
     await releaseRefreshLock(lockToken);
   }
@@ -2840,9 +3013,10 @@ export async function runFullRefresh(leagueId) {
    the lock already held (already_running) likewise moves the
    pointer on: the in-flight run publishes, and the rotation
    continues tomorrow. The hourly news refresh is separate and
-   untouched. Note: a rotating run never does the Listen/Watch
-   media scan (per-league runs never do) — media is refreshed by
-   an occasional manual full refresh (no ?league=). */
+   untouched. Note: a rotating run never does the Podcasts
+   media scan (per-league runs never do) — media is scanned 3x/week
+   (Mon/Wed/Fri, Adelaide) by the media-scheduled.js twin at 06:30,
+   or by a manual full refresh (no ?league=) on a scan day. */
 export const SCHEDULED_ROTATION = [
   "premier-league",
   "champions-league",
@@ -2892,7 +3066,7 @@ export async function runScheduledRotation() {
    belong to the full refresh only. last_full_refresh_at is NOT
    stamped either: the client gates its on-open auto-refresh on
    that stamp, and a per-league run is not a full refresh. */
-async function runFullRefreshLocked(lockToken, leagueId) {
+async function runFullRefreshLocked(lockToken, leagueId, forceMedia = false) {
   const season = currentSeason();
   const startedAt = new Date().toISOString();
   const nowIso = startedAt;
@@ -2914,6 +3088,10 @@ async function runFullRefreshLocked(lockToken, leagueId) {
      run replaces leagues inside this in-memory state, and each file
      is written back exactly once at the end of its phase. */
   const state = await loadPublishState();
+  /* Settings snapshot for this run: the stored results hashes (the
+     standings-reuse gate) and transfers stamps (the once-a-day
+     transfers gate) are read once here, never re-read mid-run. */
+  const runSettings = await readSettings();
   const publishSettingsPatch = {};
   const roundBudget = { left: 200 };
   let anyBlocked = false;
@@ -2948,14 +3126,14 @@ async function runFullRefreshLocked(lockToken, leagueId) {
      so they still record inline.) */
   const pendingRuns = [];
 
-  /* Phase 0 — Listen / Watch media scan — now runs AFTER Phase 1
+  /* Phase 0 — Podcasts media scan — now runs AFTER Phase 1
      (2026-12-10 stuck-lock fix): it used to run FIRST with no
      deadline check, and a slow feed day killed the invocation on
      Netlify's 10s cap before a single league was attempted. Fixtures
      publish first now; the scan is best-effort afterwards, only
      while time remains in the working deadline. */
   let mediaPodcasts = 0;
-  let mediaYoutube = 0;
+  let indiePosts = 0;
 
   /* TheSportsDB collection for one league, used both as the working
      primary (no football-data.org key / FD returned nothing) and as
@@ -3156,7 +3334,37 @@ async function runFullRefreshLocked(lockToken, leagueId) {
         }
       }
 
-      let standings = fixtures.length > 0 ? computeStandings(fixtures, league) : [];
+      /* Standings recompute gate (2026-12-10, lighter workload):
+         the table depends only on played results. When this league's
+         results hash matches the stored one AND the cached table has
+         the right row count with sound per-row maths, the published
+         table is reused as-is instead of recomputed — nothing about
+         it can have changed. The hash is (re)stored when a fresh
+         table is published, below. A reused table is still verified
+         by the full checks: check 8 recomputes from the fixtures and
+         compares, so a stale or wrong cached table fails closed. */
+      let standings = [];
+      let standingsReused = false;
+      let newResultsHash = "";
+      if (fixtures.length > 0) {
+        newResultsHash = resultsHash(fixtures);
+        const cachedTable = state.standings.filter((r) => r.league === league.id);
+        const prevHash = runSettings[`results_hash_${league.id}`];
+        const cachedTableSound =
+          cachedTable.length === league.teamCount &&
+          cachedTable.every(
+            (s) =>
+              s.points === 3 * s.won + s.drawn &&
+              s.played === s.won + s.drawn + s.lost &&
+              s.goalDifference === s.goalsFor - s.goalsAgainst,
+          );
+        if (prevHash === newResultsHash && cachedTableSound) {
+          standings = cachedTable;
+          standingsReused = true;
+        } else {
+          standings = computeStandings(fixtures, league);
+        }
+      }
 
       /* Layers 3 + 4 — official club set and fail-closed guards.
          The publish decision uses the internal checks only: the
@@ -3199,6 +3407,7 @@ async function runFullRefreshLocked(lockToken, leagueId) {
             staged = true;
             fromStaging = false;
             standings = fixtures.length > 0 ? computeStandings(fixtures, league) : [];
+            standingsReused = false;
             checks = fixtures.length > 0 ? runAccuracyChecks(fixtures, standings, league, null) : [];
             criticalFailed = false;
             recovered = true;
@@ -3210,6 +3419,7 @@ async function runFullRefreshLocked(lockToken, leagueId) {
             if (!tsdbChecks.some((c) => c.critical && !c.passed)) {
               fixtures = tsdb.rows;
               standings = tsdbStandings;
+              standingsReused = false;
               checks = tsdbChecks;
               criticalFailed = false;
               recovered = true;
@@ -3226,6 +3436,7 @@ async function runFullRefreshLocked(lockToken, leagueId) {
               if (!afChecks.some((c) => c.critical && !c.passed)) {
                 fixtures = afFixtures;
                 standings = afStandings;
+                standingsReused = false;
                 checks = afChecks;
                 criticalFailed = false;
                 recovered = true;
@@ -3322,6 +3533,11 @@ async function runFullRefreshLocked(lockToken, leagueId) {
          ids with the rows about to be published). The single write
          for ALL leagues happens after this loop. */
       await clearStaging(league);
+      /* Store this league's results hash with the publish, so the
+         next run's standings-reuse gate can tell whether any result
+         changed. A reused table needs no new hash — it already
+         matches the stored one. */
+      if (!standingsReused) publishSettingsPatch[`results_hash_${league.id}`] = resultsHash(fixtures);
       stageLeaguePublish(state, league, fixtures, standings);
       if (fixtures.length > 0) {
         publishSettingsPatch[`fixtures_updated_${league.id}`] = nowIso;
@@ -3432,16 +3648,66 @@ async function runFullRefreshLocked(lockToken, leagueId) {
   }
   pendingRuns.length = 0;
 
-  /* Media scan: full refresh only, and only while time remains.
-     A per-league run never scans media (it is not a full refresh,
-     and the scan's ~52 feeds would eat the league's window). */
-  if (!perLeague && Date.now() < deadlineAt) {
+  /* Light checks for the leagues this run did NOT refresh
+     (2026-12-10, lighter workload): in a per-league/rotating run the
+     other seven leagues keep their cached fixtures/standings, and in
+     a full run a league skipped past the deadline does too — each
+     gets a counts-only check (fixtures total, club count, table
+     rows) over its cached data, no fetch, no recompute. Only a
+     complete cached set is checked; an incomplete one is still
+     staging. A passing light check records a verified run with
+     exactly those 3 checks; a failing one records blocked (the
+     cached table cannot be trusted) and flags the run. */
+  const lightChecked = new Set();
+  for (const league of LEAGUES) {
+    if (leagueStatus.has(league.id)) continue;
+    const cachedFixtures = state.fixtures.filter((r) => r.league === league.id);
+    if (cachedFixtures.length !== league.totalFixtures) continue;
+    const cachedStandings = state.standings.filter((r) => r.league === league.id);
+    const lightChecks = runLightAccuracyChecks(cachedFixtures, cachedStandings, league);
+    const lightPassed = lightChecks.every((c) => c.passed);
+    await recordRun({
+      startedAt, status: lightPassed ? "verified" : "blocked",
+      primarySource: runSettings[`primary_source_${league.id}`] ?? "Cached — light counts-only check",
+      crosscheckSource: LIGHT_CHECK_SOURCE, fixtures: cachedFixtures, standings: cachedStandings,
+      checks: lightChecks, blockedOverwrite: false, league,
+    });
+    await setSettings({ [`accuracy_status_${league.id}`]: lightPassed ? "verified" : "blocked" });
+    leagueStatus.set(league.id, lightPassed ? "verified" : "blocked");
+    lightChecked.add(league.id);
+    if (!lightPassed) anyBlocked = true;
+  }
+
+  /* Media scan: full refresh only, Mon/Wed/Fri (Adelaide) unless
+     ?media=1 forces it, and only while time remains. A per-league
+     run never scans media (it is not a full refresh, and the scan's
+     ~27 feeds would eat the league's window). The standalone
+     media-scheduled.js twin fires 06:30 Adelaide on the same three
+     days, so the scan lands 3x/week even when nobody runs a manual
+     full refresh. */
+  if (!perLeague && (forceMedia || isMediaScanDay(new Date(nowIso))) && Date.now() < deadlineAt) {
     try {
       const media = await scanMediaLibrary(nowIso, deadlineAt);
       mediaPodcasts = media.mediaPodcasts;
-      mediaYoutube = media.mediaYoutube;
     } catch {
       /* media scan never blocks the refresh */
+    }
+  }
+
+  /* Indie Voices scan: full refresh only, same Mon/Wed/Fri gate as
+     the podcast scan, plus a first-run seed — while the indie cache
+     is still empty, any full run scans, so the section fills on the
+     first refresh after launch whatever weekday that is, then
+     settles into the Mon/Wed/Fri cadence. Best-effort, like media. */
+  if (!perLeague && Date.now() < deadlineAt) {
+    try {
+      const indieCache = await readCache("indie_posts.json");
+      const indieEmpty = !Array.isArray(indieCache?.posts) || indieCache.posts.length === 0;
+      if (forceMedia || isMediaScanDay(new Date(nowIso)) || indieEmpty) {
+        indiePosts = await scanIndiePosts(nowIso, deadlineAt);
+      }
+    } catch {
+      /* indie scan never blocks the refresh */
     }
   }
 
@@ -3457,7 +3723,12 @@ async function runFullRefreshLocked(lockToken, leagueId) {
      belong to the full refresh (and to the hourly news refresh).
      ------------------------------------------------------------------ */
   if (!perLeague) {
-  const allCompleted = Date.now() > deadlineAt
+  /* Transfers once a day (2026-12-10): the done-deals fetch and the
+     transfer/rumour feeds run only for leagues whose transfers have
+     not already been scanned today (UTC day, from the run's settings
+     snapshot). News still refreshes for every league. */
+  const anyTransfersDue = LEAGUES.some((l) => transfersDueToday(runSettings, l, nowIso));
+  const allCompleted = Date.now() > deadlineAt || !anyTransfersDue
     ? []
     : await collectAllCompletedDeals().catch(() => []);
   const newsSettingsPatch = {};
@@ -3467,12 +3738,13 @@ async function runFullRefreshLocked(lockToken, leagueId) {
        writes below still land for the leagues already done. */
     if (Date.now() > deadlineAt) break;
     try {
+      const transfersDue = transfersDueToday(runSettings, league, nowIso);
       const [news, transferNews, rumourItems] = await Promise.all([
         collectNews(league).catch(() => []),
-        collectTransferNews(league).catch(() => []),
-        collectRumours(league).catch(() => []),
+        transfersDue ? collectTransferNews(league).catch(() => []) : Promise.resolve([]),
+        transfersDue ? collectRumours(league).catch(() => []) : Promise.resolve([]),
       ]);
-      const completedDeals = allCompleted.filter((d) => d.leagueIds.includes(league.id));
+      const completedDeals = transfersDue ? allCompleted.filter((d) => d.leagueIds.includes(league.id)) : [];
       if (news.length > 0) {
         stageNewsPublish(state, league, news);
         newsSettingsPatch[`news_updated_${league.id}`] = nowIso;
@@ -3529,6 +3801,7 @@ async function runFullRefreshLocked(lockToken, leagueId) {
     fixtures: allFixtures.filter((r) => r.league === league.id).length,
     standings: allStandings.filter((r) => r.league === league.id).length,
     status: leagueStatus.get(league.id) ?? (perLeague ? "unchanged" : "failed"),
+    ...(lightChecked.has(league.id) ? { light_check: true } : {}),
   }));
   return {
     ok: true,
@@ -3540,7 +3813,7 @@ async function runFullRefreshLocked(lockToken, leagueId) {
     rumours: state.transfers.rumours.length,
     completed: state.transfers.completed.length,
     media_podcasts: mediaPodcasts,
-    media_youtube: mediaYoutube,
+    indie_posts: indiePosts,
     refreshed_at: nowIso,
     accuracy_status: anyBlocked ? "blocked" : plStatus,
     checks_passed: plChecksPassed,
@@ -3578,6 +3851,10 @@ export default async (req) => {
       return json(400, { error: `Unknown league: ${leagueParam}` });
     }
     const leagueId = leagueParam === "" ? undefined : leagueParam;
+    /* ?media=1 (2026-12-10): force the Podcasts media scan (and
+       the Indie Voices scan) on a full refresh even when today is
+       not a Mon/Wed/Fri scan day. */
+    const forceMedia = url.searchParams.get("media") === "1";
     /* ?force=1 (2026-12-10 stuck-lock fix, reworked after the
        09:19-09:25 live diagnosis): the old handler cleared a stale
        lock, set forceCleared=true, and then called runFullRefresh()
@@ -3627,7 +3904,7 @@ export default async (req) => {
         });
       }
       try {
-        const summary = await runFullRefreshLocked(lockToken, leagueId);
+        const summary = await runFullRefreshLocked(lockToken, leagueId, forceMedia);
         return json(200, {
           ...summary,
           force_cleared: true,
@@ -3638,7 +3915,7 @@ export default async (req) => {
         await releaseRefreshLock(lockToken);
       }
     }
-    const summary = await runFullRefresh(leagueId);
+    const summary = await runFullRefresh(leagueId, forceMedia);
     return json(200, {
       ...summary,
       message: summary.already_running

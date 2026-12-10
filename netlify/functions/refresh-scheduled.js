@@ -23,9 +23,13 @@
  * lives in settings (scheduled_rotation_index) and is advanced
  * before the run by runScheduledRotation() in refresh.js; the
  * hourly news refresh stays separate. A rotating run never does
- * the Listen/Watch media scan (per-league runs never do) — media
- * is refreshed by an occasional manual full refresh (open
- * /.netlify/functions/refresh with no ?league= parameter).
+ * the Podcasts media scan (per-league runs never do) — media
+ * is scanned 3x/week (Mon/Wed/Fri, Adelaide) by the
+ * media-scheduled.js twin at 06:30, keeping the 3 most recent
+ * episodes per podcast show (and the latest Indie Voices free
+ * post per writer) — or by a manual full refresh
+ * (open /.netlify/functions/refresh with no ?league= parameter)
+ * on a scan day, or with ?media=1 on any day.
  * Manual staggered scans use ?league=<id> in the same order,
  * spaced a minute or two apart, never back-to-back.
  */

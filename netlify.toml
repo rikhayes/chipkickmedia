@@ -33,9 +33,13 @@
 #   Liga) from a persisted pointer in settings
 #   (scheduled_rotation_index) — over 8 days every league gets a
 #   full refresh, and runs a day apart never collide on the lock.
-#   A rotating run never does the Listen/Watch media scan; media is
-#   refreshed by an occasional manual full refresh (open
-#   /.netlify/functions/refresh with no ?league= parameter).
+#   A rotating run never does the Podcasts media scan; media is
+#   scanned 3x/week (Mon/Wed/Fri, Adelaide) by
+#   netlify/functions/media-scheduled.js at 06:30, keeping only the 3
+#   most recent episodes per podcast show (and the latest Indie
+#   Voices free post per writer) — or by a manual full
+#   refresh (open /.netlify/functions/refresh with no ?league=
+#   parameter) on a scan day, or with ?media=1 on any day.
 #   NOTE (audit, 2026-12-10): "30 19 * * *" is 06:00 only while
 #   Adelaide is on daylight time (ACDT, UTC+10:30). In winter
 #   (AEST, UTC+9:30) the same cron fires at 05:00 Adelaide.
@@ -46,7 +50,15 @@
 #   layered accuracy system; a failed critical check never
 #   overwrites the last good cache.
 # - news refresh: hourly — schedule "@hourly", carried by
-#   netlify/functions/news-scheduled.js. News and transfers only.
+#   netlify/functions/news-scheduled.js. News (10 stories per league,
+#   same freshness rule) and transfers (once a day per league) only.
+# - media scan: Mon/Wed/Fri 06:30 Adelaide — schedule "0 20 * * 0,2,4"
+#   (20:00 UTC Sun/Tue/Thu), carried by
+#   netlify/functions/media-scheduled.js. Podcasts only (the
+#   YouTube/Watch scan was removed 2026-12-10): the 3 most recent
+#   episodes per podcast show, plus the Indie Voices scan (latest
+#   free post per writer). Same accepted winter drift as the other
+#   crons (05:30 AEST in winter).
 # The schedules live on those thin *-scheduled.js twins, NOT on
 # refresh.js / news.js themselves: Netlify refuses HTTP calls to
 # any function carrying a schedule (browser GET = 403), so a

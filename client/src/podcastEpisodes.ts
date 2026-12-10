@@ -13,7 +13,7 @@
 //
 // A show with NO entry here has no verified playable feed episode, so
 // it gets NO "Play here" button and no player at all — Subscribe
-// only. (All 27 shows now have a verified entry — one entry per show
+// only. (All 26 shows now have a verified entry — one entry per show
 // since 10 Dec 2026, when the three duplicate "-general" entries for
 // Football Ramble, ESPN FC and On The Continent were removed; Added Time's Stan
 // Sport Omny feed was verified live on 9 Dec 2026, latest episode
@@ -157,12 +157,6 @@ export const PODCAST_EPISODES: Record<string, PodcastEpisode> = {
     durationSecs: 2830,
     feedUrl: "https://bundesliga-diaries.com/feed/mp3/",
   },
-  "kicker-meets-dazn": {
-    episodeTitle: "KMD #115 - Die Lehren aus dem Derby - und die Fragen beim VfB",
-    audioUrl: "https://audio.podigee-cdn.net/2671160-m-e676cd18d21204c07bc147f48b7b68a9.mp3?source=feed",
-    durationSecs: 3742,
-    feedUrl: "https://kickermeetsdazn.podigee.io/feed/mp3",
-  },
   "french-football-weekly": {
     episodeTitle: "FFW 8 - At the Death",
     audioUrl: "https://feeds.soundcloud.com/stream/2452264302-frenchfootballweekly-ffw-8-at-the-death.mp3",
@@ -216,7 +210,6 @@ export const PODCAST_SUBSCRIBE_URLS: Record<string, string> = {
   "gegenpressing": "https://podcasts.apple.com/podcast/id1242831290",
   "the-bundesliga-show": "https://podcasts.apple.com/podcast/id1535472062",
   "bundesliga-diaries": "https://podcasts.apple.com/podcast/id1416558492",
-  "kicker-meets-dazn": "https://podcasts.apple.com/podcast/id1473823676",
   "french-football-weekly": "https://podcasts.apple.com/podcast/id1145289635",
   "the-french-football-show": "http://podcasts.apple.com/gb/podcast/the-french-football-show/id1834019548",
   "portuguesesoccer-com-podcast": "http://podcasts.apple.com/ca/podcast/portuguesesoccer-com-podcast/id1474485009",

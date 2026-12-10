@@ -103,14 +103,16 @@ export const completedTransfers = sqliteTable("completed_transfers", {
   sourceUrl: text("source_url").notNull(), // the BBC done-deals article the line came from
 });
 
-// Listen / Watch media library — the rolling 5 latest per show / channel,
-// replaced wholesale by every daily media scan inside refreshData (the
-// feed's newest 5 in, the oldest out). Seeded by the first scan; the
-// client falls back to its bundled Dec 2026 lists until a scan lands.
-//   podcast_episodes — 5 latest episodes per podcast show, from the
+// Podcast media library — the rolling 3 latest episodes per show
+// (2026-12-10, owner choice; was 5), replaced wholesale by every media
+// scan inside refreshData (the feed's newest 3 in, the oldest out).
+// Scans run Mon/Wed/Fri only. Seeded by the first scan; the client falls
+// back to its bundled Dec 2026 lists until a scan lands.
+//   podcast_episodes — 3 latest episodes per podcast show, from the
 //     show's own official RSS feed (position 0 = newest)
-//   youtube_videos   — 5 latest videos per Watch channel, from the
-//     channel's own public YouTube RSS feed (position 0 = newest)
+// (The youtube_videos table from the removed Watch tab is left in the
+// database by migration 0006 but is no longer read or written —
+// YouTube was removed from the app 2026-12-10, owner request.)
 export const podcastEpisodes = sqliteTable(
   "podcast_episodes",
   {
@@ -124,18 +126,22 @@ export const podcastEpisodes = sqliteTable(
   (t) => [primaryKey({ columns: [t.showId, t.position] })],
 );
 
-export const youtubeVideos = sqliteTable(
-  "youtube_videos",
-  {
-    channelId: text("channel_id").notNull(), // client/src/watchChannels.ts channel id
-    position: integer("position").notNull(), // 0 = newest
-    videoId: text("video_id").notNull(),
-    title: text("title").notNull(),
-    url: text("url").notNull(), // the video's own YouTube URL, verbatim from the feed
-    publishedAt: text("published_at").notNull().default(""), // ISO instant from the feed
-  },
-  (t) => [primaryKey({ columns: [t.channelId, t.position] })],
-);
+// Indie Voices — the latest FREE post per independent writer (2026-12-10).
+// One row per source, replaced wholesale by the indie scan inside
+// refreshData (Phase 0, Mon/Wed/Fri like the podcast scan, plus a
+// first-run seed whenever the table is empty). Only posts the source's
+// own archive API flags audience "everyone" are stored — paid posts are
+// never stored, so nothing paywalled can surface in the app. The source
+// list itself (names, authors, home URLs) lives in
+// client/src/indieSources.ts; a source with no row simply shows its
+// link-out card with no headline.
+export const indiePosts = sqliteTable("indie_posts", {
+  sourceId: text("source_id").primaryKey(), // client/src/indieSources.ts source id
+  headline: text("headline").notNull(), // the post title, verbatim from the source
+  snippet: text("snippet").notNull(), // the post's own subtitle, capped at 160 chars
+  url: text("url").notNull(), // the post's canonical URL, verbatim from the source
+  publishedAt: integer("published_at").notNull(), // epoch ms
+});
 
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),

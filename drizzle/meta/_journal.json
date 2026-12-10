@@ -50,6 +50,13 @@
       "when": 1796851658617,
       "tag": "0007_standings_composite_league_team_key",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796864145640,
+      "tag": "0008_add_indie_posts_table",
+      "breakpoints": true
     }
   ]
 }

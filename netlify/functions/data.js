@@ -10,9 +10,9 @@
  * "chipkick-football") that the refresh functions write:
  *
  * - getNews / getFixtures / getStandings / getTransfers /
- *   getTeams / getFollowedTeam / getMediaLibrary read ONLY the
+ *   getTeams / getFollowedTeam / getMediaLibrary / getIndiePosts read ONLY the
  *   Blobs caches (news.json / fixtures.json / standings.json /
- *   transfers.json / media.json / settings.json). This function never calls the upstream sports
+ *   transfers.json / media.json / indie_posts.json / settings.json). This function never calls the upstream sports
  *   APIs on a read — refreshing stays with refresh.js (daily 6am
  *   Adelaide, via refresh-scheduled.js) and news.js (hourly, via
  *   news-scheduled.js), and each can also be run on demand with a
@@ -55,6 +55,7 @@ import {
   runAccuracyChecks,
   runFullRefresh,
   runNewsRefresh,
+  scanIndiePosts,
   runToOut,
   scanMediaLibrary,
   writeSettings,
@@ -140,6 +141,9 @@ async function getNews(args) {
   const league = typeof args?.league === "string" ? args.league : "";
   const rows = (Array.isArray(cache?.articles) ? [...cache.articles] : [])
     .filter((r) => !league || r.league === league)
+    // English-only (2026-12-10): never serve rows from the dropped
+    // Portuguese source, even ones cached before it was removed.
+    .filter((r) => r.source !== "Notícias ao Minuto")
     .sort((a, b) => b.publishedAt - a.publishedAt);
   const team = typeof args?.team === "string" ? args.team.trim() : "";
   const filtered = team
@@ -258,15 +262,16 @@ async function getTransfers() {
     });
   };
   const news = dedupe(
-    (Array.isArray(cache?.news) ? [...cache.news] : []).sort(
-      (a, b) => b.publishedAt - a.publishedAt,
-    ),
+    (Array.isArray(cache?.news) ? [...cache.news] : [])
+      // English-only (2026-12-10): dropped Portuguese source never served.
+      .filter((r) => r.source !== "Notícias ao Minuto")
+      .sort((a, b) => b.publishedAt - a.publishedAt),
     (r) => r.url,
   ).slice(0, 30);
   const rumours = dedupe(
-    (Array.isArray(cache?.rumours) ? [...cache.rumours] : []).sort(
-      (a, b) => b.publishedAt - a.publishedAt,
-    ),
+    (Array.isArray(cache?.rumours) ? [...cache.rumours] : [])
+      .filter((r) => r.reportedBy !== "Notícias ao Minuto")
+      .sort((a, b) => b.publishedAt - a.publishedAt),
     (r) => r.url,
   ).slice(0, 30);
   const completed = dedupe(
@@ -471,33 +476,52 @@ async function runValidation() {
   return { run: plRun, status: plStatus };
 }
 
-/* Listen / Watch media library — reads ONLY the media.json cache the
-   refresh writes (rolling 5 latest episodes per podcast show, rolling
-   5 latest videos per YouTube channel). A missing cache self-heals
-   with one media scan, bounded like every other read. */
+/* Podcasts media library — reads ONLY the media.json cache the
+   refresh writes (rolling 3 latest episodes per podcast show).
+   Podcasts only since 2026-12-10 (owner request): the YouTube /
+   Watch library was removed, so there is no youtube_videos field
+   and no channel list anywhere in this function. A missing cache
+   self-heals with one media scan, bounded like every other read. */
 async function getMediaLibrary() {
   const cache = await healCache("media.json", "media", async () => {
     await scanMediaLibrary(new Date().toISOString());
   });
   const settings = await readSettings();
   const shows = cache?.shows ?? {};
-  const channels = cache?.channels ?? {};
-  const stamps = [
-    settings.media_podcasts_updated,
-    settings.media_youtube_updated,
-  ]
-    .filter((s) => typeof s === "string" && s)
-    .sort();
   return {
-    podcast_episodes: Object.entries(shows).map(([show_id, episodes]) => ({
-      show_id,
-      episodes: Array.isArray(episodes) ? episodes : [],
+    podcast_episodes: Object.entries(shows)
+      // English-only (2026-12-10): the removed German show never served.
+      .filter(([show_id]) => show_id !== "kicker-meets-dazn")
+      .map(([show_id, episodes]) => ({
+        show_id,
+        episodes: Array.isArray(episodes) ? episodes : [],
+      })),
+    updated_at: settings.media_podcasts_updated ?? cache?.updatedAt ?? null,
+  };
+}
+
+/* Indie Voices — reads ONLY the indie_posts.json cache the refresh
+   writes (latest FREE post per independent writer, audience
+   "everyone" only — never a paywalled post). Same response shape
+   as the Muse getIndiePosts action. A missing cache self-heals
+   with one indie scan, bounded like every other read; a source
+   with no stored post is absent, and the client shows its
+   link-out card instead — no headline is ever invented. */
+async function getIndiePosts() {
+  const cache = await healCache("indie_posts.json", "indie", async () => {
+    await scanIndiePosts(new Date().toISOString());
+  });
+  const settings = await readSettings();
+  const posts = Array.isArray(cache?.posts) ? cache.posts : [];
+  return {
+    posts: posts.map((r) => ({
+      source_id: r.source_id,
+      headline: r.headline,
+      snippet: r.snippet,
+      url: r.url,
+      published_at: r.published_at,
     })),
-    youtube_videos: Object.entries(channels).map(([channel_id, videos]) => ({
-      channel_id,
-      videos: Array.isArray(videos) ? videos : [],
-    })),
-    updated_at: stamps[stamps.length - 1] ?? cache?.updatedAt ?? null,
+    updated_at: settings.indie_posts_updated ?? cache?.updatedAt ?? null,
   };
 }
 
@@ -525,6 +549,8 @@ export default async (req) => {
         return json(200, await getTransfers());
       case "getMediaLibrary":
         return json(200, await getMediaLibrary());
+      case "getIndiePosts":
+        return json(200, await getIndiePosts());
       case "getFollowedTeam":
         return json(200, await getFollowedTeam());
       case "setFollowedTeam":

@@ -1,6 +1,6 @@
-// Podcast library — the 27 verified shows from the Best Football
-// Podcasts research (9 Dec 2026), grouped by league — 27 shows on
-// 27 cards, one card per show (10 Dec 2026: the three duplicate
+// Podcast library — the 26 verified English-language shows from the Best Football
+// Podcasts research (9 Dec 2026), grouped by league — 26 shows on
+// 26 cards, one card per show (10 Dec 2026: the three duplicate
 // General-group cards for shows already listed under a league —
 // Football Ramble, ESPN FC, On The Continent — were removed, so the
 // General group now holds only the two multi-league-only shows,
@@ -26,13 +26,16 @@
 // (Optus Sport closed Aug 2025), Serie A Chronicles (ended Aug 2024),
 // Golazzo (ended Oct 2021), House of Champions (dormant), Talking
 // Fussball (no Dec 2026 episode found).
+//
+// Removed 2026-12-10 (English-only): kicker meets DAZN (German-language) —
+// dropped at Rik's request; everything readable in the app is English only.
 
 export interface PodcastShow {
   id: string;
   name: string;
   hosts: string;
   publisher: string;
-  language: "English" | "German";
+  language: "English";
   frequency: string;
   latest: string;
   access: string;
@@ -305,17 +308,6 @@ export const PODCAST_GROUPS: PodcastGroup[] = [
         latest: "Latest episode Dec 2026 (posted 8 Dec 2026)",
         access: "Free",
         url: "https://bundesliga-diaries.com/",
-      },
-      {
-        id: "kicker-meets-dazn",
-        name: "kicker meets DAZN – Der Fußball Podcast",
-        hosts: "Matthias Dersch, Mario Krischel, Niklas Baumgart",
-        publisher: "kicker / DAZN",
-        language: "German",
-        frequency: "Weekly (Mon)",
-        latest: "Latest episode 7 Dec 2026",
-        access: "Free",
-        url: "https://soundnode.de/en/podcast/kicker-meets-dazn-der-fussball-podcast/",
       },
     ],
   },
